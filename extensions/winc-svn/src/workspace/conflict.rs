@@ -16,6 +16,7 @@ impl<W: Write + 'static> Workspace<W> {
             && is_text(&path)
             && is_text(ours)
             && is_text(theirs)
+            && conflict.base.as_deref().is_none_or(is_text)
         {
             let response = self.client.call("winc/openMerge", json!({
                 "result":path, "ours":ours, "theirs":theirs, "base":conflict.base, "threePane":true
@@ -25,9 +26,20 @@ impl<W: Write + 'static> Workspace<W> {
             }
             return Ok(());
         }
-        let title = self.tr("Resolve SVN conflict", "解决 SVN 冲突");
+        let title_key = if conflict.tree_action.is_some() {
+            "treeConflict"
+        } else if conflict.property_conflict && !conflict.text_conflict {
+            "propertyConflict"
+        } else {
+            "merge"
+        };
+        let title = format!(
+            "{} · {}",
+            ui::localized_text(self.chinese, title_key),
+            ui::name(&path)
+        );
         let selected = self.client.pick(
-            title,
+            &title,
             [
                 self.tr("Cancel", "取消"),
                 self.tr("Use local", "采用本地"),

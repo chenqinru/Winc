@@ -271,7 +271,7 @@ fn submitting_the_message_commits_selected_changes_in_real_working_copies() {
 }
 
 #[test]
-fn real_svn_text_conflict_uses_native_merge_protocol_and_blame() {
+fn real_svn_text_and_property_conflict_uses_native_merge_protocol_and_blame() {
     if ["svn", "svnadmin"]
         .iter()
         .any(|name| Command::new(name).arg("--version").output().is_err())
@@ -295,14 +295,24 @@ fn real_svn_text_conflict_uses_native_merge_protocol_and_blame() {
     let b = dir.join("b");
     fs::write(a.join("file.txt"), "base\n").unwrap();
     svn(&a, "svn", &["add", "file.txt"]);
+    svn(&a, "svn", &["propset", "fixture:kind", "base", "file.txt"]);
     svn(&a, "svn", &["commit", "-m", "seed"]);
     svn(&dir, "svn", &["checkout", &url, "b"]);
     fs::write(a.join("file.txt"), "incoming\n").unwrap();
+    svn(
+        &a,
+        "svn",
+        &["propset", "fixture:kind", "incoming", "file.txt"],
+    );
     svn(&a, "svn", &["commit", "-m", "remote change"]);
     let file = b.join("file.txt");
     fs::write(&file, "local\n").unwrap();
+    svn(&b, "svn", &["propset", "fixture:kind", "local", "file.txt"]);
     svn(&b, "svn", &["update", "--non-interactive"]);
-    assert!(svn(&b, "svn", &["status"]).starts_with('C'));
+    assert!(svn(&b, "svn", &["status", "file.txt"]).starts_with("CC"));
+    assert!(b.join("file.txt.prej").is_file());
+    let info = svn(&b, "svn", &["info", "--xml", "file.txt"]);
+    assert!(info.contains("type=\"text\"") && info.contains("type=\"property\""));
 
     let mut plugin = Command::new(env!("CARGO_BIN_EXE_winc-svn"))
         .env("WINC_SVN_STATE_DIR", dir.join("state"))
@@ -324,6 +334,10 @@ fn real_svn_text_conflict_uses_native_merge_protocol_and_blame() {
         let message = rx.recv_timeout(std::time::Duration::from_secs(12)).unwrap();
         assert!(
             message["method"] != "winc/notify" || message["params"]["level"] != "error",
+            "{message}"
+        );
+        assert!(
+            method != "winc/openMerge" || message["method"] != "winc/showPick",
             "{message}"
         );
         if message["method"] == method {
@@ -362,10 +376,15 @@ fn real_svn_text_conflict_uses_native_merge_protocol_and_blame() {
     )
     .unwrap();
     let merge = read("winc/openMerge");
-    for key in ["ours", "theirs", "base"] {
-        assert!(
-            std::path::Path::new(merge["params"][key].as_str().unwrap()).is_file(),
-            "{merge}"
+    assert_eq!(merge["params"]["threePane"], true);
+    for (key, expected) in [
+        ("ours", "local\n"),
+        ("theirs", "incoming\n"),
+        ("base", "base\n"),
+    ] {
+        assert_eq!(
+            fs::read_to_string(merge["params"][key].as_str().unwrap()).unwrap(),
+            expected
         );
     }
     protocol::write(
@@ -381,7 +400,13 @@ fn real_svn_text_conflict_uses_native_merge_protocol_and_blame() {
     )
     .unwrap();
     read("winc/setFileMarks");
-    assert!(svn(&b, "svn", &["status"]).trim().is_empty());
+    let status = svn(&b, "svn", &["status", "--xml", "file.txt"]);
+    assert!(!status.contains("conflicted"));
+    assert_eq!(
+        svn(&b, "svn", &["propget", "fixture:kind", "file.txt"]).trim(),
+        "local"
+    );
+    assert!(!b.join("file.txt.prej").exists());
 
     protocol::notify(
         &mut input,
@@ -616,7 +641,17 @@ fn svn_externals_git_marks_and_non_text_conflicts() {
     let upstream = dir.join("upstream");
     fs::write(upstream.join("binary.dat"), [0, 1]).unwrap();
     fs::write(upstream.join("tree.txt"), "base\n").unwrap();
-    svn(&upstream, "svn", &["add", "binary.dat", "tree.txt"]);
+    fs::write(upstream.join("props.txt"), "unchanged\n").unwrap();
+    svn(
+        &upstream,
+        "svn",
+        &["add", "binary.dat", "tree.txt", "props.txt"],
+    );
+    svn(
+        &upstream,
+        "svn",
+        &["propset", "fixture:kind", "base", "props.txt"],
+    );
     svn(
         &upstream,
         "svn",
@@ -646,14 +681,26 @@ fn svn_externals_git_marks_and_non_text_conflicts() {
     assert!(external.join(".svn/wc.db").is_file());
     let binary = root.join("binary.dat");
     let tree = root.join("tree.txt");
+    let props = root.join("props.txt");
     fs::write(upstream.join("binary.dat"), [0, 2]).unwrap();
     svn(&upstream, "svn", &["delete", "tree.txt"]);
+    svn(
+        &upstream,
+        "svn",
+        &["propset", "fixture:kind", "incoming", "props.txt"],
+    );
     svn(&upstream, "svn", &["commit", "-m", "incoming"]);
     fs::write(&binary, [0, 3]).unwrap();
     fs::write(&tree, "local edit\n").unwrap();
+    svn(
+        &root,
+        "svn",
+        &["propset", "fixture:kind", "local", "props.txt"],
+    );
     fs::write(external.join("untracked.txt"), "external\n").unwrap();
     svn(&root, "svn", &["update", "--non-interactive"]);
     assert!(svn(&root, "svn", &["status"]).contains("Tree conflicts: 1"));
+    assert!(svn(&root, "svn", &["status", "props.txt"]).starts_with(" C"));
     let git = workspace.join("git");
     fs::create_dir_all(git.join(".git")).unwrap();
     fs::write(git.join("git-only.txt"), "outside SVN\n").unwrap();
@@ -694,7 +741,7 @@ fn svn_externals_git_marks_and_non_text_conflicts() {
     protocol::notify(
         &mut input,
         "winc/initialize",
-        json!({"workspace":{"path":workspace}}),
+        json!({"workspace":{"path":workspace},"locale":"zh-CN"}),
     )
     .unwrap();
     let marks = read("winc/setFileMarks").to_string();
@@ -718,7 +765,9 @@ fn svn_externals_git_marks_and_non_text_conflicts() {
         json!({"action":"merge","context":{"path":binary}}),
     )
     .unwrap();
-    answer(&mut input, &read("winc/showPick"), 2);
+    let pick = read("winc/showPick");
+    assert_eq!(pick["params"]["title"], "解决 SVN 冲突 · binary.dat");
+    answer(&mut input, &pick, 2);
     answer(&mut input, &read("winc/showPick"), 1);
     read("winc/setFileMarks");
     assert_eq!(fs::read(&binary).unwrap(), [0, 2]);
@@ -728,10 +777,25 @@ fn svn_externals_git_marks_and_non_text_conflicts() {
         json!({"action":"merge","context":{"path":tree}}),
     )
     .unwrap();
-    answer(&mut input, &read("winc/showPick"), 2);
+    let pick = read("winc/showPick");
+    assert_eq!(pick["params"]["title"], "解决 SVN 树冲突 · tree.txt");
+    answer(&mut input, &pick, 2);
     answer(&mut input, &read("winc/showPick"), 1);
     read("winc/setFileMarks");
     assert!(!tree.exists());
+    protocol::notify(
+        &mut input,
+        "winc/action",
+        json!({"action":"merge","context":{"path":props}}),
+    )
+    .unwrap();
+    let pick = read("winc/showPick");
+    assert_eq!(pick["params"]["title"], "解决 SVN 属性冲突 · props.txt");
+    answer(&mut input, &pick, 3);
+    read("winc/setFileMarks");
+    let property_status = svn(&root, "svn", &["status", "--xml", "props.txt"]);
+    assert!(!property_status.contains("conflicted"));
+    assert_eq!(fs::read_to_string(&props).unwrap(), "unchanged\n");
     let status = svn(&root, "svn", &["status", "--ignore-externals"]);
     assert!(
         !status.contains("Tree conflicts") && !status.contains("binary.dat"),

@@ -10,6 +10,8 @@
   "fileHistory": "SVN 文件历史",
   "blame": "切换 SVN 逐行追溯",
   "merge": "解决 SVN 冲突",
+  "treeConflict": "解决 SVN 树冲突",
+  "propertyConflict": "解决 SVN 属性冲突",
   "baseDiff": "SVN 与 BASE 对比",
   "revert": "SVN 还原",
   "update": "SVN 更新",

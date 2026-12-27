@@ -1,4 +1,16 @@
 use super::*;
+use std::sync::LazyLock;
+
+pub(super) fn localized_text(chinese: bool, key: &str) -> &'static str {
+    static LOCALES: LazyLock<[BTreeMap<String, String>; 2]> = LazyLock::new(|| {
+        [
+            include_str!("../../locales/en-US.json"),
+            include_str!("../../locales/zh-CN.json"),
+        ]
+        .map(|source| serde_json::from_str(source).expect("valid bundled SVN translations"))
+    });
+    LOCALES[usize::from(chinese)][key].as_str()
+}
 
 pub(super) fn icon_button(id: &str, label: &str, icon: &str, disabled: bool) -> Value {
     json!({"type":"button","id":id,"text":label,"tooltip":label,"icon":icon,

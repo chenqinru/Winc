@@ -10,6 +10,8 @@
   "fileHistory": "SVN File History",
   "blame": "Toggle SVN Blame",
   "merge": "Resolve SVN Conflict",
+  "treeConflict": "Resolve SVN Tree Conflict",
+  "propertyConflict": "Resolve SVN Property Conflict",
   "baseDiff": "SVN Compare with BASE",
   "revert": "SVN Revert",
   "update": "SVN Update",

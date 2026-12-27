@@ -1,5 +1,5 @@
 use super::*;
-use std::{sync::LazyLock, time::SystemTime};
+use std::time::SystemTime;
 
 pub(super) type WorkingCopyStamp = [Option<SystemTime>; 2];
 
@@ -209,17 +209,6 @@ pub(super) enum Pending {
     },
 }
 
-fn branch_card_text(chinese: bool, key: &str) -> &'static str {
-    static LOCALES: LazyLock<[BTreeMap<String, String>; 2]> = LazyLock::new(|| {
-        [
-            include_str!("../../locales/en-US.json"),
-            include_str!("../../locales/zh-CN.json"),
-        ]
-        .map(|source| serde_json::from_str(source).expect("valid bundled SVN translations"))
-    });
-    LOCALES[usize::from(chinese)][key].as_str()
-}
-
 pub(super) struct MergePlan {
     root: PathBuf,
     source: String,
@@ -321,7 +310,7 @@ impl<W: Write + 'static> Workspace<W> {
             ),
             Pending::Preview { plan, summary } => (
                 &plan.root,
-                branch_card_text(self.chinese, "branchMergePreviewReady"),
+                ui::localized_text(self.chinese, "branchMergePreviewReady"),
                 self.tr("Review merge…", "确认合并…"),
                 "winc:diff",
                 Some(summary),
@@ -345,7 +334,7 @@ impl<W: Write + 'static> Workspace<W> {
         }
         children.push(json!({"type":"box","direction":"row","center":true,"gap":6,"children":[
             {"type":"button","id":"branch-continue","text":label,"icon":icon,"primary":true},
-            {"type":"button","id":"branch-dismiss","text":branch_card_text(self.chinese,"branchCancel")}
+            {"type":"button","id":"branch-dismiss","text":ui::localized_text(self.chinese,"branchCancel")}
         ]}));
         Some(
             json!({"type":"box","id":"svn-branch-step","style":"card","gap":6,"children":children}),

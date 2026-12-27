@@ -314,6 +314,8 @@ pub struct Conflict {
     pub ours: Option<PathBuf>,
     pub theirs: Option<PathBuf>,
     pub base: Option<PathBuf>,
+    pub text_conflict: bool,
+    pub property_conflict: bool,
     pub tree_action: Option<String>,
     pub tree_reason: Option<String>,
 }
@@ -330,11 +332,18 @@ pub fn conflict(xml: &str) -> Result<Conflict, String> {
             let marker = |name| {
                 child(node, name)
                     .and_then(|child| child.text())
+                    .filter(|path| !path.trim().is_empty())
                     .map(PathBuf::from)
             };
-            result.ours = marker("prev-wc-file");
-            result.theirs = marker("cur-base-file");
-            result.base = marker("prev-base-file");
+            result.ours = marker("prev-wc-file").or(result.ours);
+            result.theirs = marker("cur-base-file").or(result.theirs);
+            result.base = marker("prev-base-file").or(result.base);
+            result.text_conflict |= node.attribute("type") == Some("text")
+                || result.ours.is_some()
+                || result.theirs.is_some()
+                || result.base.is_some();
+            result.property_conflict |=
+                node.attribute("type") == Some("property") || child(node, "prop-file").is_some();
         }
     }
     Ok(result)
@@ -343,6 +352,29 @@ pub fn conflict(xml: &str) -> Result<Conflict, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preserves_text_markers_alongside_a_property_conflict() {
+        let text = r#"<conflict operation="update" type="text">
+            <prev-base-file>/copy/文件.txt.r1</prev-base-file>
+            <prev-wc-file>/copy/文件.txt.mine</prev-wc-file>
+            <cur-base-file>/copy/文件.txt.r2</cur-base-file>
+        </conflict>"#;
+        let property = r#"<conflict operation="update" type="property">
+            <prop-file>/copy/文件.txt.prej</prop-file>
+        </conflict>"#;
+        for (first, second) in [(text, property), (property, text)] {
+            let info = conflict(&format!("<info><entry>{first}{second}</entry></info>")).unwrap();
+            assert_eq!(info.ours, Some(PathBuf::from("/copy/文件.txt.mine")));
+            assert_eq!(info.theirs, Some(PathBuf::from("/copy/文件.txt.r2")));
+            assert_eq!(info.base, Some(PathBuf::from("/copy/文件.txt.r1")));
+            assert!(info.text_conflict && info.property_conflict);
+        }
+        let info = conflict(&format!("<info><entry>{property}</entry></info>")).unwrap();
+        assert!(info.property_conflict);
+        assert!(!info.text_conflict);
+        assert!(info.ours.is_none() && info.theirs.is_none() && info.base.is_none());
+    }
 
     #[test]
     fn parses_changelists_externals_and_tree_conflicts() {
