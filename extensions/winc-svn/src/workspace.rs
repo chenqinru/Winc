@@ -70,6 +70,7 @@ pub struct Workspace<W> {
     auth_declined: bool,
     open: BTreeSet<String>,
     actions: BTreeMap<String, sidebar::Row>,
+    changes_expanded: BTreeMap<String, bool>,
     message: String,
     always_visible: bool,
     chinese: bool,
@@ -137,6 +138,7 @@ impl<W: Write + 'static> Workspace<W> {
             auth_declined: false,
             open: BTreeSet::new(),
             actions: BTreeMap::new(),
+            changes_expanded: BTreeMap::new(),
             message: String::new(),
             always_visible: false,
             chinese: false,
@@ -182,6 +184,7 @@ impl<W: Write + 'static> Workspace<W> {
         self.externals.clear();
         self.preferences = Preferences::load(self.scope());
         self.selected.clear();
+        self.changes_expanded.clear();
         self.history = history::History::default();
         self.runner.clear_output();
         self.output_page = 0;

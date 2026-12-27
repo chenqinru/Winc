@@ -5,7 +5,11 @@ const ICON_BUTTON_WIDTH: u32 = 28;
 const SELECT_WIDTH: u32 = 24;
 const FOLDER_WIDTH: u32 = 20;
 const PICKER_LINK_WIDTH: u32 = 11;
-const GAPS: u32 = 6;
+const BASE_BUTTONS: u32 = 4;
+
+fn fits_buttons(width: u32, count: u32) -> bool {
+    width >= count * ICON_BUTTON_WIDTH + PICKER_LINK_WIDTH
+}
 
 fn label_width(label: &str) -> u32 {
     label
@@ -21,23 +25,27 @@ fn label_width(label: &str) -> u32 {
 
 impl<W: Write + 'static> Workspace<W> {
     pub(super) fn toolbar(&self) -> Value {
-        // At the smallest widths the More menu already exposes the items that don't fit.
+        // The More menu exposes the network actions that don't fit at narrow widths.
+        let show_incoming = fits_buttons(self.changes_width, BASE_BUTTONS + 1);
         let show_update = self.toolbar_shows_update();
-        let show_history = self.changes_width >= 6 * ICON_BUTTON_WIDTH + PICKER_LINK_WIDTH;
-        let fixed_width =
-            (3 + u32::from(show_update) + u32::from(show_history)) * ICON_BUTTON_WIDTH;
+        let show_history = fits_buttons(self.changes_width, BASE_BUTTONS + 3);
+        let gaps = BASE_BUTTONS
+            + u32::from(show_incoming)
+            + u32::from(show_update)
+            + u32::from(show_history);
+        let buttons_width = gaps * ICON_BUTTON_WIDTH;
         let pending = self.pending_incoming();
         let count = format!("↓ {pending}");
         let wide_download = (50 + label_width(&count)).max(72);
-        let show_count = pending > 0
-            && self.changes_width >= fixed_width + wide_download + SELECT_WIDTH + 2 * GAPS;
-        let buttons_width = fixed_width
-            + if show_count {
-                wide_download
-            } else {
-                ICON_BUTTON_WIDTH
-            };
-        let (select, gap) = self.toolbar_repository_select(buttons_width, show_count);
+        let count_width = buttons_width - ICON_BUTTON_WIDTH + wide_download;
+        let show_count =
+            show_incoming && pending > 0 && self.changes_width >= count_width + SELECT_WIDTH;
+        let buttons_width = if show_count {
+            count_width
+        } else {
+            buttons_width
+        };
+        let (select, gap) = self.toolbar_repository_select(buttons_width, gaps);
         let busy = self.job.is_some();
         let no_repositories = self.repositories.is_empty();
         let disabled = no_repositories || busy;
@@ -60,6 +68,14 @@ impl<W: Write + 'static> Workspace<W> {
                 "winc:folder",
             )
         };
+        let (fold_label, fold_icon) = if self.any_changes_expanded() {
+            (
+                self.tr("Collapse all", "全部折叠"),
+                "icons/collapse-all.svg",
+            )
+        } else {
+            (self.tr("Expand all", "全部展开"), "icons/expand-all.svg")
+        };
         let mut children = vec![select];
         if show_update {
             children.push(icon_button(
@@ -69,7 +85,9 @@ impl<W: Write + 'static> Workspace<W> {
                 disabled,
             ));
         }
-        children.push(incoming);
+        if show_incoming {
+            children.push(incoming);
+        }
         if show_history {
             children.push(icon_button(
                 "history",
@@ -80,6 +98,12 @@ impl<W: Write + 'static> Workspace<W> {
         }
         children.extend([
             icon_button("path-layout", layout_label, layout_icon, no_repositories),
+            icon_button(
+                "toggle-fold-all",
+                fold_label,
+                fold_icon,
+                no_repositories || self.changes_expanded.is_empty(),
+            ),
             self.refresh_or_cancel("refresh", self.tr("Refresh", "刷新")),
             icon_button("manage", self.tr("More", "更多"), "icons/more.svg", busy),
         ]);
@@ -87,10 +111,10 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn toolbar_shows_update(&self) -> bool {
-        self.changes_width >= 5 * ICON_BUTTON_WIDTH + PICKER_LINK_WIDTH
+        fits_buttons(self.changes_width, BASE_BUTTONS + 2)
     }
 
-    fn toolbar_repository_select(&self, buttons_width: u32, show_count: bool) -> (Value, u32) {
+    fn toolbar_repository_select(&self, buttons_width: u32, gaps: u32) -> (Value, u32) {
         let available = self.changes_width.saturating_sub(buttons_width);
         if available < SELECT_WIDTH {
             // At the host's narrowest width the chevron still opens the repository picker.
@@ -104,24 +128,25 @@ impl<W: Write + 'static> Workspace<W> {
         if self.repositories.len() == 1 {
             select["value"] = 1.into();
         }
-        let keep_folder =
-            available >= SELECT_WIDTH + FOLDER_WIDTH + if show_count { 2 * GAPS } else { 0 };
-        if !keep_folder {
-            select["icon"] = Value::Null;
-        }
-        let spare = available - SELECT_WIDTH - if keep_folder { FOLDER_WIDTH } else { 0 };
         let title = select["options"][select["value"].as_u64().unwrap_or(0) as usize]
             .as_str()
             .unwrap_or_default();
         let label = label_width(title);
+        let keep_folder = available >= SELECT_WIDTH + FOLDER_WIDTH
+            && (available >= SELECT_WIDTH + FOLDER_WIDTH + label
+                || available < SELECT_WIDTH + label);
+        let spare = available - SELECT_WIDTH - if keep_folder { FOLDER_WIDTH } else { 0 };
         let compact = label > spare;
         let gaps_room = if compact { spare } else { spare - label };
-        let gap = (gaps_room / GAPS).min(4);
+        let gap = (gaps_room / gaps).min(4);
         select["tooltip"] = if self.pick.is_none() && self.repositories.len() != 1 {
             self.tr("All repositories", "全部仓库").into()
         } else {
             title.into()
         };
+        if !keep_folder {
+            select["icon"] = Value::Null;
+        }
         if compact {
             select["value"] = Value::Null;
         }
@@ -153,7 +178,9 @@ mod tests {
         let root = PathBuf::from("workspace/一个很长的仓库名称");
         app.repositories.insert(root.clone(), Repository::default());
         app.chinese = true;
-        for width in [130, 150, 151, 164, 178, 179, 184, 192, 200, 216, 240, 280] {
+        for width in [
+            130, 150, 151, 164, 178, 179, 192, 200, 206, 207, 216, 240, 280,
+        ] {
             app.changes_width = width;
             let toolbar = app.toolbar();
             let controls = toolbar["children"].as_array().unwrap();
@@ -182,11 +209,17 @@ mod tests {
             assert!(used <= width, "{used} exceeds {width}: {toolbar}");
             assert_eq!(
                 buttons.iter().any(|button| button["id"] == "update"),
-                width >= 151
+                width >= 179
             );
             assert_eq!(
                 buttons.iter().any(|button| button["id"] == "history"),
-                width >= 179
+                width >= 207
+            );
+            assert_eq!(
+                buttons
+                    .iter()
+                    .any(|button| button["id"] == "incoming-check"),
+                width >= 151
             );
             let layout = buttons
                 .iter()
@@ -196,6 +229,12 @@ mod tests {
             assert_eq!(layout["disabled"], false);
             assert_eq!(layout["tooltip"], "切换到目录树");
             assert_eq!(layout["icon"], "winc:folder");
+            let folds = buttons
+                .iter()
+                .find(|button| button["id"] == "toggle-fold-all")
+                .unwrap();
+            assert_eq!(folds["compact"], true);
+            assert_eq!(folds["disabled"], true);
             assert_eq!(buttons.last().unwrap()["icon"], "icons/more.svg");
         }
         let repo = app.repositories.get_mut(&root).unwrap();
@@ -203,7 +242,8 @@ mod tests {
             .insert(root.join("new.txt"), xml::Incoming::Added);
         app.repositories
             .insert("workspace/another".into(), Repository::default());
-        app.changes_width = 200;
+        app.changes_width = 224;
+        app.changes_expanded.insert("group".into(), true);
         let toolbar = app.toolbar();
         assert_eq!(
             toolbar["children"]
@@ -218,12 +258,16 @@ mod tests {
                 "incoming-check",
                 "history",
                 "path-layout",
+                "toggle-fold-all",
                 "refresh",
                 "manage"
             ]
         );
         assert_eq!(toolbar["children"][2]["primary"], true);
         assert_eq!(toolbar["children"][2]["compact"], true);
+        assert_eq!(toolbar["children"][5]["tooltip"], "全部折叠");
+        assert_eq!(toolbar["children"][5]["icon"], "icons/collapse-all.svg");
+        assert_eq!(toolbar["children"][5]["disabled"], false);
         app.pick = Some(root);
         app.changes_width = 280;
         let toolbar = app.toolbar();

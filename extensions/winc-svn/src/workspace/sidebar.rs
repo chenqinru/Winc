@@ -65,6 +65,66 @@ pub(super) fn row_id(kind: &str, key: impl Hash) -> String {
     format!("{kind}-{:016x}", hash.finish())
 }
 
+fn apply_folds(
+    rows: &mut [Value],
+    previous: &BTreeMap<String, bool>,
+    current: &mut BTreeMap<String, bool>,
+) {
+    for row in rows {
+        if let Some(children) = row["items"]
+            .as_array_mut()
+            .filter(|items| !items.is_empty())
+        {
+            apply_folds(children, previous, current);
+            let id = row["id"].as_str().unwrap().to_owned();
+            let open = previous.get(&id).copied().unwrap_or(true);
+            row["expanded"] = open.into();
+            current.insert(id, open);
+        } else if let Some(row) = row.as_object_mut() {
+            row.remove("expanded");
+        }
+    }
+}
+
+fn omit_expanded(rows: &mut [Value]) {
+    for row in rows {
+        if let Some(row) = row.as_object_mut() {
+            row.remove("expanded");
+            if let Some(children) = row.get_mut("items").and_then(Value::as_array_mut) {
+                omit_expanded(children);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn only_branches_keep_fold_state_and_reset_payload_keeps_ids() {
+    let mut rows = vec![json!({"id":"repo","items":[
+        {"id":"group","items":[{"id":"dir","items":[{"id":"file","checked":true}]}]},
+        {"id":"empty","expanded":true,"items":[]}
+    ]})];
+    let previous = BTreeMap::from([("group".into(), false), ("stale".into(), false)]);
+    let mut current = BTreeMap::new();
+    apply_folds(&mut rows, &previous, &mut current);
+    assert_eq!(
+        current,
+        BTreeMap::from([
+            ("repo".into(), true),
+            ("group".into(), false),
+            ("dir".into(), true)
+        ])
+    );
+    assert_eq!(rows[0]["items"][0]["expanded"], false);
+    assert!(rows[0]["items"][1].get("expanded").is_none());
+    omit_expanded(&mut rows);
+    let dir = &rows[0]["items"][0]["items"][0];
+    assert_eq!(dir["id"], "dir");
+    assert_eq!(dir["items"][0]["checked"], true);
+    assert!(dir.get("expanded").is_none());
+    assert!(rows[0]["items"][0].get("expanded").is_none());
+}
+
 impl<W: Write + 'static> Workspace<W> {
     pub(super) fn set_changes_width(&mut self, params: &Value) -> bool {
         let Some(width) = params["width"].as_f64().filter(|&width| width > 0.0) else {
@@ -218,6 +278,10 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn render_changes(&mut self) {
+        self.render_changes_with_folds(false);
+    }
+
+    fn render_changes_with_folds(&mut self, reset_given_folds: bool) {
         if !self.open.contains("changes") {
             return;
         }
@@ -421,7 +485,25 @@ impl<W: Write + 'static> Workspace<W> {
             content.extend(self.recent_card(&mut actions));
         }
         if !rows.is_empty() {
-            content.push(json!({"type":"tree","id":"changes-tree","searchable":true,"items":rows}));
+            let previous = std::mem::take(&mut self.changes_expanded);
+            apply_folds(&mut rows, &previous, &mut self.changes_expanded);
+            let tree = json!({"type":"tree","id":"changes-tree","searchable":true,"items":rows});
+            if reset_given_folds {
+                // Winc preserves its local fold when the supplied boolean is unchanged.
+                // Omitting it keeps the current display but resets the remembered value.
+                // The following full render flushes this update before setting the new folds.
+                let mut neutral = tree.clone();
+                // End speed search so it cannot reopen paths while applying the folds.
+                neutral["searchable"] = false.into();
+                omit_expanded(neutral["items"].as_array_mut().unwrap());
+                self.client.notify(
+                    "winc/update",
+                    json!({"page":"changes","id":"changes-tree","node":neutral}),
+                );
+            }
+            content.push(tree);
+        } else {
+            self.changes_expanded.clear();
         }
         self.actions = actions;
         let mut nodes = vec![self.toolbar()];
@@ -484,6 +566,23 @@ impl<W: Write + 'static> Workspace<W> {
     pub(super) fn change(&mut self, params: &Value) {
         if params["id"] == "repository" && params["property"] == "value" {
             self.pick = self.repository_at(&params["value"]);
+        } else if params["id"] == "changes-tree" && params["property"] == "expanded" {
+            let was_open = self.any_changes_expanded();
+            if let Some((expanded, open)) = params["item"]
+                .as_str()
+                .and_then(|id| self.changes_expanded.get_mut(id))
+                .zip(params["value"].as_bool())
+            {
+                *expanded = open;
+            }
+            if was_open != self.any_changes_expanded() {
+                let toolbar = self.toolbar();
+                self.client.notify(
+                    "winc/update",
+                    json!({"page":"changes","id":"changes-toolbar","node":toolbar}),
+                );
+            }
+            return;
         } else if params["id"] == "changes-tree" && params["property"] == "checked" {
             let Some((row, checked)) = params["item"]
                 .as_str()
@@ -589,14 +688,28 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     fn toggle_path_layout(&mut self) -> Result<(), String> {
-        let previous = self.preferences.directory_tree;
-        self.preferences.directory_tree = !previous;
-        if let Err(error) = self.save_preferences() {
-            self.preferences.directory_tree = previous;
-            return Err(error);
+        self.preferences
+            .toggle_directory_tree()
+            .map_err(|error| error.to_string())?;
+        if self.preferences.log_directory_tree.is_none() {
+            self.render_history();
         }
         self.render_changes();
         Ok(())
+    }
+
+    fn any_changes_expanded(&self) -> bool {
+        self.changes_expanded.values().any(|&open| open)
+    }
+
+    fn toggle_fold_all(&mut self) {
+        if !self.changes_expanded.is_empty() {
+            let open = !self.any_changes_expanded();
+            self.changes_expanded
+                .values_mut()
+                .for_each(|fold| *fold = open);
+            self.render_changes_with_folds(true);
+        }
     }
 
     fn open_repository_picker(&mut self) -> Result<(), String> {
@@ -796,6 +909,10 @@ impl<W: Write + 'static> Workspace<W> {
         }
         if params["page"] == "changes" && action == "path-layout" {
             return self.toggle_path_layout();
+        }
+        if params["page"] == "changes" && action == "toggle-fold-all" {
+            self.toggle_fold_all();
+            return Ok(());
         }
         if self.job.is_some() {
             if action == "open-file"

@@ -145,7 +145,8 @@ impl<W: Write + 'static> Workspace<W> {
                 }
                 rows.push(row);
             }
-            let children = revisions::file_rows(rows, self.history.tree_paths, prefix.as_deref());
+            let children =
+                revisions::file_rows(rows, self.preferences.log_tree(), prefix.as_deref());
             if multiple {
                 files.push(json!({"id":format!("review-repo:{index}"),"text":group_name(group),
                     "detail":format!("r{old} ↔ r{new}"),"icon":"winc:folder","expanded":true,"items":children}));

@@ -185,7 +185,7 @@ impl<W: Write + 'static> Workspace<W> {
                         row
                     }).collect::<Vec<_>>();
                     nodes.push(self.history_paths_button());
-                    let items = file_rows(items, self.history.tree_paths, None);
+                    let items = file_rows(items, self.preferences.log_tree(), None);
                     nodes.push(json!({"type":"tree","id":"log-comparison","searchable":true,"items":items}));
                 }
                 nodes

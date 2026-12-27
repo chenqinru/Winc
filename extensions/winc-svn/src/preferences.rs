@@ -12,6 +12,7 @@ pub struct Preferences {
     pub hidden: BTreeSet<PathBuf>,
     pub messages: Vec<String>,
     pub directory_tree: bool,
+    pub log_directory_tree: Option<bool>,
 }
 
 fn file() -> Option<PathBuf> {
@@ -50,6 +51,26 @@ fn contents(path: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+fn update(edit: impl FnOnce(&mut Value)) -> io::Result<Value> {
+    let path = file().ok_or_else(|| io::Error::other("SVN preferences folder is unavailable"))?;
+    let dir = path.parent().unwrap();
+    fs::create_dir_all(dir)?;
+    let lock = fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join("repositories.lock"))?;
+    lock.lock()?;
+    let mut data = contents(&path);
+    edit(&mut data);
+    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
+    serde_json::to_writer(&mut temp, &data)?;
+    temp.flush()?;
+    temp.persist(path)?;
+    lock.unlock()?;
+    Ok(data)
+}
+
 impl Preferences {
     pub fn load(scope: &str) -> Self {
         let Some(file) = file() else {
@@ -70,28 +91,47 @@ impl Preferences {
             manual: strings("manual").into_iter().map(PathBuf::from).collect(),
             hidden: strings("hidden").into_iter().map(PathBuf::from).collect(),
             messages: strings("messages"),
-            directory_tree: saved["directoryTree"] == true,
+            directory_tree: data["_global"]["directoryTree"] == true,
+            log_directory_tree: data["_global"]["logDirectoryTree"].as_bool(),
         }
     }
 
     pub fn save(&self, scope: &str) -> io::Result<()> {
-        let path =
-            file().ok_or_else(|| io::Error::other("SVN preferences folder is unavailable"))?;
-        let dir = path.parent().unwrap();
-        fs::create_dir_all(dir)?;
-        let lock = fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(dir.join("repositories.lock"))?;
-        lock.lock()?;
-        let mut data = contents(&path);
-        data[scope] = json!({"manual":self.manual,"hidden":self.hidden,"messages":self.messages,
-            "directoryTree":self.directory_tree});
-        let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut temp, &data)?;
-        temp.flush()?;
-        temp.persist(path)?;
-        lock.unlock()
+        update(|data| {
+            let saved = &mut data[scope];
+            if !saved.is_object() {
+                *saved = json!({});
+            }
+            saved["manual"] = json!(self.manual);
+            saved["hidden"] = json!(self.hidden);
+            saved["messages"] = json!(self.messages);
+        })
+        .map(|_| ())
+    }
+
+    pub fn log_tree(&self) -> bool {
+        self.log_directory_tree.unwrap_or(self.directory_tree)
+    }
+
+    pub fn toggle_directory_tree(&mut self) -> io::Result<()> {
+        self.save_layout("directoryTree", !self.directory_tree)
+    }
+
+    pub fn toggle_log_directory_tree(&mut self) -> io::Result<()> {
+        self.save_layout("logDirectoryTree", !self.log_tree())
+    }
+
+    fn save_layout(&mut self, key: &str, value: bool) -> io::Result<()> {
+        // Each window writes only the preference it changed under the shared lock.
+        let data = update(|data| {
+            let global = &mut data["_global"];
+            if !global.is_object() {
+                *global = json!({});
+            }
+            global[key] = Value::Bool(value);
+        })?;
+        self.directory_tree = data["_global"]["directoryTree"] == true;
+        self.log_directory_tree = data["_global"]["logDirectoryTree"].as_bool();
+        Ok(())
     }
 }
