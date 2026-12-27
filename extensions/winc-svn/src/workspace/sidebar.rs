@@ -501,7 +501,7 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn manage(&mut self) -> Result<(), String> {
-        let choices = [
+        let mut choices = vec![
             self.tr("Checkout", "检出"),
             self.tr("Add working copy…", "添加工作副本…"),
             self.tr("Manage an external…", "独立管理外链…"),
@@ -516,12 +516,10 @@ impl<W: Write + 'static> Workspace<W> {
             Operation::Copy.title(self),
             Operation::Merge.title(self),
             self.tr("Continue branch operation…", "继续分支操作…"),
-            if self.preferences.directory_tree {
-                self.tr("Switch to flat list", "切换到平铺列表")
-            } else {
-                self.tr("Switch to directory tree", "切换到目录树")
-            },
         ];
+        if !self.toolbar_shows_update() {
+            choices.push(self.tr("Update", "更新"));
+        }
         match self
             .client
             .pick(self.tr("SVN working copies", "SVN 工作副本"), choices)?
@@ -585,18 +583,20 @@ impl<W: Write + 'static> Workspace<W> {
                 Ok(())
             }
             Some(13) => self.resume_branch(),
-            Some(14) => {
-                let previous = self.preferences.directory_tree;
-                self.preferences.directory_tree = !previous;
-                if let Err(error) = self.save_preferences() {
-                    self.preferences.directory_tree = previous;
-                    return Err(error);
-                }
-                self.render_changes();
-                Ok(())
-            }
+            Some(14) if !self.toolbar_shows_update() => self.batch("update", self.roots()),
             _ => Ok(()),
         }
+    }
+
+    fn toggle_path_layout(&mut self) -> Result<(), String> {
+        let previous = self.preferences.directory_tree;
+        self.preferences.directory_tree = !previous;
+        if let Err(error) = self.save_preferences() {
+            self.preferences.directory_tree = previous;
+            return Err(error);
+        }
+        self.render_changes();
+        Ok(())
     }
 
     fn open_repository_picker(&mut self) -> Result<(), String> {
@@ -793,6 +793,9 @@ impl<W: Write + 'static> Workspace<W> {
         if action == "cancel-job" {
             self.cancel_job();
             return Ok(());
+        }
+        if params["page"] == "changes" && action == "path-layout" {
+            return self.toggle_path_layout();
         }
         if self.job.is_some() {
             if action == "open-file"

@@ -1326,8 +1326,9 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
         ("update", "winc:sync"),
         ("incoming-check", "winc:download"),
         ("history", "winc:history"),
+        ("path-layout", "winc:folder"),
         ("refresh", "winc:refresh"),
-        ("manage", "winc:list"),
+        ("manage", "icons/more.svg"),
     ] {
         let button = page_node(&render, id);
         assert_eq!(button["icon"], icon);
@@ -2143,11 +2144,11 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
         "取消：正在更新 (copy)"
     );
     assert_eq!(
-        page_node(&idle_changes, "changes-toolbar")["children"][4]["id"],
+        page_node(&idle_changes, "changes-toolbar")["children"][5]["id"],
         "refresh"
     );
     assert_eq!(
-        page_node(&running, "changes-toolbar")["children"][4]["id"],
+        page_node(&running, "changes-toolbar")["children"][5]["id"],
         "cancel-job"
     );
     assert_eq!(
@@ -2156,6 +2157,15 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     );
     assert!(find_node(&running["params"]["nodes"], "svn-task").is_none());
     let connection = accept_stalled("update");
+    assert_eq!(page_node(&running, "path-layout")["disabled"], false);
+    plugin.click("changes", "path-layout");
+    let toggled = plugin.render("changes");
+    assert_eq!(page_node(&toggled, "path-layout")["icon"], "winc:list");
+    assert_eq!(
+        page_node(&toggled, "path-layout")["tooltip"],
+        "切换到平铺列表"
+    );
+    assert_eq!(page_node(&toggled, "cancel-job")["disabled"], false);
     plugin.notify(
         "winc/documentChanged",
         json!({"document":7,"revision":2,"text":"new in editor\n","modified":true}),
@@ -2359,8 +2369,11 @@ fn sidebar_directory_layout_folds_paths_and_restores_preference() {
     let flat = plugin.settled("changes");
     let toolbar = page_node(&flat, "changes-toolbar");
     assert_eq!(toolbar["direction"], "row");
-    assert_eq!(toolbar["gap"], 3);
-    assert_eq!(toolbar["children"].as_array().unwrap().len(), 6);
+    assert_eq!(toolbar["gap"], 1);
+    assert_eq!(toolbar["children"].as_array().unwrap().len(), 7);
+    let toggle = page_node(&flat, "path-layout");
+    assert_eq!(toggle["icon"], "winc:folder");
+    assert_eq!(toggle["tooltip"], "Switch to directory tree");
     assert_eq!(page_node(&flat, "repository")["options"][1], "copy");
     assert_eq!(first_repo(&flat)["detail"], "trunk");
     assert!(find_node(&flat["params"]["nodes"], "changes-context").is_none());
@@ -2374,14 +2387,37 @@ fn sidebar_directory_layout_folds_paths_and_restores_preference() {
 
     plugin.notify(
         "winc/pageResized",
+        json!({"page":"changes","width":130,"height":400}),
+    );
+    let narrow = plugin.settled("changes");
+    let tools = &page_node(&narrow, "changes-toolbar")["children"];
+    assert!(find_node(tools, "update").is_none());
+    assert!(find_node(tools, "history").is_none());
+    assert_eq!(page_node(&narrow, "path-layout")["disabled"], false);
+    plugin.click("changes", "manage");
+    let menu = plugin.next("winc/showPick");
+    let labels = menu["params"]["items"].as_array().unwrap();
+    assert!(labels.iter().any(|item| item["label"] == "Update"));
+    assert!(labels.iter().any(|item| item["label"] == "SVN log"));
+    assert!(
+        !labels
+            .iter()
+            .any(|item| item["label"] == "Switch to directory tree")
+    );
+    plugin.answer(&menu, json!({"index":null}));
+
+    plugin.notify(
+        "winc/pageResized",
         json!({"page":"changes","width":280,"height":400}),
     );
     let wide = plugin.settled("changes");
-    assert_eq!(page_node(&wide, "changes-toolbar")["gap"], 4);
+    assert_eq!(page_node(&wide, "changes-toolbar")["gap"], 3);
     assert_eq!(page_node(&wide, "repository")["value"], 1);
-    plugin.click("changes", "manage");
-    pick_label(&mut plugin, "Switch to directory tree");
+    plugin.click("changes", "path-layout");
     let tree = plugin.settled("changes");
+    let toggle = page_node(&tree, "path-layout");
+    assert_eq!(toggle["icon"], "winc:list");
+    assert_eq!(toggle["tooltip"], "Switch to flat list");
     let modified = group(first_repo(&tree), "Changes");
     let directory = group(modified, parent);
     assert_eq!(directory["count"], 2);
@@ -2420,16 +2456,14 @@ fn sidebar_directory_layout_folds_paths_and_restores_preference() {
         "Commit (1)"
     );
 
-    plugin.click("changes", "manage");
-    pick_label(&mut plugin, "Switch to flat list");
+    plugin.click("changes", "path-layout");
     let flat = plugin.settled("changes");
     assert_eq!(page_node(&flat, "commit")["text"], "Commit (1)");
     assert_eq!(
         group(group(first_repo(&flat), "Changes"), "one.txt")["id"],
         original_file
     );
-    plugin.click("changes", "manage");
-    pick_label(&mut plugin, "Switch to directory tree");
+    plugin.click("changes", "path-layout");
     plugin.settled("changes");
     plugin.finish();
 
@@ -2439,8 +2473,7 @@ fn sidebar_directory_layout_folds_paths_and_restores_preference() {
         group(group(first_repo(&saved), "Changes"), parent)["count"],
         2
     );
-    reopened.click("changes", "manage");
-    pick_label(&mut reopened, "Switch to flat list");
+    reopened.click("changes", "path-layout");
     reopened.settled("changes");
     reopened.finish();
     let mut reopened = Plugin::start(&copy, &state);
@@ -2480,6 +2513,7 @@ fn clean_sidebar_caches_recent_revisions_and_jumps_to_the_selected_log_entry() {
     );
     assert_eq!(page_node(&clean, "clean-incoming")["icon"], "winc:download");
     assert_eq!(page_node(&clean, "clean-history")["icon"], "winc:history");
+    assert_eq!(page_node(&clean, "path-layout")["disabled"], false);
     let summary = plugin.until(|frame| {
         assert_ne!(
             frame["method"], "winc/notify",
@@ -2488,6 +2522,10 @@ fn clean_sidebar_caches_recent_revisions_and_jumps_to_the_selected_log_entry() {
         find_node(&frame["params"]["nodes"], "recent-commits").is_some()
     });
     assert_eq!(page_node(&summary, "recent-commits-card")["style"], "card");
+    plugin.click("changes", "path-layout");
+    let toggled = plugin.settled("changes");
+    assert_eq!(page_node(&toggled, "path-layout")["icon"], "winc:list");
+    assert!(find_node(&toggled["params"]["nodes"], "clean-actions").is_some());
     assert!(
         page_node(&summary, "recent-commits")
             .get("searchable")
