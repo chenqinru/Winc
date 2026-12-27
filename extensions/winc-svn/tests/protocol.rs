@@ -158,6 +158,11 @@ fn real_svn_working_copies_commit_selected_changes() {
     )
     .unwrap();
     protocol::notify(&mut input, "winc/pageOpened", json!({"page":"changes"})).unwrap();
+    let badge = read(&|v| v["method"] == "winc/setBadge");
+    assert_eq!(
+        badge["params"],
+        json!({"page":"changes","badge":2,"tooltip":null})
+    );
     let render = read(&|v| v["method"] == "winc/render");
     let tree = page_node(&render, "changes-tree");
     assert_eq!(tree["searchable"], true);
@@ -189,6 +194,8 @@ fn real_svn_working_copies_commit_selected_changes() {
         &json!({"jsonrpc":"2.0","id":pick["id"],"result":{"index":1}}),
     )
     .unwrap();
+    let cleared = read(&|v| v["method"] == "winc/setBadge" && v["params"]["badge"] == 0);
+    assert_eq!(cleared["params"], json!({"page":"changes","badge":0}));
     let outcome = read(&|v| v["method"] == "winc/notify");
     assert_eq!(
         outcome["params"]["message"], "SVN commit · 2/2",
@@ -269,12 +276,17 @@ fn real_svn_text_conflict_uses_native_merge_protocol_and_blame() {
         json!({"workspace":{"path":b}}),
     )
     .unwrap();
+    let badge = read("winc/setBadge");
     let status = read("winc/setStatus");
     protocol::notify(&mut input, "winc/pageOpened", json!({"page":"changes"})).unwrap();
     let render = read("winc/render");
     let repo = &page_node(&render, "changes-tree")["items"][0];
     // SVN may report its merge marker files as unversioned alongside the conflict.
     let count = repo["count"].as_u64().unwrap();
+    assert_eq!(
+        badge["params"],
+        json!({"page":"changes","badge":count,"tooltip":"1 conflict"})
+    );
     let changes = if count == 1 {
         "1 change".into()
     } else {
@@ -852,6 +864,7 @@ fn svn_dock_pages_close_when_the_project_changes_or_loses_its_last_working_copy(
         svn(copy, "svn", &["add", "readme.txt"]);
         svn(copy, "svn", &["commit", "-m", message]);
     }
+    fs::write(next.join("readme.txt"), "local change").unwrap();
     let mut plugin = Plugin::start(&first, &temp.path().join("state"));
     let show_docks = |plugin: &mut Plugin, revision: &str| {
         plugin.notify("winc/pageOpened", json!({"page":"history"}));
@@ -879,7 +892,7 @@ fn svn_dock_pages_close_when_the_project_changes_or_loses_its_last_working_copy(
             frame["method"] != "winc/render" || frame["params"]["page"] == "changes",
             "unexpected dock render: {frame}"
         );
-        frame["method"] == "winc/setStatus" && frame["params"]["text"] == "SVN · next (0 changes)"
+        frame["method"] == "winc/setStatus" && frame["params"]["text"] == "SVN · next (1 change)"
     });
     for page in ["history", "output"] {
         plugin.notify("winc/pageClosed", json!({"page":page}));
@@ -892,14 +905,18 @@ fn svn_dock_pages_close_when_the_project_changes_or_loses_its_last_working_copy(
     );
 
     plugin.notify("winc/settingsChanged", json!({"settings":{}}));
-    plugin.status("SVN · next (0 changes)");
+    plugin.status("SVN · next (1 change)");
     fs::rename(next.join(".svn"), temp.path().join("saved-metadata")).unwrap();
     plugin.notify("winc/filesChanged", json!({"rescan":true}));
     plugin.hidden_dock_pages();
+    let cleared = plugin.next("winc/setBadge");
+    assert_eq!(cleared["params"], json!({"page":"changes","badge":0}));
     plugin.until(|frame| frame["method"] == "winc/setStatus" && frame["params"]["text"].is_null());
 
     plugin.notify("winc/workspaceChanged", json!({"path":plain}));
     plugin.hidden_dock_pages();
+    let cleared = plugin.next("winc/setBadge");
+    assert_eq!(cleared["params"], json!({"page":"changes","badge":0}));
     plugin.finish();
 }
 
@@ -2105,6 +2122,11 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     plugin.next("winc/setLineMarks");
 
     plugin.click("changes", "update");
+    let busy_badge = plugin.next("winc/setBadge");
+    assert_eq!(
+        busy_badge["params"],
+        json!({"page":"changes","badge":1,"tooltip":null})
+    );
     plugin.status("SVN · 正在更新…");
     let status = plugin.status("SVN · 正在更新 (copy)…");
     assert!(

@@ -73,6 +73,31 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn render_status(&mut self) {
+        let (mut changes, mut conflicts) = (0usize, 0usize);
+        for (root, repo) in &self.repositories {
+            for (path, change) in &repo.changes {
+                if self.owner(path) == Some(root.as_path()) {
+                    changes += 1;
+                    conflicts += usize::from(change.conflict());
+                }
+            }
+        }
+        let badge = if changes == 0 {
+            json!({"page":"changes","badge":0})
+        } else {
+            let tooltip = (conflicts > 0).then(|| {
+                if self.chinese {
+                    format!("{conflicts} 个冲突")
+                } else if conflicts == 1 {
+                    "1 conflict".into()
+                } else {
+                    format!("{conflicts} conflicts")
+                }
+            });
+            json!({"page":"changes","badge":changes,"tooltip":tooltip})
+        };
+        self.client.notify("winc/setBadge", badge);
+
         if let Some((activity, cancelled)) = self.job_progress() {
             let full = format!("SVN · {activity}…");
             let text = if full.chars().nth(48).is_some() {
@@ -103,17 +128,6 @@ impl<W: Write + 'static> Workspace<W> {
                 .notify("winc/setStatus", json!({"id":"svn","text":null}));
             return;
         }
-        let count_changes = |root: &PathBuf, repo: &Repository| {
-            repo.changes
-                .keys()
-                .filter(|path| self.owner(path) == Some(root.as_path()))
-                .count()
-        };
-        let changes: usize = self
-            .repositories
-            .iter()
-            .map(|(root, repo)| count_changes(root, repo))
-            .sum();
         let change_count = if self.chinese {
             format!("{changes} 改动")
         } else if changes == 1 {

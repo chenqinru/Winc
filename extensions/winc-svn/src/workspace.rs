@@ -499,6 +499,9 @@ impl<W: Write + 'static> Workspace<W> {
     fn refresh(&mut self, discover: bool) {
         if self.job.is_some() {
             self.schedule_refresh(discover);
+            if self.repositories.is_empty() {
+                self.render_status();
+            }
             return;
         }
         let discover = discover || self.refresh.is_some_and(|(_, queued)| queued);
