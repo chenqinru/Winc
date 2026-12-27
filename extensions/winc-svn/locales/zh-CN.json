@@ -13,5 +13,7 @@
   "baseDiff": "SVN 与 BASE 对比",
   "revert": "SVN 还原",
   "update": "SVN 更新",
-  "cleanup": "SVN 清理"
+  "cleanup": "SVN 清理",
+  "branchMergePreviewReady": "合并预演已就绪",
+  "branchCancel": "取消"
 }

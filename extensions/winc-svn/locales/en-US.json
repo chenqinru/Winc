@@ -13,5 +13,7 @@
   "baseDiff": "SVN Compare with BASE",
   "revert": "SVN Revert",
   "update": "SVN Update",
-  "cleanup": "SVN Cleanup"
+  "cleanup": "SVN Cleanup",
+  "branchMergePreviewReady": "Merge preview ready",
+  "branchCancel": "Cancel"
 }

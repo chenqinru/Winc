@@ -1,5 +1,5 @@
-use super::{ui::icon_button, *};
-use std::time::SystemTime;
+use super::*;
+use std::{sync::LazyLock, time::SystemTime};
 
 pub(super) type WorkingCopyStamp = [Option<SystemTime>; 2];
 
@@ -89,6 +89,90 @@ mod tests {
             assert_eq!(branch_label(&info).as_deref(), label);
         }
     }
+
+    #[test]
+    fn branch_card_identifies_the_pending_repository_and_uses_localized_actions() {
+        let (_, input) = std::sync::mpsc::channel();
+        let mut app = Workspace::new(Client::new(Vec::new(), input));
+        assert!(app.branch_bar().is_none());
+        let root = Path::new("team-a").join("api");
+        let other = Path::new("team-b").join("api");
+        for path in [&root, &other] {
+            app.repositories.insert(path.clone(), Repository::default());
+        }
+        app.pick = Some(other);
+        let info = xml::Info {
+            url: "file:///repo/trunk".into(),
+            repository: "file:///repo".into(),
+            uuid: "repo".into(),
+            revision: 1,
+            file: false,
+        };
+        for (pending, chinese, title, summary, label, icon) in [
+            (
+                Pending::Choose {
+                    operation: Operation::Switch,
+                    root: root.clone(),
+                    info: info.clone(),
+                    candidates: Vec::new(),
+                },
+                false,
+                "Switch branch / tag",
+                None,
+                "Choose…",
+                "winc:git-branch",
+            ),
+            (
+                Pending::Preview {
+                    plan: MergePlan {
+                        root: root.clone(),
+                        source: "file:///repo/branches/test".into(),
+                        changes: None,
+                        target: info,
+                    },
+                    summary: "1 个冲突".into(),
+                },
+                true,
+                "合并预演已就绪",
+                Some("1 个冲突"),
+                "确认合并…",
+                "winc:diff",
+            ),
+            (
+                Pending::SwitchAfterCopy {
+                    root: root.clone(),
+                    url: "file:///repo/branches/created".into(),
+                },
+                true,
+                "分支或标签已创建",
+                None,
+                "立即切换…",
+                "winc:sync",
+            ),
+        ] {
+            app.pending_branch = Some(pending);
+            app.chinese = chinese;
+            let card = app.branch_bar().unwrap();
+            assert_eq!(card["style"], "card");
+            assert_eq!(card["gap"], 6);
+            let children = card["children"].as_array().unwrap();
+            assert_eq!(children[0]["text"], format!("{} · {title}", root.display()));
+            assert_eq!(children.len(), 2 + usize::from(summary.is_some()));
+            if let Some(summary) = summary {
+                assert_eq!(
+                    children[1],
+                    json!({"type":"text","muted":true,"text":summary})
+                );
+            }
+            assert_eq!(
+                children.last().unwrap(),
+                &json!({"type":"box","direction":"row","center":true,"gap":6,"children":[
+                    {"type":"button","id":"branch-continue","text":label,"icon":icon,"primary":true},
+                    {"type":"button","id":"branch-dismiss","text":if chinese { "取消" } else { "Cancel" }}
+                ]})
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -123,6 +207,17 @@ pub(super) enum Pending {
         root: PathBuf,
         url: String,
     },
+}
+
+fn branch_card_text(chinese: bool, key: &str) -> &'static str {
+    static LOCALES: LazyLock<[BTreeMap<String, String>; 2]> = LazyLock::new(|| {
+        [
+            include_str!("../../locales/en-US.json"),
+            include_str!("../../locales/zh-CN.json"),
+        ]
+        .map(|source| serde_json::from_str(source).expect("valid bundled SVN translations"))
+    });
+    LOCALES[usize::from(chinese)][key].as_str()
 }
 
 pub(super) struct MergePlan {
@@ -214,30 +309,47 @@ impl<W: Write + 'static> Workspace<W> {
 
     pub(super) fn branch_bar(&self) -> Option<Value> {
         let pending = self.pending_branch.as_ref()?;
-        let (status, label, icon) = match pending {
-            Pending::Choose { operation, .. } => (
+        let (root, title, label, icon, summary) = match pending {
+            Pending::Choose {
+                operation, root, ..
+            } => (
+                root,
                 operation.title(self),
                 self.tr("Choose…", "选择…"),
                 "winc:git-branch",
+                None,
             ),
-            Pending::Preview { summary, .. } => (
-                summary.as_str(),
+            Pending::Preview { plan, summary } => (
+                &plan.root,
+                branch_card_text(self.chinese, "branchMergePreviewReady"),
                 self.tr("Review merge…", "确认合并…"),
                 "winc:diff",
+                Some(summary),
             ),
-            Pending::SwitchAfterCopy { .. } => (
+            Pending::SwitchAfterCopy { root, .. } => (
+                root,
                 self.tr("Branch or tag created", "分支或标签已创建"),
                 self.tr("Switch…", "立即切换…"),
                 "winc:sync",
+                None,
             ),
         };
-        Some(json!({"type":"box","id":"svn-branch-step","children":[
-            {"type":"text","muted":true,"text":status},
-            {"type":"box","direction":"row","gap":4,"children":[
-                {"type":"button","id":"branch-continue","text":label,"icon":icon},
-                icon_button("branch-dismiss",self.tr("Dismiss","关闭"),"winc:stop",false)
-            ]}
-        ]}))
+        let names = ui::short_repo_names(self.repositories.keys().map(PathBuf::as_path));
+        let name = names
+            .get(root.as_path())
+            .cloned()
+            .unwrap_or_else(|| ui::name(root));
+        let mut children = vec![json!({"type":"text","text":format!("{name} · {title}")})];
+        if let Some(summary) = summary {
+            children.push(json!({"type":"text","muted":true,"text":summary}));
+        }
+        children.push(json!({"type":"box","direction":"row","center":true,"gap":6,"children":[
+            {"type":"button","id":"branch-continue","text":label,"icon":icon,"primary":true},
+            {"type":"button","id":"branch-dismiss","text":branch_card_text(self.chinese,"branchCancel")}
+        ]}));
+        Some(
+            json!({"type":"box","id":"svn-branch-step","style":"card","gap":6,"children":children}),
+        )
     }
 
     pub(super) fn resume_branch(&mut self) -> Result<(), String> {

@@ -3812,6 +3812,21 @@ fn merge_preview_preserves_the_working_copy_and_conflict_opens_native_merge() {
     let revision: u64 = revision.trim().parse().unwrap();
     let range = format!("{revision}-{}", revision + 1);
     enter(&mut plugin, &range, "Revisions", "e.g. 123,125 or 120-125");
+    let preview = plugin.until(|frame| {
+        frame["method"] == "winc/render"
+            && frame["params"]["page"] == "changes"
+            && find_node(&frame["params"]["nodes"], "svn-branch-step")
+                .is_some_and(|card| card["children"][0]["text"] == "copy · Merge preview ready")
+    });
+    let card = page_node(&preview, "svn-branch-step");
+    assert_eq!(card["style"], "card");
+    assert_eq!(card["children"][1]["muted"], true);
+    assert!(
+        card["children"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("1 conflict")
+    );
     let confirm_merge = plugin.next("winc/showPick");
     assert!(
         confirm_merge["params"]["items"][1]["label"]
