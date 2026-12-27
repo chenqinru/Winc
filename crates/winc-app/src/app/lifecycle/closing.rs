@@ -8,6 +8,7 @@ use winc_i18n::t;
 
 use crate::app::git::form::FormKind;
 use crate::app::plugins::code::PageLimit;
+use crate::app::terminal::Dock;
 use crate::app::workspace::ClosedView;
 use crate::app::{AlertButton, AlertKey};
 
@@ -1064,9 +1065,15 @@ impl App {
             }
             CloseRequest::CloseWindow => self.close_window_now(),
             CloseRequest::Switch(folder) => {
+                let dock_on_page = self.shown_dock_page().is_some()
+                    || (!self.terminal.dock_has_tabs(Dock::Primary)
+                        && self.dock_page_tabs().next().is_some());
                 self.stage_closed_workspace();
                 self.remove_all_tabs();
                 self.close_all_terminal_tabs();
+                if dock_on_page {
+                    self.set_dock_open(Dock::Primary, false);
+                }
                 self.open_folder_now(&folder);
             }
             CloseRequest::CloseFolder(disconnect) => {

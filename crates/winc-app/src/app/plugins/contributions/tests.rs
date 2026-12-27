@@ -1,6 +1,8 @@
 //! 检查跨平台的工具、命令和快捷键选择，以及命令条件的冲突判定。
 
 use super::*;
+use crate::app::CloseRequest;
+use crate::app::terminal::{Dock, TermTab};
 
 fn manifest(id: &str, entries: &str) -> InstalledPlugin {
     let text = r#"{"id":"ID","name":"ID","version":"1.0.0","winc":">=0.2.0",
@@ -288,6 +290,78 @@ fn hiding_docked_pages_closes_the_tabs_without_stealing_editor_focus() {
     );
     assert_eq!(app.focus, Focus::Editor);
     assert_eq!(app.editor.active().unwrap().id, document);
+}
+
+fn workspace_switch_with_svn_history() -> (App, tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("old");
+    let target = dir.path().join("new");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    let mut app = bundled_svn_app(winc_editor::Editor::default());
+    app.config.terminal_enabled = Some(true);
+    app.open_folder_now(&source);
+    app.show_plugin_dock_page("winc.svn", "history");
+    assert!(app.shown_dock_page().is_some());
+    assert!(app.terminal.dock_visible(Dock::Primary));
+    let target = winc_config::files::canonicalize(&target).unwrap();
+    (app, dir, target)
+}
+
+#[test]
+fn switching_workspace_from_a_plugin_dock_does_not_open_a_terminal() {
+    for page_shown in [true, false] {
+        let (mut app, _dir, target) = workspace_switch_with_svn_history();
+        if !page_shown {
+            app.select_dock_page(None);
+            assert!(app.shown_dock_page().is_none());
+        }
+        assert!(app.dock_page_tabs().next().is_some());
+        assert!(!app.terminal.dock_has_tabs(Dock::Primary));
+        app.request_close(CloseRequest::Switch(target.clone()));
+        assert_eq!(app.editor.root(), Some(target.as_path()));
+        assert!(!app.terminal.dock_visible(Dock::Primary));
+        assert!(!app.terminal.dock_has_tabs(Dock::Primary));
+
+        app.set_plugin_page_visible("winc.svn", "history", false);
+        assert!(app.dock_page_tabs().next().is_none());
+        assert!(!app.terminal.dock_visible(Dock::Primary));
+    }
+}
+
+#[test]
+fn switching_workspace_from_a_terminal_keeps_the_terminal_open() {
+    let (mut app, _dir, target) = workspace_switch_with_svn_history();
+    let tab = TermTab::new(1, app.terminal_size());
+    app.terminal.tabs.push(tab);
+    app.focus_terminal_dock(Dock::Primary);
+    assert!(app.shown_dock_page().is_none());
+    assert!(app.dock_page_tabs().next().is_some());
+    assert!(app.terminal.dock_has_tabs(Dock::Primary));
+
+    app.request_close(CloseRequest::Switch(target.clone()));
+    assert_eq!(app.editor.root(), Some(target.as_path()));
+    assert!(app.terminal.dock_visible(Dock::Primary));
+    assert!(app.terminal.dock_has_tabs(Dock::Primary));
+    app.set_plugin_page_visible("winc.svn", "history", false);
+    assert!(app.terminal.dock_visible(Dock::Primary));
+}
+
+#[test]
+fn terminal_session_keeps_tabs_but_saves_the_dock_as_closed_behind_a_plugin_page() {
+    let (mut app, _dir, _) = workspace_switch_with_svn_history();
+    let cwd = app.editor.root().unwrap().to_path_buf();
+    let mut tab = TermTab::new(1, app.terminal_size());
+    tab.cwd = cwd.as_os_str().as_encoded_bytes().to_vec();
+    app.terminal.tabs.push(tab);
+
+    let saved = app.terminal_session_with_tabs(&[]).unwrap();
+    assert_eq!(saved.tabs, [cwd]);
+    assert!(!saved.open);
+
+    app.focus_terminal_dock(Dock::Primary);
+    let saved = app.terminal_session_with_tabs(&[]).unwrap();
+    assert!(saved.open);
 }
 
 fn svn_tree(docked: bool) -> (App, winc_editor::DocumentId, &'static str) {

@@ -108,7 +108,7 @@ impl App {
                 .filter(|_| saving)
                 .map(|s| s.output.clone())
                 .collect(),
-            open: t.primary.open,
+            open: t.primary.open && self.shown_dock_page().is_none(),
             other_open: t.other.open && groups.iter().any(|g| g.other_dock),
             maximized: t.primary.maximized,
             other_maximized: t.other.maximized && groups.iter().any(|g| g.other_dock),
