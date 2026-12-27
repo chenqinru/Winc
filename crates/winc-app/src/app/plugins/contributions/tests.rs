@@ -512,6 +512,123 @@ fn status_icon_draws_inside_the_item_and_adds_to_its_hit_width() {
 }
 
 #[test]
+fn full_plugin_columns_fill_the_painted_area_and_report_their_width() {
+    use crate::app::plugins::code::CodePage;
+    use crate::app::plugins::pages::{PageState, PageWidth};
+    use crate::app::snapshot::OffscreenRenderer;
+    use cpui_render::Renderer;
+    use std::time::{Duration, Instant};
+    use winc_config::Json;
+
+    let plugin = "fixture.width";
+    let mut app = App::for_test(winc_editor::Editor::default(), Config::default());
+    app.plugins = Some(Box::default());
+    app.code_fake_plugin(plugin).unwrap().pages = [("editor", false), ("dock", true)]
+        .map(|(id, dock)| CodePage {
+            id: id.into(),
+            title: id.into(),
+            opens: Vec::new(),
+            preview: None,
+            sidebar: false,
+            section: false,
+            panel: false,
+            dock,
+            icon: None,
+        })
+        .into();
+    let mut renderer = Renderer::offscreen(2200.0, 840.0, 1.0, app.palette.frame_bg)
+        .unwrap()
+        .with_threads(1);
+    renderer.set_font_system(app.frame.fonts.clone());
+    app.frame.renderer = Some(OffscreenRenderer::unpooled(renderer));
+    app.measure_fonts();
+    let doc = app.show_code_page(plugin, "editor", None).unwrap().0;
+    app.show_plugin_dock_page(plugin, "dock");
+    let dock = app.shown_dock_page().unwrap();
+    app.relayout();
+    app.code_fake_start(plugin, "test");
+
+    let render = |app: &mut App, page, mode: &str| {
+        let nodes = r#"[
+            {"type":"box","direction":"row","gap":6,"children":[
+                {"type":"box","id":"left","maxHeight":160,"children":[
+                    {"type":"tree","id":"rows","items":[{"id":"left-row","text":"Revision"}]}]},
+                {"type":"box","id":"right","maxHeight":160,"children":[
+                    {"type":"tree","id":"details","items":[{"id":"right-row","text":"File"}]}]}
+            ]}
+        ]"#;
+        app.code_message(plugin, &format!(
+            r#"{{"method":"winc/render","params":{{"page":"{page}","width":"{mode}","nodes":{nodes}}}}}"#
+        ));
+    };
+    let update = |app: &mut App, mode: &str| {
+        app.code_message(plugin, &format!(
+            r#"{{"method":"winc/update","params":{{"page":"editor","id":"rows"{mode},"node":{{"type":"tree","items":[{{"id":"left-row","text":"Revision"}}]}}}}}}"#
+        ));
+    };
+    let mode = |app: &App| match &app.plugin_page(doc).unwrap().state {
+        PageState::Ready(tree) => tree.width,
+        _ => panic!("plugin page has not rendered"),
+    };
+    render(&mut app, "editor", "unknown");
+    assert_eq!(mode(&app), PageWidth::Standard);
+    update(&mut app, r#","width":"wide""#);
+    assert_eq!(mode(&app), PageWidth::Wide);
+    update(&mut app, r#","width":"full""#);
+    assert_eq!(mode(&app), PageWidth::Full);
+    update(&mut app, r#","width":"wide""#);
+    update(&mut app, "");
+    assert_eq!(mode(&app), PageWidth::Full);
+    render(&mut app, "editor", "wide");
+    assert_eq!(mode(&app), PageWidth::Wide);
+
+    let now = Instant::now();
+    app.code_tick(now);
+    app.code_fake_sent(plugin);
+    render(&mut app, "editor", "full");
+    render(&mut app, "dock", "full");
+    app.code_tick(now + Duration::from_millis(110));
+    app.paint_now();
+    let resized: Vec<_> = app
+        .code_fake_sent(plugin)
+        .iter()
+        .filter_map(|message| Json::parse(message))
+        .filter(|message| message.get("method").and_then(Json::as_str) == Some("winc/pageResized"))
+        .collect();
+    for (doc, name, padding) in [(doc, "editor", 32.0), (dock, "dock", 8.0)] {
+        let area = app.page_area(doc);
+        let expected = (area.w - 2.0 * padding).floor();
+        assert!(expected > 1200.0);
+        assert!(
+            resized.iter().any(|frame| {
+                let params = frame.get("params").unwrap();
+                params.get("page").and_then(Json::as_str) == Some(name)
+                    && params.get("width").and_then(Json::as_number) == Some(f64::from(expected))
+            }),
+            "{name}: {resized:?}"
+        );
+        let hit = |id: &str| {
+            app.hits
+                .plugin_page
+                .iter()
+                .find(|(_, hit)| hit.doc == doc && &*hit.id == id)
+                .unwrap()
+                .0
+        };
+        let (list, detail) = (hit("rows"), hit("details"));
+        assert!((list.x - area.x - padding).abs() <= 1.0, "{name}: {list:?}");
+        assert!(
+            (area.right() - detail.right() - padding).abs() <= 2.0,
+            "{name}: {detail:?}"
+        );
+        assert!(
+            (list.w - detail.w).abs() <= 1.0,
+            "{name}: {list:?} {detail:?}"
+        );
+    }
+}
+
+#[test]
 fn picker_blink_rebuilds_hits_for_a_visible_plugin_sidebar() {
     use crate::app::Hover;
     use crate::app::lifecycle::damage::FrameDamage;

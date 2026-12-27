@@ -711,13 +711,21 @@ impl PageNode {
     }
 }
 
+/// 正文列的宽度模式，按可用宽度由小到大排列。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum PageWidth {
+    #[default]
+    Standard,
+    Wide,
+    Full,
+}
+
 /// 页面的内容：顶层节点、标识索引、散列和版本号。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PageTree {
     /// 顶层的节点，自上而下排列。
     pub roots: Nodes,
-    /// 是否使用宽正文列。
-    pub wide: bool,
+    pub width: PageWidth,
     /// 内容的版本号，每棵新的或改过的树各不相同，布局据此判断是否重排。
     pub revision: u64,
     /// 内容中是否有动画节点（含未显示的标签页中的），没有时不必为播放做任何事。
@@ -735,7 +743,7 @@ impl PageTree {
     pub(crate) fn new(roots: Vec<PageNode>) -> Self {
         let mut tree = Self {
             roots: roots.into(),
-            wide: false,
+            width: PageWidth::Standard,
             revision: 0,
             animated: false,
             players: Vec::new(),
@@ -763,7 +771,7 @@ impl PageTree {
     /// 仅在比对整页渲染结果时合并顶层散列。
     pub(in crate::app::plugins) fn hash(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
-        self.wide.hash(&mut hasher);
+        self.width.hash(&mut hasher);
         self.roots.hash(&mut hasher);
         hasher.finish()
     }

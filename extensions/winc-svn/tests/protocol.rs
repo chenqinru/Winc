@@ -799,7 +799,7 @@ impl Plugin {
             );
             frame["method"] == "winc/render" && frame["params"]["page"] == to
         });
-        assert_eq!(moved["params"]["width"], "wide");
+        assert_eq!(moved["params"]["width"], "full");
         assert!(find_node(&moved["params"]["nodes"], "cancel-job").is_none());
         moved
     }
@@ -1625,6 +1625,7 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
         json!({"page":"history","width":560,"height":300}),
     );
     let log = plugin.settled("history");
+    assert_eq!(log["params"]["width"], "full");
     let columns = page_node(&log, "log-columns");
     assert_eq!(columns["children"][0]["maxHeight"], 224);
     let entries = page_node(&log, "log-entries");
@@ -1771,6 +1772,7 @@ fn svn_batch_update_and_cleanup_continue_after_a_bad_repository() {
 
     plugin.notify("winc/pageOpened", json!({"page":"output"}));
     let output = plugin.render("output");
+    assert_eq!(output["params"]["width"], "full");
     assert!(find_node(&output["params"]["nodes"], "checkout").is_none());
     assert!(find_node(&output["params"]["nodes"], "add-repo").is_none());
     assert_eq!(page_node(&output, "clear-output")["icon"], "winc:clean");
@@ -3637,7 +3639,7 @@ fn history_moves_between_dock_and_editor_without_reloading_its_selection() {
     plugin.click("history", "log-path-layout");
     let review = plugin.settled("history");
     assert_eq!(page_node(&review, "log-path-layout")["icon"], "winc:list");
-    let carried = plugin.move_log("history", "history-tab", 2, 1000);
+    let carried = plugin.move_log("history", "history-tab", 2, 2200);
     for id in [
         "log-entries",
         "log-review-files",
@@ -3666,6 +3668,7 @@ fn history_moves_between_dock_and_editor_without_reloading_its_selection() {
         json!({"page":"history-tab","tab":2,"width":539,"height":400}),
     );
     let resized = plugin.settled("history-tab");
+    assert_eq!(resized["params"]["width"], "full");
     assert_eq!(page_node(&resized, "log-filter")["value"], "review");
     assert!(find_node(&resized["params"]["nodes"], "log-columns").is_none());
     plugin.notify(

@@ -447,7 +447,7 @@ impl<W: Write + 'static> Workspace<W> {
         };
         self.client.notify(
             "winc/render",
-            json!({"page":view.page.id(),"width":"wide","nodes":self.history_nodes(view.page, view.size)}),
+            json!({"page":view.page.id(),"width":"full","nodes":self.history_nodes(view.page, view.size)}),
         );
     }
 
@@ -1177,6 +1177,22 @@ mod tests {
         let panels = columns["children"].as_array().unwrap();
         assert_eq!(panels[0]["maxHeight"], 250);
         assert_eq!(panels[1]["maxHeight"], 250);
+        // Both boxes share the available row width and keep independent scroll areas.
+        let expanded = app.history_nodes(
+            Page::Editor,
+            Size {
+                width: 2300.0,
+                height: 940.0,
+            },
+        );
+        let expanded_panels = node(&expanded, "log-columns")["children"]
+            .as_array()
+            .unwrap();
+        for (panel, id) in expanded_panels.iter().zip(["log-list", "log-detail"]) {
+            assert_eq!(panel["id"], id);
+            assert_eq!(panel["maxHeight"], 900);
+            assert!(panel.get("width").is_none());
+        }
         let list = node(panels[0]["children"].as_array().unwrap(), "log-entries");
         assert_eq!(list["selected"], "rev:0");
         assert!(list.get("searchable").is_none());

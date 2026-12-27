@@ -27,7 +27,9 @@ use winc_typeset::{LaidBlock, Memo};
 use super::*;
 use crate::app::Focus;
 use crate::app::plugins::page_input::{HitKind, PageDrop, PageHit};
-use crate::app::plugins::pages::{IconPixels, LinkTarget, PageField, PageState, Reveal, Tone};
+use crate::app::plugins::pages::{
+    IconPixels, LinkTarget, PageField, PageState, PageWidth, Reveal, Tone,
+};
 use crate::plugin_page::{
     BUTTON_H, CodeLines, LIST_GAP, LIST_MARKER_GAP, Labels, LayoutKey, ListItem, PROGRESS_H,
     PageBars, PageLayout, PageMeasure, PageRow, RowKind, TypesetJob, code_line, code_size,
@@ -144,7 +146,7 @@ fn draw_failed(
     message: Arc<str>,
     area: Rect,
 ) {
-    let (left, width) = page_column(area, false);
+    let (left, width) = page_column(area, PageWidth::Standard, false);
     let pad = app.plugin_page(doc).map_or(0.0, page_pad);
     let message = failure_label(app, frame, doc, message, width);
     let row = Rect::new(left, area.y + pad, width, 20.0);
@@ -484,7 +486,7 @@ fn draw_ready(app: &mut App, frame: &mut Frame<'_>, doc: DocumentId, area: Rect)
     };
     let (tree, sidebar) = (Arc::clone(tree), page.sidebar || page.section);
     let docked = page.docked();
-    let (left, width) = page_column(area, tree.wide);
+    let (left, width) = page_column(area, tree.width, page.dock);
     let pad = page_pad(page);
     let mut bars = cached
         .as_mut()

@@ -38,8 +38,11 @@ impl App {
         if !(page.section || self.page_visible(doc)) || area.w <= 0.0 || area.h <= 0.0 {
             return None;
         }
-        let wide = matches!(&page.state, PageState::Ready(tree) if tree.wide);
-        let (_, width) = page_column(area, wide);
+        let mode = match &page.state {
+            PageState::Ready(tree) => tree.width,
+            _ => Default::default(),
+        };
+        let (_, width) = page_column(area, mode, page.dock);
         Some([width, (area.h - page_pad(page) * 2.0).max(0.0)])
     }
 

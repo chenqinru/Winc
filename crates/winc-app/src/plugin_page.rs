@@ -37,7 +37,7 @@ use crate::app::plugins::page_images::ImageId;
 use crate::app::plugins::pages::controls::{Caption, HIGH, Widget};
 use crate::app::plugins::pages::{Anim, ImageRef, Media, MediaSource};
 use crate::app::plugins::pages::{LinkTarget, PageTree, PageView, TextTarget, Tone};
-use crate::app::plugins::pages::{MAX_DEPTH, PageState, PluginPage};
+use crate::app::plugins::pages::{MAX_DEPTH, PageState, PageWidth, PluginPage};
 use flow::{Flow, between, block_key, block_ranges, gap_kind};
 use progress::{Lines, Progress};
 
@@ -673,17 +673,42 @@ pub(crate) struct PageLayout {
 }
 
 /// 返回页面区域 `area` 中正文列的左边和宽度（逻辑像素）。
-pub(crate) fn page_column(area: Rect, wide: bool) -> (f32, f32) {
-    let pad = if area.w >= 600.0 {
+pub(crate) fn page_column(area: Rect, mode: PageWidth, dock: bool) -> (f32, f32) {
+    let pad = if mode == PageWidth::Full && dock {
+        DOCK_PAGE_PAD
+    } else if area.w >= 600.0 {
         SIDE_PAD
     } else {
         SIDE_PAD_NARROW
     };
-    let width = (area.w - pad * 2.0)
-        .clamp(1.0, if wide { 1200.0 } else { MAX_WIDTH })
-        .floor();
+    let max = match mode {
+        PageWidth::Standard => MAX_WIDTH,
+        PageWidth::Wide => 1200.0,
+        PageWidth::Full => f32::INFINITY,
+    };
+    let width = (area.w - pad * 2.0).clamp(1.0, max).floor();
     let left = (area.x + (area.w - width) / 2.0).round();
     (left, width)
+}
+
+#[test]
+fn page_columns_keep_the_original_caps_and_use_compact_full_dock_padding() {
+    let area = Rect::new(100.0, 0.0, 2400.0, 300.0);
+    for dock in [false, true] {
+        assert_eq!(page_column(area, PageWidth::Standard, dock), (940.0, 720.0));
+        assert_eq!(page_column(area, PageWidth::Wide, dock), (700.0, 1200.0));
+    }
+    assert_eq!(page_column(area, PageWidth::Full, false), (132.0, 2336.0));
+    assert_eq!(page_column(area, PageWidth::Full, true), (108.0, 2384.0));
+
+    let narrow = Rect::new(100.0, 0.0, 500.0, 300.0);
+    assert_eq!(
+        page_column(narrow, PageWidth::Standard, true),
+        (120.0, 460.0)
+    );
+    assert_eq!(page_column(narrow, PageWidth::Wide, false), (120.0, 460.0));
+    assert_eq!(page_column(narrow, PageWidth::Full, false), (120.0, 460.0));
+    assert_eq!(page_column(narrow, PageWidth::Full, true), (108.0, 484.0));
 }
 
 /// 返回页面 `page` 的内容上下的留白（逻辑像素），随页面所在的位置取值。侧栏视图和收缩栏的内容

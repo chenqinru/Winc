@@ -273,8 +273,10 @@ impl<W: Write + 'static> Workspace<W> {
                 "SVN command output will appear here.", "执行 SVN 命令后，输出会显示在这里。"
             )}));
         }
-        self.client
-            .notify("winc/render", json!({"page":"output","nodes":nodes}));
+        self.client.notify(
+            "winc/render",
+            json!({"page":"output","width":"full","nodes":nodes}),
+        );
     }
 
     pub(super) fn render_changes(&mut self) {

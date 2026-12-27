@@ -32,7 +32,7 @@ use crate::app::lsp::{LineToken, token_kind};
 use crate::app::plugins::pages::{
     Blob, MAX_BOX, MAX_CELL_TEXT, MAX_DEPTH, MAX_FIELD_TEXT, MAX_FRAMES, MAX_HOTSPOTS, MAX_IMAGE,
     MAX_MARKDOWN, MAX_NODES, MAX_PAGE_CELLS, MAX_PIXELS, MAX_SVG, MAX_TABLE_CELLS,
-    MAX_TABLE_COLUMNS, MIN_FRAME_MS, PageNode, PageTree, URL_KEY,
+    MAX_TABLE_COLUMNS, MIN_FRAME_MS, PageNode, PageTree, PageWidth, URL_KEY,
 };
 use winc_i18n::t;
 use winc_syntax::Token;
@@ -311,8 +311,8 @@ pub(super) enum Inbound {
         id: String,
         /// 通过完整校验的新节点。
         node: Option<Box<PageNode>>,
-        /// 是否将正文列改为宽列。
-        wide: bool,
+        /// 增量更新可以放宽正文列，省略时保持当前宽度。
+        width: PageWidth,
     },
     /// 放入键为 `key` 的图片，`blob` 为 `None` 时删除这个键的图片。
     PutImage {
@@ -599,6 +599,14 @@ pub(super) fn clip(text: &str, max: usize) -> String {
     }
 }
 
+fn page_width(params: &Json) -> PageWidth {
+    match params.get("width").and_then(Json::as_str) {
+        Some("full") => PageWidth::Full,
+        Some("wide") => PageWidth::Wide,
+        _ => PageWidth::Standard,
+    }
+}
+
 /// 读取 `winc/render` 的参数。
 fn render(params: &Json, icons: &PageIcons) -> Result<Inbound, Reason> {
     let bad = |field| Reason::BadParams {
@@ -613,7 +621,7 @@ fn render(params: &Json, icons: &PageIcons) -> Result<Inbound, Reason> {
     if !tree.valid_views() {
         return Err(bad("nodes"));
     }
-    tree.wide = params.get("width").and_then(Json::as_str) == Some("wide");
+    tree.width = page_width(params);
     Ok(Inbound::Render {
         page: page.to_owned(),
         tab,
@@ -644,7 +652,7 @@ fn update(params: &Json, icons: &PageIcons) -> Result<Inbound, Reason> {
         )),
     };
     Ok(Inbound::Update {
-        wide: params.get("width").and_then(Json::as_str) == Some("wide"),
+        width: page_width(params),
         page: page.to_owned(),
         tab,
         id: id.to_owned(),

@@ -2,7 +2,7 @@
 
 use super::*;
 
-use crate::app::plugins::pages::{MAX_NODES, PluginPage, PluginPages};
+use crate::app::plugins::pages::{MAX_NODES, PageWidth, PluginPage, PluginPages};
 
 /// 同一轮读取和续传共用配额，单棵树可独占一轮。
 #[derive(Default)]
@@ -126,7 +126,7 @@ impl App {
 #[derive(Clone)]
 pub(super) enum Operation {
     Render(Arc<PageTree>),
-    Update(String, Option<Arc<PageNode>>, bool),
+    Update(String, Option<Arc<PageNode>>, PageWidth),
     Title(String),
     Input {
         id: String,
@@ -271,7 +271,7 @@ impl Broadcast {
 
     /// 按组创建新树，旧树在各标签完成切换前仍可读取。
     fn prepare(&mut self, work: &mut Work) {
-        let Operation::Update(id, node, wide) = &mut self.operation else {
+        let Operation::Update(id, node, width) = &mut self.operation else {
             return;
         };
         let Some((tree, _)) = self.groups.last() else {
@@ -301,9 +301,10 @@ impl Broadcast {
             .and_then(|n| n.id.clone())
             .filter(|own| !tree.contains(own) || tree.under(id, own))
             .unwrap_or_else(|| Arc::from(id));
-        let result = Arc::make_mut(&mut tree).publish(id, node.clone());
+        let published = Arc::make_mut(&mut tree);
+        let result = published.publish(id, node.clone());
         debug_assert!(result.is_ok());
-        Arc::make_mut(&mut tree).wide |= *wide;
+        published.width = published.width.max(*width);
         self.ready = Some(Delivery {
             tree,
             docs,
