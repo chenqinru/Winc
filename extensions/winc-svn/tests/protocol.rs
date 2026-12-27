@@ -2500,6 +2500,233 @@ fn layout_repo(dir: &std::path::Path) -> (String, std::path::PathBuf) {
 }
 
 #[test]
+fn history_exports_selected_svn_revisions_as_a_directory_zip() {
+    use std::{collections::BTreeMap, io::Read, path::Path};
+
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let alpha = workspace.join("alpha");
+    let beta = workspace.join("beta");
+    create_copy(temp.path(), "repo-a", &alpha);
+    create_copy(temp.path(), "repo-b", &beta);
+    for copy in [&alpha, &beta] {
+        fs::create_dir(copy.join("src")).unwrap();
+        fs::write(copy.join("src/中文.txt"), "first revision\n").unwrap();
+        svn(copy, "svn", &["add", "src"]);
+    }
+    for name in ["old-z.txt", "old-a.txt", "kept.txt"] {
+        fs::write(alpha.join(name), "seed\n").unwrap();
+        svn(&alpha, "svn", &["add", name]);
+    }
+    svn(&alpha, "svn", &["commit", "-m", "alpha seed"]);
+    svn(&beta, "svn", &["commit", "-m", "beta seed"]);
+
+    let binary = vec![0; (8 << 20) + 17];
+    fs::write(alpha.join("src/blob.bin"), &binary).unwrap();
+    fs::write(alpha.join("src/中文.txt"), "selected r2\n").unwrap();
+    fs::write(alpha.join("kept.txt"), "selected r2\n").unwrap();
+    svn(&alpha, "svn", &["add", "src/blob.bin"]);
+    svn(
+        &alpha,
+        "svn",
+        &[
+            "propset",
+            "svn:mime-type",
+            "application/octet-stream",
+            "src/blob.bin",
+        ],
+    );
+    svn(&alpha, "svn", &["commit", "-m", "alpha second"]);
+    fs::write(alpha.join("kept.txt"), "unselected r3\n").unwrap();
+    svn(&alpha, "svn", &["commit", "-m", "alpha third"]);
+
+    fs::write(alpha.join("src/中文.txt"), "selected r4\n").unwrap();
+    svn(&alpha, "svn", &["rm", "old-z.txt", "old-a.txt"]);
+    fs::create_dir(alpha.join("empty")).unwrap();
+    svn(&alpha, "svn", &["add", "empty"]);
+    svn(&alpha, "svn", &["commit", "-m", "alpha fourth"]);
+    fs::write(alpha.join("src/中文.txt"), "uncommitted working copy\n").unwrap();
+
+    let exports = temp.path().join("导出");
+    fs::create_dir(&exports).unwrap();
+    let mut plugin = Plugin::start_localized(&workspace, &temp.path().join("state"), "zh-CN");
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":1000,"height":480}),
+    );
+    let log = plugin.settled("history");
+    let id = |subject: &str| {
+        page_node(&log, "log-entries")["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["text"].as_str().unwrap().ends_with(subject))
+            .unwrap()["id"]
+            .clone()
+    };
+    let select = |plugin: &mut Plugin, selected: Vec<Value>| {
+        plugin.notify(
+            "winc/change",
+            json!({
+                "page":"history","id":"log-entries","property":"selectedItems","value":selected
+            }),
+        );
+        let log = plugin.settled("history");
+        let button = page_node(&log, "log-export-zip");
+        assert_eq!(button["icon"], "winc:download");
+        assert_eq!(button["tooltip"], "按目录结构导出 ZIP");
+        assert_eq!(button["disabled"], false);
+    };
+    let choose = |plugin: &mut Plugin, name: &str| {
+        plugin.click("history", "log-export-zip");
+        let save = plugin.next("winc/saveFile");
+        assert_eq!(save["params"]["defaultName"], name);
+        assert_eq!(save["params"]["extensions"], json!(["zip"]));
+        save
+    };
+    let unzip = |path: &Path| {
+        let mut zip = zip::ZipArchive::new(fs::File::open(path).unwrap()).unwrap();
+        let mut entries = BTreeMap::new();
+        for index in 0..zip.len() {
+            let mut file = zip.by_index(index).unwrap();
+            assert!(file.enclosed_name().is_some());
+            assert!(!file.is_dir());
+            assert_eq!(file.compression(), zip::CompressionMethod::Deflated);
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes).unwrap();
+            assert!(
+                entries
+                    .insert(file.name().unwrap().into_owned(), bytes)
+                    .is_none()
+            );
+        }
+        entries
+    };
+
+    select(&mut plugin, vec![id("alpha second")]);
+    let cancelled = choose(&mut plugin, "alpha-r2.zip");
+    plugin.answer(&cancelled, Value::Null);
+    plugin.settled("history");
+    assert_eq!(fs::read_dir(&exports).unwrap().count(), 0);
+
+    let single_path = exports.join("single.zip");
+    let single = choose(&mut plugin, "alpha-r2.zip");
+    assert!(single["params"].get("defaultDir").is_none());
+    plugin.answer(&single, json!(single_path));
+    let notice = plugin.next("winc/notify");
+    assert_eq!(notice["params"]["level"], "info");
+    assert_eq!(
+        notice["params"]["message"],
+        format!(
+            "已导出 3 个文件，删除清单 0 项。\n{}",
+            single_path.display()
+        )
+    );
+    plugin.settled("history");
+    let single = unzip(&single_path);
+    assert_eq!(single.len(), 3);
+    assert_eq!(single["src/中文.txt"], b"selected r2\n");
+    assert_eq!(single["src/blob.bin"], binary);
+    assert!(!single.contains_key("DELETED_FILES.txt"));
+
+    select(&mut plugin, vec![id("alpha fourth"), id("alpha second")]);
+    let aggregate_path = exports.join("aggregate.zip");
+    let aggregate = choose(&mut plugin, "alpha-r2-r4.zip");
+    assert_eq!(aggregate["params"]["defaultDir"], json!(exports));
+    plugin.answer(&aggregate, json!(aggregate_path));
+    let notice = plugin.next("winc/notify");
+    assert_eq!(
+        notice["params"]["message"],
+        format!(
+            "已导出 3 个文件，删除清单 2 项。\n{}",
+            aggregate_path.display()
+        )
+    );
+    plugin.settled("history");
+    let combined = unzip(&aggregate_path);
+    assert_eq!(combined.len(), 4);
+    assert_eq!(combined["src/中文.txt"], b"selected r4\n");
+    assert_eq!(combined["kept.txt"], b"selected r2\n");
+    assert_eq!(combined["DELETED_FILES.txt"], b"old-a.txt\nold-z.txt\n");
+    assert!(!combined.contains_key("empty"));
+
+    select(&mut plugin, vec![id("alpha fourth"), id("beta seed")]);
+    let cross_path = exports.join("cross.zip");
+    let cross = choose(&mut plugin, "svn-export-2revs.zip");
+    plugin.answer(&cross, json!(cross_path));
+    assert_eq!(plugin.next("winc/notify")["params"]["level"], "info");
+    plugin.settled("history");
+    let cross = unzip(&cross_path);
+    assert_eq!(cross.len(), 3);
+    assert_eq!(cross["alpha/src/中文.txt"], b"selected r4\n");
+    assert_eq!(cross["beta/src/中文.txt"], b"first revision\n");
+    assert_eq!(
+        cross["DELETED_FILES.txt"],
+        b"alpha/old-a.txt\nalpha/old-z.txt\n"
+    );
+
+    // A failed export must leave the existing destination intact.
+    let original = fs::read(&cross_path).unwrap();
+    fs::rename(temp.path().join("repo-b"), temp.path().join("unavailable")).unwrap();
+    let failed = choose(&mut plugin, "svn-export-2revs.zip");
+    plugin.answer(&failed, json!(cross_path));
+    assert_eq!(plugin.next("winc/notify")["params"]["level"], "error");
+    assert_eq!(fs::read(&cross_path).unwrap(), original);
+    plugin.finish();
+}
+
+#[test]
+fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let url = repo_url(&temp.path().join("repo"));
+    for revision in 1..=41 {
+        let path = format!("{url}/dir-{revision}");
+        svn(
+            temp.path(),
+            "svn",
+            &["mkdir", &path, "-m", "Create directory"],
+        );
+    }
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":1500,"height":480}),
+    );
+    let first = plugin.settled("history");
+    let more = page_node(&first, "log-pagination");
+    assert_eq!(more["type"], "text");
+    assert_eq!(more["spans"][0], "Showing 40 · ");
+    assert_eq!(
+        more["spans"][1],
+        json!({"text":"Load more","link":"log-more"})
+    );
+    plugin.notify(
+        "winc/input",
+        json!({"page":"history","id":"log-filter","value":"r1"}),
+    );
+    let filtered = plugin.settled("history");
+    assert_eq!(
+        page_node(&filtered, "log-pagination")["spans"][0],
+        "Showing 0 · "
+    );
+    plugin.click("history", "log-more");
+    let last = plugin.settled("history");
+    let rows = page_node(&last, "log-entries")["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["text"], "r1 · Create directory");
+    assert!(find_node(&last["params"]["nodes"], "log-pagination").is_none());
+    plugin.finish();
+}
+
+#[test]
 fn ai_commit_message_uses_selected_context_and_discards_stale_replies() {
     if !available() {
         return;

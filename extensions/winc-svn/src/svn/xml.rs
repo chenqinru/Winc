@@ -197,7 +197,11 @@ pub fn diff_summary(xml: &str) -> Result<Vec<LogChange>, String> {
             Some(LogChange {
                 path: node.text()?.to_owned(),
                 action,
-                file: node.attribute("kind") == Some("file"),
+                kind: if node.attribute("kind") == Some("file") {
+                    PathKind::File
+                } else {
+                    PathKind::Directory
+                },
                 copy: None,
             })
         })
@@ -217,8 +221,32 @@ pub struct LogEntry {
 pub struct LogChange {
     pub path: String,
     pub action: char,
-    pub file: bool,
+    pub kind: PathKind,
     pub copy: Option<(String, u64)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathKind {
+    File,
+    Directory,
+    Unknown,
+}
+
+impl PathKind {
+    fn read(kind: Option<&str>) -> Self {
+        match kind {
+            Some("file") => Self::File,
+            Some("dir") => Self::Directory,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl LogChange {
+    /// Older log responses may omit the kind. Preserve the history viewer's file fallback.
+    pub fn file(&self) -> bool {
+        self.kind != PathKind::Directory
+    }
 }
 
 pub fn log(xml: &str) -> Result<Vec<LogEntry>, String> {
@@ -241,7 +269,7 @@ pub fn log(xml: &str) -> Result<Vec<LogEntry>, String> {
                         Some(LogChange {
                             path: path.text()?.into(),
                             action: path.attribute("action")?.chars().next()?,
-                            file: path.attribute("kind").is_none_or(|kind| kind == "file"),
+                            kind: PathKind::read(path.attribute("kind")),
                             copy: path
                                 .attribute("copyfrom-path")
                                 .zip(path.attribute("copyfrom-rev"))

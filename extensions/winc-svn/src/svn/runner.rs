@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
     process::{Command, ExitStatus, Stdio},
     sync::{
@@ -156,6 +156,7 @@ pub struct Runner {
     pub output_revision: u64,
     cancelled: Arc<AtomicBool>,
     deadline: Option<Instant>,
+    cat_output: Option<std::fs::File>,
 }
 
 impl Default for Runner {
@@ -167,6 +168,7 @@ impl Default for Runner {
             output_revision: 0,
             cancelled: Arc::default(),
             deadline: None,
+            cat_output: None,
         }
     }
 }
@@ -183,6 +185,14 @@ impl Runner {
 
     pub fn set_deadline(&mut self, deadline: Instant) {
         self.deadline = Some(deadline);
+    }
+
+    pub fn set_cat_output(&mut self, output: std::fs::File) {
+        self.cat_output = Some(output);
+    }
+
+    pub fn take_cat_output(&mut self) -> std::fs::File {
+        self.cat_output.take().expect("cat output was set")
     }
 
     pub fn version(&mut self) -> Result<String, String> {
@@ -377,13 +387,28 @@ impl Runner {
         command.args(targets);
         configure(&mut command, cwd);
         let result = if program.is_some() {
-            capture(
-                command,
-                auth.password.as_deref(),
-                &self.cancelled,
-                self.deadline,
-                limit,
-            )
+            let stdout = if args.first().is_some_and(|subcommand| subcommand == "cat") {
+                self.cat_output
+                    .as_mut()
+                    .map(|file| {
+                        file.set_len(0)?;
+                        file.rewind()?;
+                        file.try_clone()
+                    })
+                    .transpose()
+            } else {
+                Ok(None)
+            };
+            stdout.and_then(|stdout| {
+                capture(
+                    command,
+                    auth.password.as_deref(),
+                    &self.cancelled,
+                    self.deadline,
+                    limit,
+                    stdout,
+                )
+            })
         } else {
             Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -586,6 +611,7 @@ fn capture(
     cancelled: &AtomicBool,
     deadline: Option<Instant>,
     limit: Option<u64>,
+    stdout: Option<std::fs::File>,
 ) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut child = command
         .stdin(if password.is_some() {
@@ -593,15 +619,16 @@ fn capture(
         } else {
             Stdio::null()
         })
-        .stdout(Stdio::piped())
+        .stdout(stdout.map_or_else(Stdio::piped, Stdio::from))
         .stderr(Stdio::piped())
         .spawn()?;
-    let stdout = child.stdout.take().unwrap();
+    let stdout = child.stdout.take();
     let stderr = child.stderr.take().unwrap();
     thread::scope(|scope| {
-        let stdout = scope.spawn(|| match limit {
-            Some(limit) => read_prefix(stdout, limit),
-            None => read_pipe(stdout),
+        let stdout = scope.spawn(|| match (stdout, limit) {
+            (Some(stdout), Some(limit)) => read_prefix(stdout, limit),
+            (Some(stdout), None) => read_pipe(stdout),
+            (None, _) => Ok(Vec::new()),
         });
         let stderr = scope.spawn(|| read_pipe(stderr));
         if let Some((mut stdin, password)) = child.stdin.take().zip(password) {

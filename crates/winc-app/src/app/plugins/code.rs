@@ -60,7 +60,7 @@ use super::pages::{PageEvent, PageNode, PageState, PageTree};
 use super::*;
 
 pub(crate) use annotations::{Note, NoteKey, NoteMenu, ShownNote, ShownNotes};
-pub(crate) use asks::{FilesAsk, PluginPick};
+pub(crate) use asks::{FilesAsk, PluginPick, SaveFileAsk};
 pub(crate) use marks::FileMark;
 pub(in crate::app::plugins) use page_size::SentSize;
 pub(crate) use process::{CodeStarted, launching_plugins, wait_plugin_launches};

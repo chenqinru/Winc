@@ -410,6 +410,7 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                 ("winc/paste", "page tab id mime data"),
                 ("winc/drop", "page tab id paths"),
                 ("winc/chooseFile", "title extensions multiple paths"),
+                ("winc/saveFile", "title defaultName defaultDir extensions"),
                 (
                     "winc/applyEdit",
                     "document revision edits edits.start edits.end edits.text edits.snippet",

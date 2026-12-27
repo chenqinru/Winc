@@ -137,7 +137,7 @@ impl<W: Write + 'static> Workspace<W> {
                 display.action = change.mark();
                 let path = revisions::display_path(&change.latest.path, prefix.as_deref());
                 let mut row = revisions::change_row(group.file_id(change), &display, path);
-                if display.file {
+                if display.file() {
                     file_count += 1;
                     row.node["menu"] = self.history_file_menu(
                         display.action == 'D' && change.entry.commit.revision == new,
@@ -177,6 +177,13 @@ impl<W: Write + 'static> Workspace<W> {
         if self.history.selected.len() < 2 {
             return Vec::new();
         }
+        self.selected_revisions()
+            .into_values()
+            .map(ReviewRepository::new)
+            .collect()
+    }
+
+    pub(super) fn selected_revisions(&self) -> BTreeMap<&str, Vec<&Entry>> {
         let mut groups = BTreeMap::<_, Vec<_>>::new();
         for entry in self
             .history
@@ -189,7 +196,7 @@ impl<W: Write + 'static> Workspace<W> {
                 .or_default()
                 .push(entry);
         }
-        groups.into_values().map(ReviewRepository::new).collect()
+        groups
     }
 
     pub(super) fn review_file_action(&mut self, item: &str, action: &str) -> Result<(), String> {
@@ -198,7 +205,7 @@ impl<W: Write + 'static> Workspace<W> {
                 let change = group
                     .files
                     .values()
-                    .find(|change| change.latest.file && group.file_id(change) == item)?;
+                    .find(|change| change.latest.file() && group.file_id(change) == item)?;
                 let local = group
                     .entries
                     .iter()

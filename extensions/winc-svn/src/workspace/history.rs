@@ -1,3 +1,4 @@
+mod export;
 mod review;
 mod revisions;
 
@@ -507,6 +508,7 @@ impl<W: Write + 'static> Workspace<W> {
             .map(revision_id)
             .filter(|id| rows.iter().any(|row| row["id"].as_str() == Some(id)))
             .collect();
+        let shown = rows.len();
         let mut list = if rows.is_empty() {
             vec![
                 json!({"type":"text","muted":true,"text": self.tr("No matching revisions", "没有匹配的修订")}),
@@ -518,8 +520,16 @@ impl<W: Write + 'static> Workspace<W> {
             ]
         };
         if self.history.has_more() {
+            let count = if self.chinese {
+                format!("已显示 {shown} 条 · ")
+            } else {
+                format!("Showing {shown} · ")
+            };
             list.push(
-                json!({"type":"button","id":"log-more","text":self.tr("Load more","加载更多")}),
+                json!({"type":"text","id":"log-pagination","muted":true,"spans":[
+                    count,
+                    {"text":self.tr("Load more","加载更多"),"link":"log-more"}
+                ]}),
             );
         }
 
@@ -570,7 +580,7 @@ impl<W: Write + 'static> Workspace<W> {
         let prefix = self
             .history_worktree_info(entry)
             .and_then(revisions::working_copy_prefix);
-        let files = commit.changes.iter().filter(|change| change.file).count();
+        let files = commit.changes.iter().filter(|change| change.file()).count();
         let items: Vec<_> = commit
             .changes
             .iter()
@@ -578,7 +588,7 @@ impl<W: Write + 'static> Workspace<W> {
             .map(|(i, change)| {
                 let path = revisions::display_path(&change.path, prefix.as_deref());
                 let mut row = revisions::change_row(format!("change:{index}:{i}"), change, path);
-                if change.file {
+                if change.file() {
                     row.node["menu"] = self.history_file_menu(change.action == 'D');
                 }
                 row
@@ -630,6 +640,12 @@ impl<W: Write + 'static> Workspace<W> {
                 self.job.is_some(),
             ));
         }
+        children.push(icon_button(
+            "log-export-zip",
+            self.tr("Export ZIP", "按目录结构导出 ZIP"),
+            "winc:download",
+            self.job.is_some(),
+        ));
         json!({"type":"box","id":"log-files-header","direction":"row","gap":4,"children":children})
     }
 
@@ -678,6 +694,7 @@ impl<W: Write + 'static> Workspace<W> {
         let item = params["item"].as_str().unwrap_or("");
         match action {
             "log-more" => return self.more_history(),
+            "log-export-zip" => return self.export_selected_revisions(),
             "log-refresh" => return self.load_history(self.history.target.clone()),
             "log-clear-path" => return self.load_history(Target::All),
             "log-path-layout" => {
@@ -725,7 +742,7 @@ impl<W: Write + 'static> Workspace<W> {
                 .parse::<usize>()
                 .ok()
                 .and_then(|at| entry.commit.changes.get(at))
-                .filter(|file| file.file)
+                .filter(|file| file.file())
                 .cloned()
         {
             let revision = entry.commit.revision;
@@ -1119,7 +1136,11 @@ mod tests {
             .map(|(action, path)| xml::LogChange {
                 path: path.into(),
                 action,
-                file: path != "/src",
+                kind: if path == "/src" {
+                    xml::PathKind::Directory
+                } else {
+                    xml::PathKind::File
+                },
                 copy: None,
             })
             .collect(),
@@ -1133,9 +1154,17 @@ mod tests {
         };
         app.history.entries.push(Entry {
             root: root.clone(),
+            scope: root.clone(),
+            info: info.clone(),
+            commit,
+        });
+        app.history.streams.push(Stream {
+            root: root.clone(),
             scope: root,
             info,
-            commit,
+            end: Some(11),
+            done: false,
+            buffered: VecDeque::new(),
         });
         let narrow_size = Size {
             width: 559.0,
@@ -1152,6 +1181,14 @@ mod tests {
                 .contains("Select a revision")
         );
         assert!(stacked.iter().all(|node| node["id"] != "log-columns"));
+        let list = node(&stacked, "log-list")["children"].as_array().unwrap();
+        assert_eq!(
+            node(list, "log-pagination"),
+            &json!({"type":"text","id":"log-pagination","muted":true,"spans":[
+                "Showing 1 · ",
+                {"text":"Load more","link":"log-more"}
+            ]})
+        );
         let wide_size = Size {
             width: 560.0,
             height: 290.0,
@@ -1258,19 +1295,24 @@ mod tests {
             app.history_details(0)[4]["children"][0]["text"],
             "更改的文件 (4)"
         );
-        app.chinese = false;
-
         app.history.set_filter("not in this revision");
         assert!(app.history.selected.is_empty());
-        assert!(
-            app.history_nodes(Page::Editor, wide_size)
-                .iter()
-                .find(|node| node["id"] == "log-columns")
-                .unwrap()["children"][0]["children"][0]["text"]
-                .as_str()
-                .unwrap()
-                .contains("No matching")
+        let filtered = app.history_nodes(Page::Editor, wide_size);
+        let list = node(&filtered, "log-columns")["children"][0]["children"]
+            .as_array()
+            .unwrap();
+        assert_eq!(list[0]["text"], "没有匹配的修订");
+        assert_eq!(
+            node(list, "log-pagination")["spans"],
+            json!(["已显示 0 条 · ", {"text":"加载更多","link":"log-more"}])
         );
+
+        app.history.streams[0].done = true;
+        let finished = app.history_nodes(Page::Editor, wide_size);
+        let list = node(&finished, "log-columns")["children"][0]["children"]
+            .as_array()
+            .unwrap();
+        assert_eq!(list.len(), 1);
     }
 
     #[test]

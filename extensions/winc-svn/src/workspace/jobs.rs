@@ -44,9 +44,32 @@ pub(super) struct Worker<W> {
     auth_declined: bool,
 }
 
+fn prompt<W>(
+    events: &mpsc::Sender<Event<W>>,
+    cancel: &AtomicBool,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, String> {
+    let (reply, response) = mpsc::channel();
+    events
+        .send(Event::Prompt(method, params, reply))
+        .map_err(|err| err.to_string())?;
+    loop {
+        match response.recv_timeout(Duration::from_millis(50)) {
+            Ok(result) => return result,
+            Err(mpsc::RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {}
+            _ => return Err("SVN operation cancelled".into()),
+        }
+    }
+}
+
 impl<W> Worker<W> {
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed) || self.auth_declined
+    }
+
+    pub fn prompt(&self, method: &'static str, params: Value) -> Result<Value, String> {
+        prompt(&self.events, &self.cancel, method, params)
     }
 
     pub fn run(&mut self, cwd: Option<&Path>, command: &[String]) -> Result<Output, String> {
@@ -58,19 +81,7 @@ impl<W> Worker<W> {
         }
         let events = &self.events;
         let cancel = &self.cancel;
-        let call = |method, params| {
-            let (reply, response) = mpsc::channel();
-            events
-                .send(Event::Prompt(method, params, reply))
-                .map_err(|err| err.to_string())?;
-            loop {
-                match response.recv_timeout(Duration::from_millis(50)) {
-                    Ok(result) => return result,
-                    Err(mpsc::RecvTimeoutError::Timeout) if !cancel.load(Ordering::Relaxed) => {}
-                    _ => return Err("SVN operation cancelled".into()),
-                }
-            }
-        };
+        let call = |method, params| prompt(events, cancel, method, params);
         let notice = |text: &str| {
             let _ = events.send(Event::Notice(text.into()));
         };

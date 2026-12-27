@@ -88,6 +88,8 @@ pub enum Pick {
         /// 允许的扩展名列表。
         extensions: Box<[String]>,
     },
+    /// 系统保存面板的结果直接应答插件。
+    PluginSaveFile(Box<crate::app::plugins::code::SaveFileAsk>),
 }
 
 /// 系统文件对话框的选择模式。
@@ -96,6 +98,15 @@ enum PickMode {
     OpenFile,
     OpenFolder,
     SaveFile,
+}
+
+fn plugin_filter(extensions: &[String]) -> Option<(&'static str, Vec<&str>)> {
+    (!extensions.is_empty()).then(|| {
+        (
+            t!("settings-plugin-input-filter"),
+            extensions.iter().map(String::as_str).collect(),
+        )
+    })
 }
 
 impl Pick {
@@ -125,7 +136,8 @@ impl Pick {
             Pick::SaveAs(_)
             | Pick::SaveProject
             | Pick::ExportSettings
-            | Pick::PluginInputSaveFile { .. } => PickMode::SaveFile,
+            | Pick::PluginInputSaveFile { .. }
+            | Pick::PluginSaveFile(_) => PickMode::SaveFile,
         }
     }
 
@@ -142,7 +154,7 @@ impl Pick {
 
     /// 对话框标题（Linux 桌面门户与 Windows 系统对话框共用，末尾省略号由调用方去除）。
     #[cfg(not(target_os = "macos"))]
-    fn title(&self) -> &'static str {
+    fn title(&self) -> &str {
         match self {
             Pick::Open | Pick::BackgroundImage => t!("cmd-open-file"),
             Pick::OpenProject => t!("cmd-open-project"),
@@ -165,6 +177,8 @@ impl Pick {
             Pick::PluginInputFile { .. } => t!("settings-plugin-input-choose-file"),
             Pick::PluginInputFolder { .. } => t!("settings-plugin-input-choose-folder"),
             Pick::PluginInputSaveFile { .. } => t!("settings-plugin-input-save-file"),
+            Pick::PluginSaveFile(ask) if !ask.request.title.is_empty() => &ask.request.title,
+            Pick::PluginSaveFile(_) => t!("settings-plugin-input-save-file"),
         }
     }
 
@@ -186,14 +200,8 @@ impl Pick {
             Pick::ImportTheme => Some((t!("theme-import-files"), SETTINGS_EXTENSIONS.to_vec())),
             Pick::ImportSettings => Some((t!("settings-files"), SETTINGS_EXTENSIONS.to_vec())),
             Pick::PluginInputFile { extensions, .. }
-            | Pick::PluginInputSaveFile { extensions, .. }
-                if !extensions.is_empty() =>
-            {
-                Some((
-                    t!("settings-plugin-input-filter"),
-                    extensions.iter().map(String::as_str).collect(),
-                ))
-            }
+            | Pick::PluginInputSaveFile { extensions, .. } => plugin_filter(extensions),
+            Pick::PluginSaveFile(ask) => plugin_filter(&ask.request.extensions),
             _ => None,
         }
     }
@@ -206,6 +214,7 @@ impl App {
     /// 门户不可用时由 `App::pick_failed` 说明原因。
     pub(in crate::app) fn pick(&mut self, kind: Pick) {
         let Some(proxy) = self.link.proxy.clone() else {
+            self.cancel_plugin_save_pick(&kind);
             return;
         };
         // 另存为从原目录开始。新文件使用所用语言的扩展名，从已打开的目录开始。
@@ -233,6 +242,7 @@ impl App {
                 (String::new(), dir.clone())
             }
             Pick::PluginInputSaveFile { dir, name, .. } => (name.to_string(), dir.clone()),
+            Pick::PluginSaveFile(ask) => (ask.request.name.clone(), ask.request.dir.clone()),
             Pick::Open
             | Pick::OpenFolder
             | Pick::WslFolder(_)
@@ -257,6 +267,7 @@ impl App {
             use crate::macos::{Panel, show_panel};
 
             let Some(window) = self.window.handle.clone() else {
+                self.cancel_plugin_save_pick(&kind);
                 return;
             };
             let types = filter.as_ref().map_or(&[][..], |(_, exts)| exts.as_slice());
@@ -275,6 +286,10 @@ impl App {
                     name: &name,
                     dir: dir.as_deref(),
                     types,
+                    title: match &kind {
+                        Pick::PluginSaveFile(ask) => &ask.request.title,
+                        _ => "",
+                    },
                 },
             };
 
@@ -294,6 +309,7 @@ impl App {
 
             if self.window.file_dialog.is_some() {
                 self.dialog_shown(false);
+                self.cancel_plugin_save_pick(&kind);
                 if matches!(kind, Pick::SaveAs(_)) {
                     if self
                         .closing
@@ -348,6 +364,7 @@ impl App {
             let mut dialog = rfd::FileDialog::new().set_title(kind.title().trim_end_matches('…'));
             let main = if let Some(window) = self.window.handle.as_deref() {
                 let Some(main) = crate::windows::begin_file_dialog(window) else {
+                    self.cancel_plugin_save_pick(&kind);
                     if matches!(kind, Pick::SaveAs(_)) {
                         self.on_picked(kind, None);
                     }
@@ -363,10 +380,8 @@ impl App {
             if let Some((label, exts)) = &filter {
                 dialog = dialog.add_filter(*label, exts);
             }
-            let save_as = match &kind {
-                Pick::SaveAs(id) => Some(*id),
-                _ => None,
-            };
+            let failure =
+                matches!(kind, Pick::SaveAs(_) | Pick::PluginSaveFile(_)).then(|| kind.clone());
             // 对话框在常驻的后台 STA 线程上运行，事件循环正常运行且不反复卸载 COM。
             let dispatched = crate::windows::run_file_dialog(move || {
                 // 最先构造 `DialogOwner`，确保即便后续准备目录阶段提前退出或 panic，也会经 `Drop` 恢复主窗口。
@@ -389,16 +404,23 @@ impl App {
                 if let Some(window) = self.window.handle.as_deref() {
                     crate::windows::restore_after_file_dialog(window);
                 }
-                if let Some(id) = save_as {
-                    self.on_picked(Pick::SaveAs(id), None);
+                if let Some(kind) = failure {
+                    self.on_picked(kind, None);
                 }
             }
         }
 
         #[cfg(not(any(unix, windows)))]
         {
+            self.cancel_plugin_save_pick(&kind);
             let _ = (kind, name, dir, proxy);
             self.flash(t!("workspace-drop-to-open"));
+        }
+    }
+
+    fn cancel_plugin_save_pick(&mut self, kind: &Pick) {
+        if let Pick::PluginSaveFile(ask) = kind {
+            self.code_save_file_picked(ask, None);
         }
     }
 
@@ -459,10 +481,12 @@ impl App {
             | Pick::ImportKeymapFile
             | Pick::PluginInputFile { .. }
             | Pick::PluginInputFolder { .. }
-            | Pick::PluginInputSaveFile { .. } => None,
+            | Pick::PluginInputSaveFile { .. }
+            | Pick::PluginSaveFile(_) => None,
         };
 
         let Some(path) = path else {
+            self.cancel_plugin_save_pick(&kind);
             if let Some(prompt) = continuation {
                 if prompt.request == Some(CloseRequest::Quit) {
                     crate::app::lifecycle::closing::quit_abandoned();
@@ -491,6 +515,7 @@ impl App {
             Pick::PluginArchive => self.prepare_plugin(path, true),
             Pick::ImportSettings => self.import_settings(&path),
             Pick::ImportKeymapFile => self.import_keymap_file(&path),
+            Pick::PluginSaveFile(ask) => self.code_save_file_picked(&ask, Some(path)),
             Pick::PluginInputFile { field, .. }
             | Pick::PluginInputFolder { field, .. }
             | Pick::PluginInputSaveFile { field, .. } => match field {

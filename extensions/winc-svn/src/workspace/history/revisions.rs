@@ -177,9 +177,9 @@ impl<W: Write + 'static> Workspace<W> {
                     let scope_name = svn::decode_url(url.rsplit('/').next().unwrap_or(url));
                     let items = compare.changes.iter().enumerate().map(|(at, file)| {
                         // Diff summaries already store paths relative to the two snapshots.
-                        let path = if !file.path.is_empty() { &file.path } else if file.file { scope_name.as_str() } else { "." };
+                        let path = if !file.path.is_empty() { &file.path } else if file.file() { scope_name.as_str() } else { "." };
                         let mut row = change_row(format!("comparison:{at}"), file, path);
-                        if file.file {
+                        if file.file() {
                             row.node["menu"] = json!([{"id":"log-compared-diff","title":self.tr("Open file diff","打开文件对比")}]);
                         }
                         row
@@ -252,7 +252,7 @@ impl<W: Write + 'static> Workspace<W> {
         let Some(Extra::Compare(compared)) = &mut self.history.extra else {
             return Ok(());
         };
-        let Some(change) = compared.changes.get(at).filter(|file| file.file).cloned() else {
+        let Some(change) = compared.changes.get(at).filter(|file| file.file()).cloned() else {
             return Ok(());
         };
         if let Some((_, params)) = compared.ready.take_if(|(ready, _)| *ready == at) {
@@ -448,14 +448,14 @@ pub(super) fn change_row<'a>(id: String, change: &xml::LogChange, path: &'a str)
         &change.path
     };
     let mut row = json!({"id":id,"text":text,"detail":detail,"tooltip":tooltip,"mark":revision_mark(change.action)});
-    if change.file {
+    if change.file() {
         row["file"] = text.into();
     } else {
         row["icon"] = "winc:folder".into();
     }
     ChangeRow {
         path,
-        file: change.file,
+        file: change.file(),
         node: row,
     }
 }
@@ -565,7 +565,11 @@ mod tests {
         xml::LogChange {
             path: path.into(),
             action,
-            file,
+            kind: if file {
+                xml::PathKind::File
+            } else {
+                xml::PathKind::Directory
+            },
             copy: None,
         }
     }

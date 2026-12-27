@@ -163,6 +163,7 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/showPick", asks::show_pick),
     ("winc/showInput", asks::show_input),
     ("winc/chooseFile", asks::choose_file),
+    ("winc/saveFile", asks::save_file),
     ("winc/showDiff", diffs::show_diff),
     ("winc/openMerge", super::merge::read),
     (super::commit_message::METHOD, super::commit_message::read),

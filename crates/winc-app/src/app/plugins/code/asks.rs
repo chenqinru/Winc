@@ -1,5 +1,5 @@
 //! 插件请用户选择或输入：`winc/showPick` 用快速打开面板列出各项，`winc/showInput` 用插件输入
-//! 对话框显示一个输入框，`winc/chooseFile` 弹出系统的打开面板。
+//! 对话框显示一个输入框，`winc/chooseFile` 和 `winc/saveFile` 弹出系统的打开和保存面板。
 //!
 //! 每个插件同时至多有一个在等待用户。选中、提交时立即应答，用户关掉面板或对话框、或别的内容
 //! 取代了它时，[`App::code_tick`] 发现后应答 `null`。系统的打开面板由系统管理，选完或取消时
@@ -31,6 +31,8 @@ pub(super) enum Ask {
     Input(InputRequest),
     /// `winc/chooseFile`。
     Files(FilesRequest),
+    /// `winc/saveFile`。
+    SaveFile(SaveFileRequest),
 }
 
 /// `winc/chooseFile` 的参数。
@@ -59,6 +61,23 @@ pub(crate) struct FilesAsk {
     pub(crate) extensions: Vec<String>,
     /// 是否可以多选。
     pub(crate) multiple: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SaveFileRequest {
+    pub(crate) title: String,
+    pub(crate) name: String,
+    pub(crate) dir: Option<PathBuf>,
+    pub(crate) extensions: Vec<String>,
+}
+
+/// 系统保存面板及其所属的插件请求。只返回用户确认的路径。
+#[derive(Debug, Clone)]
+pub(crate) struct SaveFileAsk {
+    pub(crate) plugin: String,
+    pub(crate) generation: u64,
+    pub(crate) token: u64,
+    pub(crate) request: SaveFileRequest,
 }
 
 /// 请求的种类。
@@ -205,10 +224,23 @@ const MAX_EXTENSION: usize = 16;
 /// 读取 `winc/chooseFile` 的参数：可选的 `title`、不含点的 `extensions` 和 `multiple`。
 pub(super) fn choose_file(params: &Json) -> Result<Request, Reason> {
     let method = "winc/chooseFile";
-    let bad = |field| Reason::BadParams { method, field };
     let title = optional_text(params, "title", MAX_TITLE, method)?;
-    let extensions = match params.get("extensions") {
-        None | Some(Json::Null) => Vec::new(),
+    let extensions = extensions(params, method)?;
+    let multiple = messages::optional_bool(params, method, "multiple")?.unwrap_or(false);
+    Ok(Request::Ask(Ask::Files(FilesRequest {
+        title: title.trim().to_owned(),
+        extensions,
+        multiple,
+    })))
+}
+
+fn extensions(params: &Json, method: &'static str) -> Result<Vec<String>, Reason> {
+    let bad = Reason::BadParams {
+        method,
+        field: "extensions",
+    };
+    match params.get("extensions") {
+        None | Some(Json::Null) => Ok(Vec::new()),
         Some(Json::Array(items)) if items.len() <= MAX_EXTENSIONS => items
             .iter()
             .map(|item| {
@@ -220,16 +252,46 @@ pub(super) fn choose_file(params: &Json) -> Result<Request, Reason> {
                                 .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b))
                     })
                     .map(str::to_ascii_lowercase)
-                    .ok_or_else(|| bad("extensions"))
+                    .ok_or_else(|| bad.clone())
             })
-            .collect::<Result<_, _>>()?,
-        Some(_) => return Err(bad("extensions")),
+            .collect(),
+        Some(_) => Err(bad),
+    }
+}
+
+pub(super) fn save_file(params: &Json) -> Result<Request, Reason> {
+    let method = "winc/saveFile";
+    let bad = |field| Reason::BadParams { method, field };
+    let title = optional_text(params, "title", MAX_TITLE, method)?;
+    let name = match params.get("defaultName") {
+        None | Some(Json::Null) => String::new(),
+        Some(Json::String(name))
+            if name.len() <= 255
+                && !matches!(name.as_str(), "." | "..")
+                && !name.contains(['/', '\\', ':'])
+                && !name.chars().any(char::is_control) =>
+        {
+            name.clone()
+        }
+        Some(_) => return Err(bad("defaultName")),
     };
-    let multiple = messages::optional_bool(params, method, "multiple")?.unwrap_or(false);
-    Ok(Request::Ask(Ask::Files(FilesRequest {
+    let dir = match params.get("defaultDir") {
+        None | Some(Json::Null) => None,
+        Some(value) => {
+            let dir = value
+                .as_str()
+                .filter(|dir| super::place::valid_local_path(dir))
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute() && !winc_backend::is_remote(path))
+                .ok_or_else(|| bad("defaultDir"))?;
+            Some(dir)
+        }
+    };
+    Ok(Request::Ask(Ask::SaveFile(SaveFileRequest {
         title: title.trim().to_owned(),
-        extensions,
-        multiple,
+        name,
+        dir,
+        extensions: extensions(params, method)?,
     })))
 }
 
@@ -276,7 +338,7 @@ impl App {
         } else if self.panels.name_input.is_some()
             || self.bars.goto_input.is_some()
             || (self.focus.is_field()
-                && !matches!(ask, Ask::Files(_))
+                && !matches!(ask, Ask::Files(_) | Ask::SaveFile(_))
                 && !(self.focus == Focus::PageField
                     && self
                         .keyboard_page()
@@ -312,13 +374,23 @@ impl App {
         let kind = match ask {
             Ask::Pick(_) => AskKind::Pick,
             Ask::Input(_) => AskKind::Input,
-            Ask::Files(_) => AskKind::Files,
+            Ask::Files(_) | Ask::SaveFile(_) => AskKind::Files,
         };
         let generation = process.generation;
         process.asking = Some(Asking { token, id, kind });
         match ask {
             Ask::Pick(request) => self.code_open_pick(plugin, token, request),
             Ask::Input(request) => self.code_open_input(plugin, token, request),
+            Ask::SaveFile(request) => {
+                self.pick(crate::app::workspace::files::Pick::PluginSaveFile(
+                    Box::new(SaveFileAsk {
+                        plugin: plugin.into(),
+                        generation,
+                        token,
+                        request,
+                    }),
+                ));
+            }
             Ask::Files(request) => {
                 let ask = FilesAsk {
                     plugin: plugin.to_owned(),
@@ -460,16 +532,7 @@ impl App {
         ask: &FilesAsk,
         result: Result<Vec<PathBuf>, Option<String>>,
     ) {
-        let current = (self.plugins.as_ref())
-            .and_then(|p| p.code.running.get(&ask.plugin))
-            .is_some_and(|process| {
-                process.generation == ask.generation
-                    && process
-                        .asking
-                        .as_ref()
-                        .is_some_and(|asking| asking.token == ask.token)
-            });
-        if !current {
+        if !self.code_native_ask_current(&ask.plugin, ask.generation, ask.token) {
             return;
         }
         let paths = match result {
@@ -492,6 +555,35 @@ impl App {
             self.code_grant_files(&ask.plugin, &paths)
         };
         self.code_answer_ask(&ask.plugin, ask.token, files_result(&paths));
+    }
+
+    pub(in crate::app) fn code_save_file_picked(
+        &mut self,
+        ask: &SaveFileAsk,
+        path: Option<PathBuf>,
+    ) {
+        if !self.code_native_ask_current(&ask.plugin, ask.generation, ask.token) {
+            return;
+        }
+        let result = path
+            .filter(|path| path.is_absolute() && !winc_backend::is_remote(path))
+            .and_then(|path| path.into_os_string().into_string().ok())
+            .filter(|path| super::place::valid_local_path(path))
+            .map_or(Json::Null, Json::String);
+        self.code_answer_ask(&ask.plugin, ask.token, result);
+    }
+
+    fn code_native_ask_current(&self, plugin: &str, generation: u64, token: u64) -> bool {
+        self.plugins
+            .as_ref()
+            .and_then(|p| p.code.running.get(plugin))
+            .is_some_and(|process| {
+                process.generation == generation
+                    && process
+                        .asking
+                        .as_ref()
+                        .is_some_and(|asking| asking.token == token)
+            })
     }
 
     /// 以 `result` 应答插件 `plugin` 序号为 `token` 的请求。请求已应答过或进程已停止时不做什么。
@@ -569,5 +661,120 @@ impl App {
             let key = if pick { "index" } else { "value" };
             self.code_answer_ask(&plugin, token, Json::object([(key, Json::Null)]));
         }
+    }
+}
+
+#[cfg(test)]
+mod save_file_tests {
+    use super::*;
+
+    #[test]
+    fn save_file_accepts_native_defaults_and_rejects_paths_as_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let params = Json::object([
+            ("title", Json::String("Export archive".into())),
+            ("defaultName", Json::String("资料.zip".into())),
+            (
+                "defaultDir",
+                Json::String(dir.path().to_str().unwrap().into()),
+            ),
+            ("extensions", Json::Array(vec![Json::String("ZIP".into())])),
+        ]);
+        assert_eq!(
+            save_file(&params),
+            Ok(Request::Ask(Ask::SaveFile(SaveFileRequest {
+                title: "Export archive".into(),
+                name: "资料.zip".into(),
+                dir: Some(dir.path().to_path_buf()),
+                extensions: vec!["zip".into()],
+            })))
+        );
+        for invalid in [
+            r#"{"defaultName":"../archive.zip"}"#,
+            r#"{"defaultName":"sub\\archive.zip"}"#,
+            r#"{"defaultDir":"relative"}"#,
+            r#"{"extensions":[".zip"]}"#,
+        ] {
+            assert!(
+                save_file(&Json::parse(invalid).unwrap()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn save_file_requires_interaction_and_returns_a_path_or_null_without_grants() {
+        let plugin = "fixture.saver";
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        app.plugins = Some(Box::default());
+        app.code_fake_start(plugin, "test");
+        let message = r#"{"id":1,"method":"winc/saveFile","params":{"defaultName":"archive.zip"}}"#;
+        app.code_message(plugin, message);
+        assert!(
+            app.code_fake_sent(plugin)
+                .iter()
+                .any(|reply| reply.contains("-32004"))
+        );
+
+        // The offscreen app has no system panel. It should immediately behave as if cancelled.
+        app.code_interacted(plugin);
+        app.code_message(plugin, message);
+        assert!(
+            app.code_fake_sent(plugin)
+                .iter()
+                .any(|reply| reply.contains("\"result\":null"))
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.zip");
+        let request = SaveFileRequest {
+            title: "Export".into(),
+            name: "new.zip".into(),
+            dir: Some(dir.path().to_path_buf()),
+            extensions: vec!["zip".into()],
+        };
+        for (token, selected) in [(8, None), (9, Some(path.clone()))] {
+            let process = app
+                .plugins
+                .as_mut()
+                .unwrap()
+                .code
+                .running
+                .get_mut(plugin)
+                .unwrap();
+            process.asking = Some(Asking::files_for_test(token, Json::Number(token as f64)));
+            let ask = SaveFileAsk {
+                plugin: plugin.into(),
+                token,
+                generation: process.generation,
+                request: request.clone(),
+            };
+            let stale = SaveFileAsk {
+                generation: ask.generation + 1,
+                ..ask.clone()
+            };
+            app.code_save_file_picked(&stale, Some(path.clone()));
+            assert!(app.code_fake_sent(plugin).is_empty());
+            app.on_picked(
+                crate::app::workspace::files::Pick::PluginSaveFile(Box::new(ask)),
+                selected.clone(),
+            );
+            let reply = app.code_fake_sent(plugin).pop().unwrap();
+            let reply = Json::parse(&reply).unwrap();
+            let expected = selected.map_or(Json::Null, |path| {
+                Json::String(path.to_str().unwrap().into())
+            });
+            assert_eq!(reply.get("result"), Some(&expected));
+            assert!(
+                app.plugins.as_ref().unwrap().code.running[plugin]
+                    .interaction
+                    .is_none()
+            );
+            assert!(!app.code_user_file(plugin, &path));
+        }
+        assert!(!path.exists());
     }
 }

@@ -28,8 +28,10 @@ pub enum Panel<'a> {
         /// 是否可以多选。
         multiple: bool,
     },
-    /// 保存：默认文件名、起始目录和允许的扩展名。
+    /// 保存：说明、默认文件名、起始目录和允许的扩展名。
     Save {
+        /// 面板上方的说明，为空时没有。
+        title: &'a str,
         /// 默认文件名。
         name: &'a str,
         /// 起始目录。
@@ -142,7 +144,17 @@ pub fn show_panel_many(
                     let () = msg_send![&*object, setMessage: &*message];
                 }
             }
-            Panel::Save { name, dir, types } => {
+            Panel::Save {
+                title,
+                name,
+                dir,
+                types,
+            } => {
+                if !title.is_empty()
+                    && let Some(title) = ns_string(title)
+                {
+                    let () = msg_send![&*object, setMessage: &*title];
+                }
                 if let Some(prompt) = ns_string(winc_i18n::t!("common-save")) {
                     let () = msg_send![&*object, setPrompt: &*prompt];
                 }

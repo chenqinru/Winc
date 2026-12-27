@@ -13,6 +13,7 @@ pub struct Preferences {
     pub messages: Vec<String>,
     pub directory_tree: bool,
     pub log_directory_tree: Option<bool>,
+    pub export_directory: Option<PathBuf>,
 }
 
 fn file() -> Option<PathBuf> {
@@ -93,6 +94,10 @@ impl Preferences {
             messages: strings("messages"),
             directory_tree: data["_global"]["directoryTree"] == true,
             log_directory_tree: data["_global"]["logDirectoryTree"].as_bool(),
+            export_directory: data["_global"]["exportDirectory"]
+                .as_str()
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute()),
         }
     }
 
@@ -119,6 +124,18 @@ impl Preferences {
 
     pub fn toggle_log_directory_tree(&mut self) -> io::Result<()> {
         self.save_layout("logDirectoryTree", !self.log_tree())
+    }
+
+    pub fn save_export_directory(&mut self, directory: &Path) -> io::Result<()> {
+        self.export_directory = Some(directory.to_path_buf());
+        update(|data| {
+            let global = &mut data["_global"];
+            if !global.is_object() {
+                *global = json!({});
+            }
+            global["exportDirectory"] = json!(directory);
+        })
+        .map(|_| ())
     }
 
     fn save_layout(&mut self, key: &str, value: bool) -> io::Result<()> {
