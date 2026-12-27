@@ -70,6 +70,7 @@ pub struct Workspace<W> {
     runner: Runner,
     auth: auth::Session,
     auth_declined: bool,
+    auth_required: bool,
     open: BTreeSet<String>,
     actions: BTreeMap<String, sidebar::Row>,
     changes_expanded: BTreeMap<String, bool>,
@@ -140,6 +141,7 @@ impl<W: Write + 'static> Workspace<W> {
             runner: Runner::default(),
             auth: auth::Session::default(),
             auth_declined: false,
+            auth_required: false,
             open: BTreeSet::new(),
             actions: BTreeMap::new(),
             changes_expanded: BTreeMap::new(),
@@ -265,6 +267,7 @@ impl<W: Write + 'static> Workspace<W> {
         }
         let p = &event["params"];
         self.auth_declined = false;
+        self.auth_required = false;
         let result = match event["method"].as_str().unwrap_or("") {
             "winc/initialize" => {
                 self.root = path(&p["workspace"]);
@@ -439,7 +442,7 @@ impl<W: Write + 'static> Workspace<W> {
                     && self.history.has_more()
                     && self.job.is_none() =>
             {
-                self.more_history()
+                self.more_history(auth::PromptMode::Silent)
             }
             "winc/activeEditorChanged" => {
                 self.active_editor_changed(p);
@@ -460,6 +463,8 @@ impl<W: Write + 'static> Workspace<W> {
                     self.tr("SVN authentication cancelled", "已取消 SVN 认证"),
                     false,
                 );
+            } else if self.auth_required {
+                self.report_auth_required();
             } else {
                 self.notice(&error, true);
             }
@@ -501,7 +506,7 @@ impl<W: Write + 'static> Workspace<W> {
         if std::mem::take(&mut self.pending_history)
             && self.history_view.is_some()
             && !self.history.initialized()
-            && let Err(error) = self.load_history(history::Target::All)
+            && let Err(error) = self.load_history_silently(history::Target::All)
         {
             self.notice(&error, true);
         }
@@ -529,6 +534,20 @@ impl<W: Write + 'static> Workspace<W> {
             "winc/notify",
             json!({"message":message,"level":if error {"error"} else {"info"}}),
         );
+    }
+
+    fn report_auth_required(&mut self) {
+        self.notice(
+            self.tr(
+                "SVN authentication required. Retry the operation to sign in.",
+                "需要 SVN 认证，请重新执行操作后输入凭据。",
+            ),
+            false,
+        );
+        if self.history_view.is_some() {
+            self.history.require_authentication();
+            self.render_history();
+        }
     }
 
     fn refresh(&mut self, discover: bool) {
@@ -693,8 +712,8 @@ impl<W: Write + 'static> Workspace<W> {
             &mut self.runner,
             cwd,
             args,
-            self.chinese,
-            |method, params| client.call(method, params),
+            (self.chinese, auth::PromptMode::Interactive),
+            |method, params| client.call_with_error(method, params),
             |text| notices.push(text.to_owned()),
         );
         for message in notices {
@@ -707,6 +726,12 @@ impl<W: Write + 'static> Workspace<W> {
                 self.auth_declined = true;
                 Err(self
                     .tr("SVN authentication cancelled", "已取消 SVN 认证")
+                    .into())
+            }
+            Err(auth::AuthError::Required) => {
+                self.auth_required = true;
+                Err(self
+                    .tr("SVN authentication required", "需要 SVN 认证")
                     .into())
             }
         }

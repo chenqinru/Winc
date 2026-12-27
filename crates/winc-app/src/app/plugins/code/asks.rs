@@ -570,6 +570,9 @@ impl App {
             .and_then(|path| path.into_os_string().into_string().ok())
             .filter(|path| super::place::valid_local_path(path))
             .map_or(Json::Null, Json::String);
+        if result != Json::Null {
+            self.code_interacted(&ask.plugin);
+        }
         self.code_answer_ask(&ask.plugin, ask.token, result);
     }
 
@@ -703,7 +706,7 @@ mod save_file_tests {
     }
 
     #[test]
-    fn save_file_requires_interaction_and_returns_a_path_or_null_without_grants() {
+    fn save_file_refreshes_interaction_only_for_a_valid_path_without_granting_file_access() {
         let plugin = "fixture.saver";
         let mut app = App::for_test(
             winc_editor::Editor::default(),
@@ -730,13 +733,18 @@ mod save_file_tests {
 
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("new.zip");
+        std::fs::write(&path, "existing file").unwrap();
         let request = SaveFileRequest {
             title: "Export".into(),
             name: "new.zip".into(),
             dir: Some(dir.path().to_path_buf()),
             extensions: vec!["zip".into()],
         };
-        for (token, selected) in [(8, None), (9, Some(path.clone()))] {
+        for (token, selected, confirmed) in [
+            (8, None, false),
+            (9, Some(PathBuf::from("relative.zip")), false),
+            (10, Some(path.clone()), true),
+        ] {
             let process = app
                 .plugins
                 .as_mut()
@@ -764,17 +772,23 @@ mod save_file_tests {
             );
             let reply = app.code_fake_sent(plugin).pop().unwrap();
             let reply = Json::parse(&reply).unwrap();
-            let expected = selected.map_or(Json::Null, |path| {
+            let expected = if confirmed {
                 Json::String(path.to_str().unwrap().into())
-            });
+            } else {
+                Json::Null
+            };
             assert_eq!(reply.get("result"), Some(&expected));
-            assert!(
-                app.plugins.as_ref().unwrap().code.running[plugin]
-                    .interaction
-                    .is_none()
-            );
+            let process = app
+                .plugins
+                .as_mut()
+                .unwrap()
+                .code
+                .running
+                .get_mut(plugin)
+                .unwrap();
+            assert_eq!(process.take_interaction(Instant::now()), confirmed);
             assert!(!app.code_user_file(plugin, &path));
         }
-        assert!(!path.exists());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "existing file");
     }
 }

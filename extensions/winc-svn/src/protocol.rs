@@ -63,6 +63,41 @@ pub struct Client<W> {
     id: u64,
 }
 
+#[derive(Debug)]
+pub struct CallError {
+    pub code: Option<i64>,
+    pub message: String,
+}
+
+impl From<String> for CallError {
+    fn from(message: String) -> Self {
+        Self {
+            code: None,
+            message,
+        }
+    }
+}
+
+impl From<&str> for CallError {
+    fn from(message: &str) -> Self {
+        message.to_owned().into()
+    }
+}
+
+pub fn reply(frame: &Value) -> Result<Value, CallError> {
+    if let Some(error) = frame.get("error") {
+        Err(CallError {
+            code: error["code"].as_i64(),
+            message: error["message"]
+                .as_str()
+                .unwrap_or("Host request failed")
+                .to_owned(),
+        })
+    } else {
+        Ok(frame["result"].clone())
+    }
+}
+
 impl<W: Write> Client<W> {
     pub fn new(output: W, input: Receiver<Value>) -> Self {
         Self {
@@ -90,6 +125,11 @@ impl<W: Write> Client<W> {
     }
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        self.call_with_error(method, params)
+            .map_err(|error| error.message)
+    }
+
+    pub fn call_with_error(&mut self, method: &str, params: Value) -> Result<Value, CallError> {
         let id = self
             .send(method, params)
             .map_err(|error| error.to_string())?;
@@ -99,10 +139,7 @@ impl<W: Write> Client<W> {
                 .recv_timeout(Duration::from_secs(300))
                 .map_err(|error| error.to_string())?;
             if message["id"] == id {
-                if let Some(error) = message["error"]["message"].as_str() {
-                    return Err(error.into());
-                }
-                return Ok(message["result"].clone());
+                return reply(&message);
             }
             if message["method"] == "winc/exit" {
                 self.pending.push_front(message);

@@ -1,4 +1,5 @@
 use super::{ui::icon_button, *};
+use crate::protocol::CallError;
 use std::{
     sync::{
         Arc,
@@ -8,13 +9,14 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-type Reply = mpsc::Sender<Result<Value, String>>;
+type Reply = mpsc::Sender<Result<Value, CallError>>;
 type Completion<W> = Box<dyn FnOnce(&mut Workspace<W>) -> Result<(), String> + Send>;
 
 struct Finished<W> {
     runner: Runner,
     auth: auth::Session,
     auth_declined: bool,
+    auth_required: bool,
     finish: Completion<W>,
 }
 
@@ -42,6 +44,8 @@ pub(super) struct Worker<W> {
     chinese: bool,
     auth: auth::Session,
     auth_declined: bool,
+    auth_required: bool,
+    auth_prompts: auth::PromptMode,
 }
 
 fn prompt<W>(
@@ -49,7 +53,7 @@ fn prompt<W>(
     cancel: &AtomicBool,
     method: &'static str,
     params: Value,
-) -> Result<Value, String> {
+) -> Result<Value, CallError> {
     let (reply, response) = mpsc::channel();
     events
         .send(Event::Prompt(method, params, reply))
@@ -69,7 +73,15 @@ impl<W> Worker<W> {
     }
 
     pub fn prompt(&self, method: &'static str, params: Value) -> Result<Value, String> {
-        prompt(&self.events, &self.cancel, method, params)
+        prompt(&self.events, &self.cancel, method, params).map_err(|error| error.message)
+    }
+
+    pub fn set_auth_prompts(&mut self, mode: auth::PromptMode) {
+        self.auth_prompts = mode;
+    }
+
+    pub fn take_auth_required(&mut self) -> bool {
+        std::mem::take(&mut self.auth_required)
     }
 
     pub fn run(&mut self, cwd: Option<&Path>, command: &[String]) -> Result<Output, String> {
@@ -86,15 +98,30 @@ impl<W> Worker<W> {
             let _ = events.send(Event::Notice(text.into()));
         };
         // Borrow the runner independently of the prompt closures.
-        match self
-            .auth
-            .run(&mut self.runner, cwd, command, self.chinese, call, notice)
-        {
+        match self.auth.run(
+            &mut self.runner,
+            cwd,
+            command,
+            (self.chinese, self.auth_prompts),
+            call,
+            notice,
+        ) {
             Ok(output) => Ok(output),
             Err(auth::AuthError::Failed(error)) => Err(error),
             Err(auth::AuthError::Declined) => {
                 self.auth_declined = true;
                 Err("SVN authentication cancelled".into())
+            }
+            Err(auth::AuthError::Required) => {
+                // A denied prompt must not be retried on every repository in the batch.
+                self.auth_prompts = auth::PromptMode::Silent;
+                self.auth_required = true;
+                Err(if self.chinese {
+                    "需要 SVN 认证"
+                } else {
+                    "SVN authentication required"
+                }
+                .into())
             }
         }
     }
@@ -137,12 +164,15 @@ impl<W: Write + 'static> Workspace<W> {
                     chinese,
                     auth,
                     auth_declined: false,
+                    auth_required: false,
+                    auth_prompts: auth::PromptMode::Interactive,
                 };
                 let result = work(&mut worker);
                 let _ = worker.events.send(Event::Done(Box::new(Finished {
                     runner: worker.runner,
                     auth: worker.auth,
                     auth_declined: worker.auth_declined,
+                    auth_required: worker.auth_required,
                     finish: Box::new(move |app| finish(app, result)),
                 })));
             })
@@ -181,10 +211,7 @@ impl<W: Write + 'static> Workspace<W> {
         if let Some(job) = &mut self.job
             && let Some((_, reply)) = job.prompt.take_if(|(id, _)| message["id"] == *id)
         {
-            let result = message["error"]["message"]
-                .as_str()
-                .map_or_else(|| Ok(message["result"].clone()), |error| Err(error.into()));
-            let _ = reply.send(result);
+            let _ = reply.send(crate::protocol::reply(message));
         }
     }
 
@@ -205,7 +232,7 @@ impl<W: Write + 'static> Workspace<W> {
                         match self.client.send(method, params) {
                             Ok(id) => job.prompt = Some((id, reply)),
                             Err(error) => {
-                                let _ = reply.send(Err(error.to_string()));
+                                let _ = reply.send(Err(error.to_string().into()));
                             }
                         }
                     }
@@ -216,6 +243,7 @@ impl<W: Write + 'static> Workspace<W> {
                         runner,
                         auth,
                         auth_declined,
+                        auth_required,
                         finish,
                     } = *done;
                     let job = self.job.take().unwrap();
@@ -235,6 +263,7 @@ impl<W: Write + 'static> Workspace<W> {
                         }
                         if let Err(error) = finish(self)
                             && !auth_declined
+                            && !auth_required
                         {
                             self.notice(&error, true);
                         }
@@ -248,6 +277,8 @@ impl<W: Write + 'static> Workspace<W> {
                                 self.tr("SVN operation cancelled", "SVN 操作已取消"),
                                 false,
                             );
+                        } else if auth_required {
+                            self.report_auth_required();
                         }
                     }
                     if let Some((_, discover)) = self.refresh {

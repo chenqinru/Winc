@@ -76,7 +76,7 @@ impl Task {
                         &mut runner,
                         None,
                         &spec,
-                        false,
+                        (false, auth::PromptMode::Silent),
                         |_, _| Ok(Value::Null),
                         |_| {},
                     )

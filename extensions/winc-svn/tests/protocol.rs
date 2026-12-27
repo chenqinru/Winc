@@ -1152,6 +1152,122 @@ fn authenticate(plugin: &mut Plugin, repository: &str, prefilled: &str, password
 }
 
 #[test]
+fn svnserve_restored_history_waits_for_a_refresh_and_handles_expired_interaction() {
+    if !auth_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let plain = root.join("plain");
+    fs::create_dir(&plain).unwrap();
+    secure_repository(root, "repo", "Restored history realm", TEST_SVN_PASSWORD);
+    let server = AuthServer::start(root);
+    let copy = root.join("copy");
+    server.checkout("repo", &copy, TEST_SVN_PASSWORD);
+    let mut plugin = Plugin::start(&plain, &root.join("state"));
+    plugin.notify("winc/workspaceChanged", json!({"path":copy}));
+    plugin.hidden_workspace_pages();
+
+    let hint = "SVN authentication required. Click Refresh to sign in.";
+    for (tab, page) in [(10, "history"), (11, "history-tab")] {
+        if tab == 11 {
+            plugin.notify("winc/workspaceChanged", json!({"path":plain}));
+            plugin.hidden_workspace_pages();
+            plugin.notify("winc/workspaceChanged", json!({"path":copy}));
+            plugin.hidden_workspace_pages();
+        }
+        plugin.notify(
+            "winc/pageOpened",
+            json!({"page":page,"tab":tab,"width":800,"height":400}),
+        );
+        let paused = no_auth_prompt(&plugin, |frame| {
+            assert_ne!(frame["method"], "winc/notify", "{frame}");
+            find_node(&frame["params"]["nodes"], "log-auth-required").is_some()
+        });
+        assert_eq!(paused["params"]["page"], page);
+        assert_eq!(page_node(&paused, "log-auth-required")["text"], hint);
+        assert_eq!(page_node(&paused, "log-refresh")["disabled"], false);
+    }
+
+    plugin.click("history-tab", "log-refresh");
+    let input = plugin.next("winc/showInput");
+    assert_eq!(input["params"]["title"], "SVN username · copy");
+    // The host returns this code when the five-second grant expires during a network request.
+    protocol::write(&mut plugin.input, &json!({
+        "jsonrpc":"2.0","id":input["id"],"error":{"code":-32004,"message":"winc/showInput 只在点击插件、运行动作或打开其页面之后的 5 秒内有效，且只能用一次"}
+    })).unwrap();
+    assert_eq!(auth_notice(&plugin, hint)["params"]["level"], "info");
+    let paused = no_auth_prompt(&plugin, |frame| {
+        assert_ne!(frame["method"], "winc/notify", "{frame}");
+        find_node(&frame["params"]["nodes"], "log-auth-required").is_some()
+    });
+    assert_eq!(page_node(&paused, "log-auth-required")["text"], hint);
+    assert!(find_node(&paused["params"]["nodes"], "cancel-job").is_none());
+
+    plugin.click("history-tab", "log-refresh");
+    authenticate(&mut plugin, "copy", "", TEST_SVN_PASSWORD);
+    let log = plugin.settled("history-tab");
+    assert!(find_node(&log["params"]["nodes"], "log-auth-required").is_none());
+    assert_eq!(
+        page_node(&log, "log-entries")["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // A fresh project-open can still load silently using the authenticated session.
+    plugin.notify("winc/workspaceChanged", json!({"path":plain}));
+    plugin.hidden_workspace_pages();
+    plugin.notify("winc/workspaceChanged", json!({"path":copy}));
+    plugin.hidden_workspace_pages();
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","tab":12,"width":800,"height":400}),
+    );
+    let cached = no_auth_prompt(&plugin, |frame| {
+        assert_ne!(frame["method"], "winc/notify", "{frame}");
+        find_node(&frame["params"]["nodes"], "log-entries").is_some()
+    });
+    assert!(find_node(&cached["params"]["nodes"], "log-auth-required").is_none());
+
+    // Export consumes the click grant for saveFile; its successful selection allows authentication.
+    fs::write(
+        root.join("repo/conf/passwd"),
+        "[users]\nfixture = new-archive-password\n",
+    )
+    .unwrap();
+    plugin.click("history", "log-export-zip");
+    let save = plugin.next("winc/saveFile");
+    let archive = root.join("export.zip");
+    plugin.answer(&save, json!(archive));
+    let input = plugin.next("winc/showInput");
+    protocol::write(
+        &mut plugin.input,
+        &json!({
+            "jsonrpc":"2.0","id":input["id"],"error":{"code":-32004,"message":"expired showInput"}
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        auth_notice(
+            &plugin,
+            "SVN authentication required. Retry the operation to sign in."
+        )["params"]["level"],
+        "info"
+    );
+    assert!(!archive.exists());
+    plugin.settled("history");
+    plugin.click("history", "log-export-zip");
+    let save = plugin.next("winc/saveFile");
+    plugin.answer(&save, json!(archive));
+    authenticate(&mut plugin, "copy", "fixture", "new-archive-password");
+    assert_eq!(plugin.next("winc/notify")["params"]["level"], "info");
+    assert!(archive.is_file());
+    plugin.finish();
+}
+
+#[test]
 fn svnserve_session_credentials_cross_repositories_log_jobs_and_foreground_diffs() {
     if !auth_available() {
         return;

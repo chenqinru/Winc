@@ -21,6 +21,7 @@ pub(super) struct History {
     filter: String,
     base: Option<revisions::Revision>,
     extra: Option<revisions::Extra>,
+    auth_required: bool,
 }
 
 impl History {
@@ -28,9 +29,14 @@ impl History {
         self.initialized
     }
     pub(super) fn has_more(&self) -> bool {
-        self.streams
-            .iter()
-            .any(|stream| !stream.done || !stream.buffered.is_empty())
+        !self.auth_required
+            && self
+                .streams
+                .iter()
+                .any(|stream| !stream.done || !stream.buffered.is_empty())
+    }
+    pub(super) fn require_authentication(&mut self) {
+        self.auth_required = true;
     }
     pub(super) fn set_filter(&mut self, filter: &str) {
         self.filter = filter.to_owned();
@@ -96,8 +102,9 @@ impl Size {
         self.width >= 560.0
     }
 
-    fn panel_height(self, has_path: bool) -> u64 {
-        let header = if has_path { 76.0 } else { 40.0 };
+    fn panel_height(self, has_path: bool, auth_required: bool) -> u64 {
+        let header =
+            40.0 + if has_path { 36.0 } else { 0.0 } + if auth_required { 24.0 } else { 0.0 };
         (self.height - header).max(40.0).floor() as u64
     }
 }
@@ -201,7 +208,8 @@ impl<W: Write + 'static> Workspace<W> {
             self.hide_page(previous.page.id());
         }
         if !self.history.initialized() && self.job.is_none() {
-            return self.load_history(Target::All);
+            // Opening a restored tab is not a user action and carries no prompt grant.
+            return self.load_history_silently(Target::All);
         }
         self.pending_history = !self.history.initialized();
         self.render_history();
@@ -239,7 +247,11 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn load_history(&mut self, target: Target) -> Result<(), String> {
-        self.load_history_select(target, None)
+        self.load_history_select(target, None, auth::PromptMode::Interactive)
+    }
+
+    pub(super) fn load_history_silently(&mut self, target: Target) -> Result<(), String> {
+        self.load_history_select(target, None, auth::PromptMode::Silent)
     }
 
     pub(super) fn open_recent_revision(
@@ -248,13 +260,46 @@ impl<W: Write + 'static> Workspace<W> {
         revision: u64,
     ) -> Result<(), String> {
         self.open_history_page()?;
-        self.load_history_select(Target::Repository(root), Some(revision))
+        self.load_history_select(
+            Target::Repository(root),
+            Some(revision),
+            auth::PromptMode::Interactive,
+        )
+    }
+
+    fn start_history_job<T: Send + 'static>(
+        &mut self,
+        prompts: auth::PromptMode,
+        work: impl FnOnce(&mut jobs::Worker<W>) -> T + Send + 'static,
+        finish: impl FnOnce(&mut Self, T) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
+        self.start_job(
+            self.tr("Loading log", "正在加载日志"),
+            move |worker| {
+                worker.set_auth_prompts(prompts);
+                let result = work(worker);
+                (result, worker.take_auth_required())
+            },
+            move |app, (result, auth_required)| {
+                let result = finish(app, result);
+                if auth_required {
+                    app.history.require_authentication();
+                    if prompts == auth::PromptMode::Interactive {
+                        app.notice(app.history_auth_hint(), false);
+                    }
+                    Ok(())
+                } else {
+                    result
+                }
+            },
+        )
     }
 
     fn load_history_select(
         &mut self,
         target: Target,
         requested: Option<u64>,
+        prompts: auth::PromptMode,
     ) -> Result<(), String> {
         self.require_idle()?;
         self.pending_history = false;
@@ -278,8 +323,8 @@ impl<W: Write + 'static> Workspace<W> {
             })
             .collect();
         let job_target = target.clone();
-        self.start_job(
-            self.tr("Loading log", "正在加载日志"),
+        self.start_history_job(
+            prompts,
             move |worker| {
                 let mut streams = Vec::new();
                 let mut error = None;
@@ -376,6 +421,7 @@ impl<W: Write + 'static> Workspace<W> {
                     filter,
                     base: app.history.base.take(),
                     extra: None,
+                    auth_required: false,
                 };
                 app.history.ensure_selection();
                 error.map_or(Ok(()), Err)
@@ -401,7 +447,7 @@ impl<W: Write + 'static> Workspace<W> {
             _ => return Ok(()),
         };
         if self.history_view.is_some() {
-            self.load_history(target)
+            self.load_history_silently(target)
         } else {
             self.history = History {
                 filter: std::mem::take(&mut self.history.filter),
@@ -412,7 +458,7 @@ impl<W: Write + 'static> Workspace<W> {
         }
     }
 
-    pub(super) fn more_history(&mut self) -> Result<(), String> {
+    pub(super) fn more_history(&mut self, prompts: auth::PromptMode) -> Result<(), String> {
         if !self.history.has_more() {
             return Ok(());
         }
@@ -424,8 +470,8 @@ impl<W: Write + 'static> Workspace<W> {
             .iter()
             .map(|entry| (entry.info.uuid.clone(), entry.commit.revision))
             .collect();
-        self.start_job(
-            self.tr("Loading log", "正在加载日志"),
+        self.start_history_job(
+            prompts,
             move |worker| {
                 let (entries, error) = fetch_page(worker, &target, &mut streams, seen);
                 (!worker.cancelled(), streams, entries, error)
@@ -479,6 +525,11 @@ impl<W: Write + 'static> Workspace<W> {
                 icon_button("log-clear-path",self.tr("Back to all repositories","返回全部仓库"),"winc:clean",false),
                 {"type":"text","text":path.display().to_string(),"muted":true}
             ]}));
+        }
+        if self.history.auth_required {
+            header.push(
+                json!({"type":"text","id":"log-auth-required","muted":true,"text":self.history_auth_hint()}),
+            );
         }
         let mut nodes = vec![json!({"type":"box","id":"log-header","gap":4,"children":header})];
         let names = short_repo_names(
@@ -561,7 +612,7 @@ impl<W: Write + 'static> Workspace<W> {
         let mut card =
             json!({"type":"box","id":"log-detail","style":"card","gap":4,"children":detail});
         if size.split() {
-            let height = size.panel_height(path.is_some());
+            let height = size.panel_height(path.is_some(), self.history.auth_required);
             card["maxHeight"] = height.into();
             nodes.push(
                 json!({"type":"box","id":"log-columns","direction":"row","gap":6,"children":[
@@ -574,6 +625,13 @@ impl<W: Write + 'static> Workspace<W> {
             nodes.push(card);
         }
         nodes
+    }
+
+    fn history_auth_hint(&self) -> &'static str {
+        self.tr(
+            "SVN authentication required. Click Refresh to sign in.",
+            "需要 SVN 认证，请点击刷新后输入凭据。",
+        )
     }
 
     fn history_details(&self, index: usize) -> Vec<Value> {
@@ -695,7 +753,7 @@ impl<W: Write + 'static> Workspace<W> {
     pub(super) fn history_action(&mut self, params: &Value, action: &str) -> Result<(), String> {
         let item = params["item"].as_str().unwrap_or("");
         match action {
-            "log-more" => return self.more_history(),
+            "log-more" => return self.more_history(auth::PromptMode::Interactive),
             "log-export-zip" => return self.export_selected_revisions(),
             "log-refresh" => return self.load_history(self.history.target.clone()),
             "log-clear-path" => return self.load_history(Target::All),

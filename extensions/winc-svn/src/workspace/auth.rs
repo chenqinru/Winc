@@ -1,5 +1,8 @@
 use super::*;
-use crate::svn::runner::{reported_fingerprint, reported_realm};
+use crate::{
+    protocol::CallError,
+    svn::runner::{reported_fingerprint, reported_realm},
+};
 
 #[derive(Clone, Default)]
 pub(super) struct Session {
@@ -37,7 +40,33 @@ struct Certificate {
 
 pub(super) enum AuthError {
     Declined,
+    Required,
     Failed(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PromptMode {
+    /// A direct user action may ask Winc for credentials.
+    Interactive,
+    /// Reuse cached credentials or trust without opening a dialog.
+    Silent,
+}
+
+impl From<CallError> for AuthError {
+    fn from(error: CallError) -> Self {
+        // New hosts send a stable code. Older responses may only carry a localized message.
+        if error.code == Some(-32004)
+            || (error.code.is_none()
+                && (error
+                    .message
+                    .contains("is only allowed once within 5 seconds")
+                    || error.message.contains("之后的 5 秒内有效，且只能用一次")))
+        {
+            Self::Required
+        } else {
+            Self::Failed(error.message)
+        }
+    }
 }
 
 impl From<String> for AuthError {
@@ -190,7 +219,7 @@ fn endpoint(
 }
 
 fn prompt_input(
-    call: &mut impl FnMut(&'static str, Value) -> Result<Value, String>,
+    call: &mut impl FnMut(&'static str, Value) -> Result<Value, CallError>,
     title: String,
     value: &str,
     password: bool,
@@ -205,7 +234,7 @@ fn prompt_input(
 }
 
 fn prompt_pick(
-    call: &mut impl FnMut(&'static str, Value) -> Result<Value, String>,
+    call: &mut impl FnMut(&'static str, Value) -> Result<Value, CallError>,
     title: String,
     labels: impl IntoIterator<Item = impl AsRef<str>>,
 ) -> Result<bool, AuthError> {
@@ -226,8 +255,8 @@ impl Session {
         runner: &mut Runner,
         cwd: Option<&Path>,
         command: &[String],
-        chinese: bool,
-        mut call: impl FnMut(&'static str, Value) -> Result<Value, String>,
+        (chinese, prompts): (bool, PromptMode),
+        mut call: impl FnMut(&'static str, Value) -> Result<Value, CallError>,
         mut notice: impl FnMut(&str),
     ) -> Result<Output, AuthError> {
         let tr = |en: &'static str, zh: &'static str| if chinese { zh } else { en };
@@ -323,6 +352,9 @@ impl Session {
                             continue;
                         }
                     }
+                    if prompts == PromptMode::Silent {
+                        return Err(AuthError::Required);
+                    }
                     let default = realm
                         .as_ref()
                         .and_then(|key| self.usernames.get(key))
@@ -373,6 +405,9 @@ impl Session {
                         continue;
                     }
                     if !tried_permanent_trust || !trusted {
+                        if prompts == PromptMode::Silent {
+                            return Err(AuthError::Required);
+                        }
                         let details: String = output.stderr.chars().take(180).collect();
                         let remember = prompt_pick(
                             &mut call,
@@ -420,5 +455,34 @@ impl Session {
         Err(tr("SVN authentication failed", "SVN 认证失败")
             .to_owned()
             .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authentication_distinguishes_expired_grants_from_user_cancellation() {
+        for error in [
+            CallError {
+                code: Some(-32004),
+                message: "localized host error".into(),
+            },
+            "winc/showInput is only allowed once within 5 seconds after a click".into(),
+            "winc/showPick 只在点击插件、运行动作或打开其页面之后的 5 秒内有效，且只能用一次"
+                .into(),
+        ] {
+            assert!(matches!(AuthError::from(error), AuthError::Required));
+        }
+        let mut cancelled = |_, _| Ok(json!({"value":null}));
+        assert!(matches!(
+            prompt_input(&mut cancelled, "SVN username".into(), "", false),
+            Err(AuthError::Declined)
+        ));
+        assert!(matches!(
+            AuthError::from(CallError { code: Some(-32008), message: "Another dialog is open".into() }),
+            AuthError::Failed(message) if message == "Another dialog is open"
+        ));
     }
 }
