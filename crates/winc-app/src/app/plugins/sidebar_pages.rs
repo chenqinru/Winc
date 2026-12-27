@@ -79,6 +79,19 @@ impl App {
             }
             return;
         }
+        if !visible && let Some(plugins) = &self.plugins {
+            let docs: Vec<_> = plugins
+                .pages
+                .of_plugin(plugin)
+                .filter(|open| open.page == page && !open.docked())
+                .map(|open| open.doc)
+                .filter(|&doc| self.editor.page_index(doc).is_some())
+                .collect();
+            if !docs.is_empty() {
+                self.close_documents(&docs);
+                return;
+            }
+        }
         let Some(pages) = self.plugins.as_mut().map(|plugins| &mut plugins.pages) else {
             return;
         };

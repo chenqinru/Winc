@@ -101,6 +101,52 @@ impl Size {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Page {
+    Dock,
+    Editor,
+}
+
+impl Page {
+    pub(super) fn from_params(params: &Value) -> Option<Self> {
+        match params["page"].as_str()? {
+            "history" => Some(Self::Dock),
+            "history-tab" => Some(Self::Editor),
+            _ => None,
+        }
+    }
+
+    pub(super) fn id(self) -> &'static str {
+        match self {
+            Self::Dock => "history",
+            Self::Editor => "history-tab",
+        }
+    }
+
+    fn other(self) -> Self {
+        match self {
+            Self::Dock => Self::Editor,
+            Self::Editor => Self::Dock,
+        }
+    }
+}
+
+pub(super) struct View {
+    pub(super) page: Page,
+    tab: Option<u64>,
+    pub(super) size: Size,
+}
+
+impl View {
+    pub(super) fn matches(&self, params: &Value) -> bool {
+        Page::from_params(params) == Some(self.page)
+            && self
+                .tab
+                .zip(params["tab"].as_u64())
+                .is_none_or(|(left, right)| left == right)
+    }
+}
+
 #[derive(Clone)]
 struct Stream {
     root: PathBuf,
@@ -128,10 +174,51 @@ impl<W: Write + 'static> Workspace<W> {
         Ok(())
     }
 
+    fn open_history_page(&mut self) -> Result<(), String> {
+        let page = self
+            .history_view
+            .as_ref()
+            .map_or(Page::Dock, |view| view.page);
+        self.open_page(page.id())
+    }
+
+    pub(super) fn history_page_opened(&mut self, page: Page, params: &Value) -> Result<(), String> {
+        if self.repositories.is_empty() {
+            self.hide_page(page.id());
+            return Ok(());
+        }
+        let view = View {
+            page,
+            tab: params["tab"].as_u64(),
+            size: Size::read(params),
+        };
+        if let Some(previous) = self
+            .history_view
+            .replace(view)
+            .filter(|old| old.page != page)
+        {
+            self.hide_page(previous.page.id());
+        }
+        if !self.history.initialized() && self.job.is_none() {
+            return self.load_history(Target::All);
+        }
+        self.pending_history = !self.history.initialized();
+        self.render_history();
+        Ok(())
+    }
+
+    pub(super) fn move_history_page(&mut self) -> Result<(), String> {
+        let Some(view) = self.history_view.take() else {
+            return Ok(());
+        };
+        self.hide_page(view.page.id());
+        self.open_page(view.page.other().id())
+    }
+
     pub(super) fn open_repository_history(&mut self) -> Result<(), String> {
         self.require_idle()?;
         let target = self.pick.clone().map_or(Target::All, Target::Repository);
-        self.open_page("history")?;
+        self.open_history_page()?;
         self.load_history(target)
     }
 
@@ -146,7 +233,7 @@ impl<W: Write + 'static> Workspace<W> {
                 )
                 .into());
         }
-        self.open_page("history")?;
+        self.open_history_page()?;
         self.load_history(Target::Path(path))
     }
 
@@ -159,7 +246,7 @@ impl<W: Write + 'static> Workspace<W> {
         root: PathBuf,
         revision: u64,
     ) -> Result<(), String> {
-        self.open_page("history")?;
+        self.open_history_page()?;
         self.load_history_select(Target::Repository(root), Some(revision))
     }
 
@@ -312,7 +399,7 @@ impl<W: Write + 'static> Workspace<W> {
             }
             _ => return Ok(()),
         };
-        if self.open.contains("history") {
+        if self.history_view.is_some() {
             self.load_history(target)
         } else {
             self.history = History {
@@ -355,26 +442,34 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn render_history(&mut self) {
-        if !self.open.contains("history") {
+        let Some(view) = &self.history_view else {
             return;
-        }
+        };
         self.client.notify(
             "winc/render",
-            json!({"page":"history","width":"wide","nodes":self.history_nodes()}),
+            json!({"page":view.page.id(),"width":"wide","nodes":self.history_nodes(view.page, view.size)}),
         );
     }
 
-    fn history_nodes(&self) -> Vec<Value> {
+    fn history_nodes(&self, page: Page, size: Size) -> Vec<Value> {
         let path = self.history.target.path();
         let picked = match &self.history.target {
             Target::Repository(root) => Some(root.as_path()),
             _ => path.and_then(|path| self.owner(path)),
         };
+        let (label, icon) = match page {
+            Page::Dock => (self.tr("Move to editor", "移至编辑区"), "winc:export"),
+            Page::Editor => (
+                self.tr("Move to bottom panel", "移回底部面板"),
+                "icons/to-dock.svg",
+            ),
+        };
         let mut header = vec![json!({"type":"box","direction":"row","gap":4,"children":[
             self.repository_select("log-repository", picked),
             {"type":"input","id":"log-filter","value":self.history.filter,
                 "placeholder":self.tr("Search · author:name · r123","搜索 · author:作者 · r123")},
-            self.refresh_or_cancel("log-refresh", self.tr("Refresh log", "刷新日志"))
+            self.refresh_or_cancel("log-refresh", self.tr("Refresh log", "刷新日志")),
+            icon_button("log-move-view", label, icon, false)
         ]})];
         if let Some(path) = path {
             header.push(json!({"type":"box","direction":"row","gap":4,"children":[
@@ -453,8 +548,8 @@ impl<W: Write + 'static> Workspace<W> {
         };
         let mut card =
             json!({"type":"box","id":"log-detail","style":"card","gap":4,"children":detail});
-        if self.history_size.split() {
-            let height = self.history_size.panel_height(path.is_some());
+        if size.split() {
+            let height = size.panel_height(path.is_some());
             card["maxHeight"] = height.into();
             nodes.push(
                 json!({"type":"box","id":"log-columns","direction":"row","gap":6,"children":[
@@ -857,7 +952,7 @@ impl<W: Write + 'static> Workspace<W> {
         if self.owner(&path).is_none() {
             return Ok(());
         }
-        self.open_page("history")?;
+        self.open_history_page()?;
         self.history.filter.clear();
         self.load_history(Target::Revision(path, revision))
     }
@@ -1042,12 +1137,12 @@ mod tests {
             info,
             commit,
         });
-        app.history_size = Size {
+        let narrow_size = Size {
             width: 559.0,
             height: 290.0,
         };
 
-        let stacked = app.history_nodes();
+        let stacked = app.history_nodes(Page::Dock, narrow_size);
         assert_eq!(node(&stacked, "log-detail")["style"], "card");
         assert_eq!(node(&stacked, "log-detail")["gap"], 4);
         assert!(
@@ -1057,7 +1152,7 @@ mod tests {
                 .contains("Select a revision")
         );
         assert!(stacked.iter().all(|node| node["id"] != "log-columns"));
-        app.history_size = Size {
+        let wide_size = Size {
             width: 560.0,
             height: 290.0,
         };
@@ -1065,8 +1160,18 @@ mod tests {
         assert_eq!(app.history.single_selection(), Some(0));
         app.history.set_filter("author:tester");
 
-        let wide = app.history_nodes();
+        let wide = app.history_nodes(Page::Editor, wide_size);
         let columns = node(&wide, "log-columns");
+        let header = node(&wide, "log-header");
+        assert_eq!(header["children"][0]["children"][3]["id"], "log-move-view");
+        assert_eq!(
+            header["children"][0]["children"][3]["icon"],
+            "icons/to-dock.svg"
+        );
+        assert_eq!(
+            header["children"][0]["children"][3]["tooltip"],
+            "Move to bottom panel"
+        );
         assert_eq!(columns["direction"], "row");
         assert_eq!(columns["gap"], 6);
         let panels = columns["children"].as_array().unwrap();
@@ -1142,7 +1247,7 @@ mod tests {
         app.history.set_filter("not in this revision");
         assert!(app.history.selected.is_empty());
         assert!(
-            app.history_nodes()
+            app.history_nodes(Page::Editor, wide_size)
                 .iter()
                 .find(|node| node["id"] == "log-columns")
                 .unwrap()["children"][0]["children"][0]["text"]

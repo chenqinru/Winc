@@ -75,7 +75,7 @@ pub struct Workspace<W> {
     always_visible: bool,
     chinese: bool,
     history: history::History,
-    history_size: history::Size,
+    history_view: Option<history::View>,
     output_revision: Option<u64>,
     blamed: BTreeSet<u64>,
     pending_blame: BTreeSet<PathBuf>,
@@ -143,7 +143,7 @@ impl<W: Write + 'static> Workspace<W> {
             always_visible: false,
             chinese: false,
             history: history::History::default(),
-            history_size: history::Size::default(),
+            history_view: None,
             output_revision: None,
             blamed: BTreeSet::new(),
             pending_blame: BTreeSet::new(),
@@ -192,14 +192,25 @@ impl<W: Write + 'static> Workspace<W> {
         self.pick = None;
     }
 
-    fn close_dock_pages(&mut self) {
+    fn hide_page(&mut self, page: &str) {
+        self.client
+            .notify("winc/setPageVisible", json!({"page":page,"visible":false}));
+    }
+
+    fn close_workspace_pages(&mut self) {
         self.pending_history = false;
+        self.history_view = None;
         self.output_revision = None;
-        for page in ["history", "output"] {
-            self.open.remove(page);
-            self.client
-                .notify("winc/setPageVisible", json!({"page":page,"visible":false}));
-        }
+        self.open.remove("output");
+        self.hide_page(history::Page::Dock.id());
+        self.hide_page(history::Page::Editor.id());
+        self.hide_page("output");
+    }
+
+    fn active_history_event(&self, params: &Value) -> bool {
+        self.history_view
+            .as_ref()
+            .is_some_and(|view| view.matches(params))
     }
 
     fn save_preferences(&mut self) -> Result<(), String> {
@@ -275,7 +286,7 @@ impl<W: Write + 'static> Workspace<W> {
                     self.folders = folders(&p["folders"]);
                 }
                 if old_scope != self.scope() {
-                    self.close_dock_pages();
+                    self.close_workspace_pages();
                     self.reset_scope();
                 }
                 self.refresh(true);
@@ -313,46 +324,36 @@ impl<W: Write + 'static> Workspace<W> {
                 Ok(())
             }
             "winc/pageOpened" => {
-                if let Some(page) = p["page"].as_str() {
+                if let Some(page) = history::Page::from_params(p) {
+                    self.history_page_opened(page, p)
+                } else if let Some(page) = p["page"].as_str() {
                     self.open.insert(page.to_owned());
-                    if page == "history" {
-                        self.history_size = history::Size::read(p);
-                        if !self.history.initialized() && self.job.is_some() {
-                            self.pending_history = true;
-                            self.render_history();
-                            Ok(())
-                        } else if !self.history.initialized() {
-                            self.load_history(history::Target::All)
-                        } else {
-                            self.render_history();
-                            Ok(())
-                        }
-                    } else {
-                        if page == "changes" {
-                            self.set_changes_width(p);
-                        }
-                        self.render();
-                        Ok(())
+                    if page == "changes" {
+                        self.set_changes_width(p);
                     }
+                    self.render();
+                    Ok(())
                 } else {
                     Ok(())
                 }
             }
-            "winc/pageResized" if p["page"] == "history" => {
-                let size = history::Size::read(p);
-                if self.history_size != size {
-                    self.history_size = size;
-                    self.render_history();
-                }
-                Ok(())
-            }
-            "winc/pageResized" if p["page"] == "changes" => {
-                if self.set_changes_width(p) {
+            "winc/pageResized" => {
+                if let Some(view) = self.history_view.as_mut().filter(|view| view.matches(p)) {
+                    let size = history::Size::read(p);
+                    if view.size != size {
+                        view.size = size;
+                        self.render_history();
+                    }
+                } else if p["page"] == "changes" && self.set_changes_width(p) {
                     self.render_changes();
                 }
                 Ok(())
             }
             "winc/pageClosed" => {
+                if self.active_history_event(p) {
+                    self.history_view = None;
+                    self.pending_history = false;
+                }
                 if let Some(page) = p["page"].as_str() {
                     self.open.remove(page);
                     if page == "output" {
@@ -363,17 +364,29 @@ impl<W: Write + 'static> Workspace<W> {
                 }
                 Ok(())
             }
-            "winc/change" if p["id"] == "log-repository" && p["property"] == "value" => {
+            "winc/change"
+                if self.active_history_event(p)
+                    && p["id"] == "log-repository"
+                    && p["property"] == "value" =>
+            {
                 let target = self
                     .repository_at(&p["value"])
                     .map_or(history::Target::All, history::Target::Repository);
                 self.load_history(target)
             }
-            "winc/change" if p["id"] == "log-entries" && p["property"] == "selected" => {
+            "winc/change"
+                if self.active_history_event(p)
+                    && p["id"] == "log-entries"
+                    && p["property"] == "selected" =>
+            {
                 self.select_revision(p["value"].as_str());
                 Ok(())
             }
-            "winc/change" if p["id"] == "log-entries" && p["property"] == "selectedItems" => {
+            "winc/change"
+                if self.active_history_event(p)
+                    && p["id"] == "log-entries"
+                    && p["property"] == "selectedItems" =>
+            {
                 if let Some(items) = p["value"].as_array() {
                     self.select_history_items(items.iter().filter_map(Value::as_str));
                 }
@@ -386,7 +399,7 @@ impl<W: Write + 'static> Workspace<W> {
             "winc/input" => {
                 if p["id"] == "message" {
                     self.message = p["value"].as_str().unwrap_or_default().to_owned();
-                } else if p["id"] == "log-filter" {
+                } else if p["id"] == "log-filter" && self.active_history_event(p) {
                     self.history
                         .set_filter(p["value"].as_str().unwrap_or_default());
                     self.render_history();
@@ -406,9 +419,11 @@ impl<W: Write + 'static> Workspace<W> {
             }
             "winc/mergeResolved" => self.merge_resolved(p),
             "winc/scrolled"
-                if p["page"] == "history"
+                if self
+                    .history_view
+                    .as_ref()
+                    .is_some_and(|view| view.matches(p) && !view.size.split())
                     && p["nearEnd"] == true
-                    && !self.history_size.split()
                     && self.history.has_more()
                     && self.job.is_none() =>
             {
@@ -467,7 +482,7 @@ impl<W: Write + 'static> Workspace<W> {
             }
         }
         if std::mem::take(&mut self.pending_history)
-            && self.open.contains("history")
+            && self.history_view.is_some()
             && !self.history.initialized()
             && let Err(error) = self.load_history(history::Target::All)
         {
@@ -596,8 +611,9 @@ impl<W: Write + 'static> Workspace<W> {
         for root in blocked {
             self.repositories.remove(&root);
         }
-        if self.repositories.is_empty() && !self.always_visible {
-            self.close_dock_pages();
+        if self.repositories.is_empty() {
+            self.close_workspace_pages();
+            self.history = history::History::default();
         }
         let owned: BTreeSet<_> = self
             .repositories

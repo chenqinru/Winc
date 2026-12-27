@@ -508,7 +508,7 @@ impl App {
 
             Find if matches!(
                 self.focus,
-                Focus::SidebarPage | Focus::DockPage | Focus::PanelPage
+                Focus::Editor | Focus::SidebarPage | Focus::DockPage | Focus::PanelPage
             ) && self.open_page_tree_search() => {}
             // 日志里 `⌘F` 是提交筛选输入框，不进入分支、标签搜索。
             Find if self.log_find_target() => {

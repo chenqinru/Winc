@@ -62,6 +62,11 @@
         "title": "%history%",
         "where": "dock",
         "icon": "winc:history"
+      },
+      {
+        "id": "history-tab",
+        "title": "%history%",
+        "icon": "winc:history"
       }
     ],
     "menus": [

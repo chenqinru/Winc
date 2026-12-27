@@ -292,6 +292,62 @@ fn hiding_docked_pages_closes_the_tabs_without_stealing_editor_focus() {
     assert_eq!(app.editor.active().unwrap().id, document);
 }
 
+#[test]
+fn hiding_an_editor_plugin_page_only_closes_matching_tabs() {
+    let mut editor = winc_editor::Editor::default();
+    editor.open_untitled_with("file.txt", "ordinary editor");
+    let mut app = bundled_svn_app(editor);
+    let document = app.editor.active().unwrap().id;
+    let other = app
+        .open_plugin_page("different.plugin", "history-tab", "Other")
+        .unwrap()
+        .0;
+    let history = app
+        .open_plugin_page("winc.svn", "history-tab", "SVN Log")
+        .unwrap()
+        .0;
+    app.show_plugin_dock_page("winc.svn", "output");
+    let output = app.selected_dock_page().unwrap();
+    app.activate_tab(app.editor.index_of(document).unwrap());
+
+    app.set_plugin_page_visible("winc.svn", "history-tab", true);
+    assert!(app.plugin_page(history).is_some());
+    app.set_plugin_page_visible("winc.svn", "history-tab", false);
+    assert!(app.plugin_page(history).is_none());
+    assert!(app.editor.index_of(history).is_none());
+    assert!(app.plugin_page(other).is_some());
+    assert_eq!(app.shown_dock_page(), Some(output));
+    assert_eq!(app.editor.active().unwrap().id, document);
+    assert_eq!(app.focus, Focus::Editor);
+}
+
+#[test]
+fn find_searches_the_files_tree_in_an_editor_plugin_tab() {
+    let mut editor = winc_editor::Editor::default();
+    editor.open_untitled_with("file.txt", "ordinary editor");
+    let mut app = bundled_svn_app(editor);
+    let document = app.editor.active().unwrap().id;
+    let history = app
+        .open_plugin_page("winc.svn", "history-tab", "SVN Log")
+        .unwrap()
+        .0;
+    app.code_fake_start("winc.svn", "test");
+    app.code_message("winc.svn", r#"{"method":"winc/render","params":{"page":"history-tab","nodes":[
+        {"type":"tree","id":"log-entries","items":[{"id":"1","text":"Initial revision"}]},
+        {"type":"tree","id":"log-changes","searchable":true,"items":[{"id":"file","text":"file.txt"}]}
+    ]}}"#);
+    assert_eq!(app.focus, Focus::Editor);
+    assert!(app.run_action(winc_keymap::Action::Find));
+    let page = app.plugin_page(history).unwrap();
+    assert!(!page.view.trees["log-entries"].search_open);
+    assert!(page.view.trees["log-changes"].search_open);
+    assert!(!app.bars.find.open);
+
+    app.activate_tab(app.editor.index_of(document).unwrap());
+    assert!(app.run_action(winc_keymap::Action::Find));
+    assert!(app.bars.find.open);
+}
+
 fn workspace_switch_with_svn_history() -> (App, tempfile::TempDir, PathBuf) {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("old");

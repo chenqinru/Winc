@@ -903,6 +903,13 @@ impl<W: Write + 'static> Workspace<W> {
             .as_str()
             .and_then(|id| self.actions.get(id))
             .cloned();
+        let history = history::Page::from_params(params).is_some();
+        if history && !self.active_history_event(params) {
+            return Ok(());
+        }
+        if history && action == "log-move-view" {
+            return self.move_history_page();
+        }
         if action == "cancel-job" {
             self.cancel_job();
             return Ok(());
@@ -921,15 +928,12 @@ impl<W: Write + 'static> Workspace<W> {
                 self.open_file(&path);
                 return Ok(());
             }
-            if params["page"] == "history"
-                && params["id"] == "log-entries"
-                && action == "log-entries"
-            {
+            if history && params["id"] == "log-entries" && action == "log-entries" {
                 return self.history_action(params, action);
             }
             return self.require_idle();
         }
-        if params["page"] == "history" {
+        if history {
             return self.history_action(params, action);
         }
         let file = match &row {

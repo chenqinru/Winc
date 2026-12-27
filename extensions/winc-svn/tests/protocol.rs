@@ -723,6 +723,31 @@ impl Plugin {
         self.notify("winc/click", json!({"page":page,"id":id}));
     }
 
+    fn move_log(&mut self, from: &str, to: &str, tab: u64, width: u32) -> Value {
+        self.click(from, "log-move-view");
+        let closed = self.next("winc/setPageVisible");
+        assert_eq!(closed["params"], json!({"page":from,"visible":false}));
+        let command = self.next("winc/runCommand");
+        assert_eq!(command["params"]["command"], format!("page:winc.svn.{to}"));
+        self.notify(
+            "winc/pageOpened",
+            json!({"page":to,"tab":tab,"width":width,"height":500}),
+        );
+        self.answer(&command, json!({"ran":true}));
+        let moved = self.until(|frame| {
+            assert!(
+                !frame["params"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("Loading log")),
+                "moving an initialized log must not reload it"
+            );
+            frame["method"] == "winc/render" && frame["params"]["page"] == to
+        });
+        assert_eq!(moved["params"]["width"], "wide");
+        assert!(find_node(&moved["params"]["nodes"], "cancel-job").is_none());
+        moved
+    }
+
     fn until(&self, mut accepts: impl FnMut(&Value) -> bool) -> Value {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         loop {
@@ -740,16 +765,17 @@ impl Plugin {
         self.until(|frame| frame["method"] == method)
     }
 
-    fn hidden_dock_pages(&self) {
+    fn hidden_workspace_pages(&self) {
         let mut seen = std::collections::BTreeSet::new();
         self.until(|frame| {
             if frame["method"] == "winc/setPageVisible"
                 && frame["params"]["visible"] == false
-                && let Some(page @ ("history" | "output")) = frame["params"]["page"].as_str()
+                && let Some(page @ ("history" | "history-tab" | "output")) =
+                    frame["params"]["page"].as_str()
             {
                 seen.insert(page.to_owned());
             }
-            seen.len() == 2
+            seen.len() == 3
         });
     }
 
@@ -890,7 +916,7 @@ fn svn_dock_pages_close_when_the_project_changes_or_loses_its_last_working_copy(
     );
     plugin.status("SVN · first (0 changes)");
     plugin.notify("winc/workspaceChanged", json!({"path":next}));
-    plugin.hidden_dock_pages();
+    plugin.hidden_workspace_pages();
     plugin.until(|frame| {
         assert!(
             frame["method"] != "winc/render" || frame["params"]["page"] == "changes",
@@ -912,13 +938,13 @@ fn svn_dock_pages_close_when_the_project_changes_or_loses_its_last_working_copy(
     plugin.status("SVN · next (1 change)");
     fs::rename(next.join(".svn"), temp.path().join("saved-metadata")).unwrap();
     plugin.notify("winc/filesChanged", json!({"rescan":true}));
-    plugin.hidden_dock_pages();
+    plugin.hidden_workspace_pages();
     let cleared = plugin.next("winc/setBadge");
     assert_eq!(cleared["params"], json!({"page":"changes","badge":0}));
     plugin.until(|frame| frame["method"] == "winc/setStatus" && frame["params"]["text"].is_null());
 
     plugin.notify("winc/workspaceChanged", json!({"path":plain}));
-    plugin.hidden_dock_pages();
+    plugin.hidden_workspace_pages();
     let cleared = plugin.next("winc/setBadge");
     assert_eq!(cleared["params"], json!({"page":"changes","badge":0}));
     plugin.finish();
@@ -2604,7 +2630,7 @@ fn history_layout_follows_global_sidebar_until_overridden_across_projects_and_re
     plugin.settled("changes");
 
     plugin.notify("winc/workspaceChanged", json!({"path":second}));
-    plugin.hidden_dock_pages();
+    plugin.hidden_workspace_pages();
     let changes = plugin.settled("changes");
     assert_eq!(page_node(&changes, "path-layout")["icon"], "winc:list");
     open_log(&mut plugin, "winc:list");
@@ -2616,7 +2642,7 @@ fn history_layout_follows_global_sidebar_until_overridden_across_projects_and_re
         "src"
     );
     plugin.notify("winc/workspaceChanged", json!({"path":first}));
-    plugin.hidden_dock_pages();
+    plugin.hidden_workspace_pages();
     assert_eq!(
         page_node(&plugin.settled("changes"), "path-layout")["icon"],
         "winc:list"
@@ -3171,6 +3197,24 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
     );
     let flat_comparison = group(comparison, "source @.txt");
     assert_eq!(flat_comparison["detail"], folder_path);
+    let editor_compare = plugin.move_log("history", "history-tab", 23, 1000);
+    assert_eq!(page_node(&editor_compare, "log-comparison"), comparison);
+    assert_eq!(
+        page_node(&editor_compare, "log-move-view")["icon"],
+        "icons/to-dock.svg"
+    );
+    plugin.notify(
+        "winc/treeAction",
+        json!({"page":"history-tab","tab":23,"id":"log-comparison",
+        "item":flat_comparison["id"],"action":"log-compared-diff"}),
+    );
+    let editor_diff = plugin.next("winc/showDiff");
+    assert_eq!(editor_diff["params"]["title"], "source @.txt · r2 ↔ r3");
+    assert_eq!(editor_diff["params"]["right"]["text"], "after\n");
+    plugin.answer(&editor_diff, json!({}));
+    plugin.settled("history-tab");
+    let dock_compare = plugin.move_log("history-tab", "history", 24, 800);
+    assert_eq!(page_node(&dock_compare, "log-comparison"), comparison);
     plugin.click("history", "log-path-layout");
     let compare_tree = plugin.settled("history");
     let compare_items = page_node(&compare_tree, "log-comparison");
@@ -3274,6 +3318,127 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
             .to_string()
             .contains("review changes")
     );
+    plugin.finish();
+}
+
+#[test]
+fn history_moves_between_dock_and_editor_without_reloading_its_selection() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    fs::write(copy.join("file.txt"), "one\n").unwrap();
+    svn(&copy, "svn", &["add", "file.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "review one"]);
+    fs::write(copy.join("file.txt"), "two\n").unwrap();
+    svn(&copy, "svn", &["commit", "-m", "review two"]);
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    plugin.open_changes();
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","tab":1,"width":500,"height":400}),
+    );
+    let original = plugin.settled("history");
+    assert_eq!(page_node(&original, "log-move-view")["icon"], "winc:export");
+    assert_eq!(
+        page_node(&original, "log-move-view")["tooltip"],
+        "Move to editor"
+    );
+    plugin.notify(
+        "winc/input",
+        json!({"page":"history","tab":1,"id":"log-filter","value":"review"}),
+    );
+    let filtered = plugin.settled("history");
+    let selected: Vec<_> = page_node(&filtered, "log-entries")["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["id"].clone())
+        .collect();
+    assert_eq!(selected.len(), 2);
+    plugin.notify(
+        "winc/change",
+        json!({"page":"history","tab":1,"id":"log-entries",
+        "property":"selectedItems","value":selected}),
+    );
+    plugin.settled("history");
+    plugin.click("history", "log-path-layout");
+    let review = plugin.settled("history");
+    assert_eq!(page_node(&review, "log-path-layout")["icon"], "winc:list");
+    let carried = plugin.move_log("history", "history-tab", 2, 1000);
+    for id in [
+        "log-entries",
+        "log-review-files",
+        "log-filter",
+        "log-path-layout",
+    ] {
+        assert_eq!(page_node(&carried, id), page_node(&review, id), "{id}");
+    }
+    assert_eq!(
+        page_node(&carried, "log-move-view")["tooltip"],
+        "Move to bottom panel"
+    );
+    assert_eq!(
+        page_node(&carried, "log-move-view")["icon"],
+        "icons/to-dock.svg"
+    );
+    assert!(find_node(&carried["params"]["nodes"], "log-columns").is_some());
+
+    plugin.notify("winc/pageClosed", json!({"page":"history","tab":1}));
+    plugin.notify(
+        "winc/input",
+        json!({"page":"history","tab":1,"id":"log-filter","value":"stale"}),
+    );
+    plugin.notify(
+        "winc/pageResized",
+        json!({"page":"history-tab","tab":2,"width":539,"height":400}),
+    );
+    let resized = plugin.settled("history-tab");
+    assert_eq!(page_node(&resized, "log-filter")["value"], "review");
+    assert!(find_node(&resized["params"]["nodes"], "log-columns").is_none());
+    plugin.notify(
+        "winc/input",
+        json!({"page":"history-tab","tab":2,"id":"log-filter","value":"two"}),
+    );
+    let single = plugin.settled("history-tab");
+    assert_eq!(
+        page_node(&single, "log-entries")["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let dock = plugin.move_log("history-tab", "history", 3, 800);
+    assert_eq!(
+        page_node(&dock, "log-changes"),
+        page_node(&single, "log-changes")
+    );
+    assert_eq!(page_node(&dock, "log-filter")["value"], "two");
+
+    plugin.move_log("history", "history-tab", 4, 900);
+    plugin.click("changes", "history");
+    let open = plugin.next("winc/runCommand");
+    assert_eq!(open["params"]["command"], "page:winc.svn.history-tab");
+    plugin.answer(&open, json!({"ran":true}));
+    plugin.settled("history-tab");
+    plugin.notify(
+        "winc/action",
+        json!({"action":"file-history",
+        "context":{"target":"file","path":copy.join("file.txt")}}),
+    );
+    let open = plugin.next("winc/runCommand");
+    assert_eq!(open["params"]["command"], "page:winc.svn.history-tab");
+    plugin.answer(&open, json!({"ran":true}));
+    let file = plugin.settled("history-tab");
+    assert!(find_node(&file["params"]["nodes"], "log-clear-path").is_some());
+
+    let plain = temp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    plugin.notify("winc/workspaceChanged", json!({"path":plain}));
+    plugin.hidden_workspace_pages();
     plugin.finish();
 }
 
