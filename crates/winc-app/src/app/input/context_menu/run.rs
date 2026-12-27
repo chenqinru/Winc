@@ -76,6 +76,13 @@ impl App {
                     );
                 }
             }
+            MenuTarget::PageTree(row, actions) => {
+                if let MenuCommand::PageOption(index) = command
+                    && let Some(action) = actions.get(index)
+                {
+                    self.choose_page_tree_action(row, &action.id);
+                }
+            }
             MenuTarget::PluginNotes(notes) => {
                 if let MenuCommand::PageOption(index) = command {
                     self.plugin_note_chosen(&notes, index);

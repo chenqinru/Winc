@@ -15,6 +15,7 @@ trap 'rm -rf -- "$workdir"' EXIT
 files="$workdir/files"
 mkdir -p "$files"
 install -m755 "$release_dir/winc" "$release_dir/winc-pty" -t "$files"
+cp -a "$release_dir/bundle/bundled-plugins" "$files/"
 install -m644 release/linux/winc.desktop release/linux/winc-url-handler.desktop release/linux/winc.xml \
   crates/winc-app/assets/file-icons/project.svg "$release_dir/bundle/icons/winc.png" LICENSE NOTICE \
   -t "$files"
@@ -42,6 +43,7 @@ for system in "$image" almalinux:8; do
     test "$(rpm -q --qf "%{VERSION}" winc)" = "$2"
     test "$(winc --version)" = "winc $3"
     test -x /usr/bin/winc-pty
+    test -x /usr/bin/bundled-plugins/winc.svn/winc-svn
     test -f /usr/share/kio/servicemenus/winc-open-folder.desktop
     grep -qx "MimeType=x-scheme-handler/winc;" /usr/share/applications/winc-url-handler.desktop
     test -f /usr/share/mime/packages/winc.xml

@@ -8,6 +8,16 @@ pub fn plugins_dir() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("plugins"))
 }
 
+/// 应用随包分发的插件目录。只从正在运行的可执行文件定位。
+pub fn bundled_plugins_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    if cfg!(target_os = "macos") && bin.ends_with("Contents/MacOS") {
+        return Some(bin.parent()?.join("Resources/plugins"));
+    }
+    Some(bin.join("bundled-plugins"))
+}
+
 const PLUGIN_ACTIVE: Field = Field {
     key: "active",
     hint: Hint::Object,

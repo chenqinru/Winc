@@ -140,6 +140,8 @@ impl UserFiles {
             event,
             PageEvent::Click(_)
                 | PageEvent::ClickItem { .. }
+                | PageEvent::CheckItem { .. }
+                | PageEvent::TreeAction { .. }
                 | PageEvent::Expand { .. }
                 | PageEvent::Change { .. }
                 | PageEvent::ViewClick(..)

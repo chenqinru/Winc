@@ -28,6 +28,7 @@ mod language;
 mod lifetime;
 mod mailbox;
 mod marks;
+mod merge;
 pub(in crate::app) mod messages;
 mod navigation;
 pub(in crate::app::plugins) mod nodes;
@@ -762,6 +763,25 @@ impl App {
                 self.code_interacted(plugin);
                 let params = with_tab(&[("page", page), ("id", &id), ("item", &item)]);
                 self.code_send(plugin, "winc/click", params);
+            }
+            PageEvent::CheckItem { id, item, checked } => {
+                self.code_interacted(plugin);
+                let mut params = with_tab(&[("page", page), ("id", &id), ("item", &item)]);
+                if let Json::Object(fields) = &mut params {
+                    fields.insert("property".into(), Json::String("checked".into()));
+                    fields.insert("value".into(), Json::Bool(checked));
+                }
+                self.code_send(plugin, "winc/change", params);
+            }
+            PageEvent::TreeAction { id, item, action } => {
+                self.code_interacted(plugin);
+                let params = with_tab(&[
+                    ("page", page),
+                    ("id", &id),
+                    ("item", &item),
+                    ("action", &action),
+                ]);
+                self.code_send(plugin, "winc/treeAction", params);
             }
             // 定位选中项时 Winc 也会展开上级，授权由用户操作的入口给出。
             PageEvent::Expand { id, item, open } => {

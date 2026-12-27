@@ -23,6 +23,10 @@ foreach ($name in @('winc.exe', 'winc-pty.exe', 'conpty.dll', 'OpenConsole.exe')
     if (-not (Test-Path "$release/$name")) { throw "missing $name" }
     Copy-Item "$release/$name" "$stage/$name" -Force
 }
+& "$root/extensions/winc-svn/scripts/build.ps1" -Target $Target -Destination "$stage/bundled-plugins/winc.svn"
+if ($env:WINDOWS_CERTIFICATE_THUMBPRINT) {
+    & "$PSScriptRoot/sign.ps1" -Target $Target -FilePath "$stage/bundled-plugins/winc.svn/winc-svn.exe"
+}
 Copy-Item "$root/LICENSE", "$root/NOTICE", "$bundle/icons/winc.ico" $stage -Force
 # WSL runs bin/winc with sh, which rejects CRLF line endings however the source was checked out.
 New-Item -ItemType Directory -Force "$stage/bin" | Out-Null
@@ -45,7 +49,7 @@ if ($Phase -eq 'portable') {
     New-Item -ItemType Directory -Force "$stage/data" | Out-Null
     Copy-Item "$PSScriptRoot/portable-data-readme.txt" "$stage/data/README.txt" -Force
     # Enumerate the files: installer markers never enter a portable archive.
-    Compress-Archive -Path "$stage/winc.exe", "$stage/winc-pty.exe", "$stage/conpty.dll", "$stage/OpenConsole.exe", "$stage/$wslServer", "$stage/bin", "$stage/data", "$stage/LICENSE", "$stage/NOTICE", "$stage/winc.ico" -DestinationPath "$portable/$stem-portable.zip" -Force
+    Compress-Archive -Path "$stage/winc.exe", "$stage/winc-pty.exe", "$stage/conpty.dll", "$stage/OpenConsole.exe", "$stage/$wslServer", "$stage/bin", "$stage/data", "$stage/bundled-plugins", "$stage/LICENSE", "$stage/NOTICE", "$stage/winc.ico" -DestinationPath "$portable/$stem-portable.zip" -Force
     return
 }
 

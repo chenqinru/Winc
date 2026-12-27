@@ -1078,6 +1078,9 @@ impl App {
         let Some(plugin) = self.plugin_in(path) else {
             return;
         };
+        if plugin.bundled {
+            return;
+        }
         if let Ok(manifest) = &plugin.manifest {
             let id = manifest.id.clone();
             if self.keep_editing_pages_anywhere(Some(&id)) {
@@ -1114,6 +1117,9 @@ impl App {
         let Some(plugin) = catalog.plugin_in(&path) else {
             return;
         };
+        if plugin.bundled {
+            return;
+        }
         let id = plugin
             .manifest
             .as_ref()

@@ -27,6 +27,15 @@ pub(crate) enum ItemIcon {
     Image(u16),
 }
 
+/// 树行上下文菜单的一个动作。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct TreeMenuItem {
+    pub id: Box<str>,
+    pub title: Box<str>,
+    pub icon: Option<Box<str>>,
+    pub disabled: bool,
+}
+
 /// 树形列表中的一项。
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct TreeItem {
@@ -54,6 +63,8 @@ pub(crate) struct TreeItem {
     pub expandable: bool,
     /// 插件给出的展开状态，没有给出时为 `None`。显示的状态见 [`TreeState`]。
     pub expanded: Option<bool>,
+    pub checked: Option<bool>,
+    pub menu: Arc<[TreeMenuItem]>,
 }
 
 /// 插件给出的树形列表。
@@ -86,7 +97,14 @@ impl ItemTree {
         let count = |text: &str| text.chars().count();
         (self.items.iter())
             .map(|item| {
-                count(&item.text) + count(&item.detail) + item.tip.as_deref().map_or(0, count)
+                count(&item.text)
+                    + count(&item.detail)
+                    + item.tip.as_deref().map_or(0, count)
+                    + item
+                        .menu
+                        .iter()
+                        .map(|action| count(&action.title))
+                        .sum::<usize>()
             })
             .sum()
     }
@@ -106,6 +124,16 @@ impl ItemTree {
                     + item.detail.len()
                     + icon
                     + item.tip.as_deref().map_or(0, shared)
+                    + item
+                        .menu
+                        .iter()
+                        .map(|action| {
+                            size_of::<TreeMenuItem>()
+                                + action.id.len()
+                                + action.title.len()
+                                + action.icon.as_deref().map_or(0, str::len)
+                        })
+                        .sum::<usize>()
             })
             .sum();
         let selected = self.selected.iter().flatten().map(|id| shared(id));

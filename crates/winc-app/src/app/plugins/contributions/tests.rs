@@ -14,6 +14,7 @@ fn manifest(id: &str, entries: &str) -> InstalledPlugin {
         manifest: Plugin::parse(&text, winc_version::VERSION),
         assets: Arc::default(),
         development: false,
+        bundled: false,
         overridden: false,
         duplicate: None,
         docs: Default::default(),
@@ -217,4 +218,74 @@ fn load_plugin_localization_rejects_symlinks_and_oversized_files() {
         path: PathBuf::from("huge.ftl"),
     };
     assert!(load_plugin_localization(&plugin_dir, &loc).is_err());
+}
+
+fn bundled_svn_app(editor: winc_editor::Editor) -> App {
+    let raw = include_str!("../../../../../../extensions/winc-svn/plugin.json");
+    let manifest = Plugin::parse(raw, winc_version::VERSION).unwrap();
+    assert!(manifest.problems.is_empty(), "{:?}", manifest.problems);
+    let mut installed = self::manifest("winc.svn", "{}");
+    installed.manifest = Ok(manifest);
+    installed.bundled = true;
+
+    let mut app = App::for_test(editor, Config::default());
+    app.plugins = Some(Box::new(Plugins {
+        catalog: Some(Arc::new(PluginCatalog {
+            folder: PathBuf::new(),
+            locale: crate::current_locale(),
+            plugins: vec![installed],
+            problem: None,
+        })),
+        ..Plugins::default()
+    }));
+    app.refresh_plugins();
+    app
+}
+
+#[test]
+fn bundled_code_plugin_uses_its_declared_grants_without_user_approval() {
+    let mut app = bundled_svn_app(winc_editor::Editor::default());
+    assert!(app.contributions().unwrap().code.contains_key("winc.svn"));
+    assert_eq!(app.sidebar_view_count(), winc_layout::BASE_VIEWS.len() + 1);
+    app.set_plugin_page_visible("different.plugin", "changes", false);
+    assert_eq!(app.sidebar_view_count(), winc_layout::BASE_VIEWS.len() + 1);
+    app.set_plugin_page_visible("winc.svn", "changes", false);
+    assert_eq!(app.sidebar_view_count(), winc_layout::BASE_VIEWS.len());
+    assert!(app.plugin_at(0).unwrap().approval().is_none());
+}
+
+#[test]
+fn hiding_docked_pages_closes_the_tabs_without_stealing_editor_focus() {
+    let mut editor = winc_editor::Editor::default();
+    editor.new_untitled();
+    let mut app = bundled_svn_app(editor);
+    let document = app.editor.active().unwrap().id;
+    app.show_plugin_dock_page("winc.svn", "history");
+    let history = app.selected_dock_page().unwrap();
+    app.show_plugin_dock_page("winc.svn", "output");
+    let output = app.selected_dock_page().unwrap();
+    assert_ne!(history, output);
+    app.set_focus(Focus::Editor);
+
+    app.set_plugin_page_visible("different.plugin", "output", false);
+    app.set_plugin_page_visible("winc.svn", "output", true);
+    assert_eq!(app.selected_dock_page(), Some(output));
+
+    app.set_plugin_page_visible("winc.svn", "output", false);
+    assert!(app.plugin_page(output).is_none());
+    assert_eq!(app.dock_page_tabs().collect::<Vec<_>>(), [history]);
+    assert_eq!(app.selected_dock_page(), Some(history));
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.editor.active().unwrap().id, document);
+
+    app.set_plugin_page_visible("winc.svn", "history", false);
+    assert!(app.plugin_page(history).is_none());
+    assert_eq!(app.dock_page_tabs().next(), None);
+    assert_eq!(app.selected_dock_page(), None);
+    assert!(
+        !app.terminal
+            .dock_visible(crate::app::terminal::Dock::Primary)
+    );
+    assert_eq!(app.focus, Focus::Editor);
+    assert_eq!(app.editor.active().unwrap().id, document);
 }

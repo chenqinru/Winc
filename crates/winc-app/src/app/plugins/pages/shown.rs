@@ -647,6 +647,18 @@ impl PluginPage {
             PageEvent::Activate(id) => tree
                 .visible(id, &self.view)
                 .is_some_and(|n| n.kind.activatable()),
+            PageEvent::CheckItem { id, item, .. } => self
+                .item_tree(id)
+                .and_then(|tree| tree.find(item).map(|at| &tree.items[at]))
+                .is_some_and(|item| item.checked.is_some()),
+            PageEvent::TreeAction { id, item, action } => self
+                .item_tree(id)
+                .and_then(|tree| tree.find(item).map(|at| &tree.items[at]))
+                .is_some_and(|item| {
+                    item.menu
+                        .iter()
+                        .any(|entry| &*entry.id == action && !entry.disabled)
+                }),
             PageEvent::ClickItem { id, item } | PageEvent::Expand { id, item, .. } => self
                 .item_tree(id)
                 .is_some_and(|items| items.find(item).is_some()),

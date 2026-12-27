@@ -30,6 +30,16 @@ pub(crate) enum PageEvent {
         /// 项的标识。
         item: String,
     },
+    CheckItem {
+        id: String,
+        item: String,
+        checked: bool,
+    },
+    TreeAction {
+        id: String,
+        item: String,
+        action: String,
+    },
     /// 用户展开或收起了树形列表 `id` 中的项 `item`。
     Expand {
         /// 列表标识。

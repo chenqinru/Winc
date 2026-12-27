@@ -34,6 +34,9 @@ impl App {
                         MenuLabel::plain(options.get(i).map_or("", String::as_str))
                     }
                     Some(MenuTarget::PluginNotes(menu)) => MenuLabel::plain(menu.title(i)),
+                    Some(MenuTarget::PageTree(_, actions)) => {
+                        MenuLabel::plain(actions.get(i).map_or("", |action| &action.title))
+                    }
                     _ => MenuLabel::plain(""),
                 }
             }

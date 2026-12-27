@@ -15,6 +15,11 @@ pub enum MenuTarget {
     PageCopy(DocumentId, Option<u64>),
     /// 插件页面下拉菜单的标签、标识、打开时的选项和选中项。
     PageSelect(DocumentId, String, std::sync::Arc<[String]>, Option<u16>),
+    /// 插件页面树行及菜单打开时的动作。
+    PageTree(
+        crate::app::plugins::page_input::PageItem,
+        std::sync::Arc<[crate::app::plugins::pages::TreeMenuItem]>,
+    ),
     /// 点击插件的标注后弹出的菜单。
     PluginNotes(std::sync::Arc<crate::app::plugins::code::NoteMenu>),
     /// 插件列表顶部的「添加插件」菜单。

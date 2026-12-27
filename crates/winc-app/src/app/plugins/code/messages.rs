@@ -124,6 +124,7 @@ const NOTIFICATIONS: &[(&str, Handler)] = &[
     ("winc/setColors", set_colors),
     ("winc/setStatus", status::set_status),
     ("winc/setBadge", badges::set_badge),
+    ("winc/setPageVisible", set_page_visible),
     ("winc/redrawCanvas", super::views::canvas_redraw),
     ("winc/watchSelection", selection::watch_selection),
     ("winc/postMessage", mailbox::post_message),
@@ -161,6 +162,7 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/showInput", asks::show_input),
     ("winc/chooseFile", asks::choose_file),
     ("winc/showDiff", diffs::show_diff),
+    ("winc/openMerge", super::merge::read),
     ("winc/openFolder", folders::open_folder),
     ("winc/getSymbols", symbols::get_symbols),
     ("winc/getSecret", secrets::get_secret),
@@ -279,6 +281,10 @@ impl Reason {
 /// 插件发来的一条消息。
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Inbound {
+    SetPageVisible {
+        page: String,
+        visible: bool,
+    },
     /// 取消本进程发起的异步请求。
     Cancel(Json),
     /// 页面 `page` 的新内容。
@@ -710,6 +716,29 @@ pub(super) fn openable(url: &str) -> bool {
         && !url.chars().any(char::is_control)
 }
 
+fn set_page_visible(params: &Json) -> Result<Inbound, Reason> {
+    let method = "winc/setPageVisible";
+    let page = params
+        .get("page")
+        .and_then(Json::as_str)
+        .filter(|id| valid_id(id))
+        .ok_or(Reason::BadParams {
+            method,
+            field: "page",
+        })?;
+    let visible = params
+        .get("visible")
+        .and_then(Json::as_bool)
+        .ok_or(Reason::BadParams {
+            method,
+            field: "visible",
+        })?;
+    Ok(Inbound::SetPageVisible {
+        page: page.into(),
+        visible,
+    })
+}
+
 /// 读取 `winc/notify` 的参数。
 fn notify(params: &Json) -> Result<Inbound, Reason> {
     let message = params
@@ -926,6 +955,7 @@ pub(super) enum Request {
     Ask(Ask),
     /// `winc/showDiff`：在差异标签中比较两侧。
     Diff(diffs::DiffRequest),
+    OpenMerge(super::merge::OpenMerge),
     /// 使用文档已关联的语言服务器。
     Language(LanguageRequest),
     /// 经编辑器缓冲区读写文件。

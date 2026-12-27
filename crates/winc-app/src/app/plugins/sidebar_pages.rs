@@ -50,17 +50,62 @@ impl PageTabSymbol {
 
 impl App {
     /// 插件声明的侧栏视图按贡献变化更新。
-    fn contributed_views(&self) -> &[SidebarView] {
-        self.plugins
-            .as_ref()
-            .map_or(&[], |p| p.pages.sidebar_views.as_slice())
+    fn contributed_views(&self) -> impl Iterator<Item = SidebarView> + Clone + '_ {
+        self.plugins.iter().flat_map(|plugins| {
+            let pages = &plugins.pages;
+            pages.sidebar_views.iter().copied().filter(move |view| {
+                !matches!(view, SidebarView::Plugin(id) if pages.hidden_sidebar_views.contains(id))
+            })
+        })
+    }
+
+    pub(super) fn set_plugin_page_visible(&mut self, plugin: &str, page: &str, visible: bool) {
+        if !visible
+            && let Some(doc) = self
+                .plugins
+                .as_ref()
+                .and_then(|p| p.pages.docked(plugin, page))
+                .filter(|&doc| self.plugin_page(doc).is_some_and(|page| page.dock))
+        {
+            let focus = self.focus;
+            let on_page = match focus {
+                Focus::DockPage => self.selected_dock_page() == Some(doc),
+                Focus::PageField => self.plugins.as_ref().and_then(|p| p.pages.typing) == Some(doc),
+                _ => false,
+            };
+            self.close_aux_tab(crate::app::AuxTab::Page(doc));
+            if !on_page && !focus.in_terminal() {
+                self.set_focus(focus);
+            }
+            return;
+        }
+        let Some(pages) = self.plugins.as_mut().map(|plugins| &mut plugins.pages) else {
+            return;
+        };
+        let Some(id) = pages.view_of(plugin, page) else {
+            return;
+        };
+        let changed = if visible {
+            pages.hidden_sidebar_views.remove(&id)
+        } else {
+            pages.hidden_sidebar_views.insert(id)
+        };
+        if !changed {
+            return;
+        }
+        if !visible && self.panels.sidebar.view == SidebarView::Plugin(id) {
+            self.blur_docked_page(false);
+            self.set_sidebar_view(SidebarView::Files);
+        }
+        self.relayout();
+        self.request_redraw();
     }
 
     /// 内置视图数量只取决于仓库状态。
     pub(in crate::app) fn sidebar_view_count(&self) -> usize {
         winc_layout::BASE_VIEWS.len()
             + usize::from(self.git.root.is_some())
-            + self.contributed_views().len()
+            + self.contributed_views().count()
     }
 
     /// 按显示比例排布侧栏视图，提交视图淡出时仍参与排版。
@@ -72,7 +117,7 @@ impl App {
             .chain(
                 (self.git.root.is_some() || commit > 0.0).then_some((SidebarView::Commit, commit)),
             )
-            .chain(self.contributed_views().iter().map(|&v| (v, 1.0)));
+            .chain(self.contributed_views().map(|v| (v, 1.0)));
         winc_layout::view_tabs(self.layout.sidebar_button, self.layout.sidebar, views)
     }
 
@@ -294,6 +339,12 @@ impl App {
     /// 把侧栏切换到序号为 `id` 的插件页面并显示侧栏，键盘焦点交给页面。页面第一次显示时登记
     /// 页面，进程已在运行时告诉进程页面已打开，没有运行时启动它。
     pub(in crate::app) fn show_plugin_view(&mut self, id: u32) {
+        if !self
+            .contributed_views()
+            .any(|view| view == SidebarView::Plugin(id))
+        {
+            return;
+        }
         let Some((plugin, page)) = self
             .plugin_view_page(id)
             .map(|(plugin, page)| (plugin.to_owned(), page.id.clone()))
@@ -501,6 +552,9 @@ impl App {
                     pages.sidebar_views.push(SidebarView::Plugin(id));
                 }
             }
+            pages
+                .hidden_sidebar_views
+                .retain(|id| pages.views.contains_key(id));
             let kept = |open: &PluginPage| pages.view_of(&open.plugin, &open.page).is_some();
             gone = (pages.iter())
                 .filter(|open| open.sidebar && !kept(open))
@@ -514,7 +568,9 @@ impl App {
             self.close_sidebar_page(doc);
         }
         let view = self.panels.sidebar.view;
-        if matches!(view, SidebarView::Plugin(_)) && !self.contributed_views().contains(&view) {
+        if matches!(view, SidebarView::Plugin(_))
+            && !self.contributed_views().any(|visible| visible == view)
+        {
             self.set_sidebar_view(SidebarView::Files);
             if lost_focus {
                 self.set_focus(Focus::Tree);

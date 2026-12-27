@@ -66,6 +66,7 @@ case "$phase" in
     cargo xtask app --target "$target" --no-build
     mkdir -p "$bundle/macos"
     mv "$bundle/winc.app" "$app"
+    bash extensions/winc-svn/scripts/build.sh "$target" "$app/Contents/Resources/plugins/winc.svn"
     if [[ "$mode" == apple ]]; then
       import_certificate
       # Sign Mach-O leaves before their containing XPCs, frameworks and app.
@@ -81,6 +82,9 @@ case "$phase" in
       ditto -c -k --keepParent "$app" "$workdir/app.zip"
       xcrun notarytool submit "$workdir/app.zip" --apple-id "$APPLE_ID" --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
       xcrun stapler staple "$app"
+    else
+      codesign --force --sign - "$app/Contents/Resources/plugins/winc.svn/winc-svn"
+      codesign --force --sign - "$app"
     fi
     ;;
   sign-app)

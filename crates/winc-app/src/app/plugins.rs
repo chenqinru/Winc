@@ -112,6 +112,7 @@ pub(in crate::app) use snippets::SnippetEntry;
 
 pub use install::{InstallPlugin, PluginOperation};
 pub(in crate::app) use interface::OwnedPluginTarget;
+pub(in crate::app) use interface::builtin_icon as tree_menu_icon;
 pub(crate) use interface::{
     ICON_EDGE, IconResult, LargeSelection, MORE_BUTTON, RootEntries, VisibleButton,
 };
@@ -146,6 +147,7 @@ pub struct InstalledPlugin {
     manifest: Result<Plugin, String>,
     assets: Arc<CatalogAssets>,
     development: bool,
+    bundled: bool,
     overridden: bool,
     duplicate: Option<String>,
     docs: docs::PluginDocs,
@@ -193,6 +195,7 @@ impl InstalledPlugin {
             manifest,
             assets: Arc::new(assets),
             development,
+            bundled: false,
             overridden: false,
             duplicate: None,
             docs,
@@ -220,6 +223,7 @@ impl InstalledPlugin {
             manifest,
             assets: Arc::clone(&self.assets),
             development: self.development,
+            bundled: self.bundled,
             overridden: self.overridden,
             duplicate,
             docs: self.docs.clone(),
@@ -249,6 +253,9 @@ impl InstalledPlugin {
     }
 
     fn approval(&self) -> Option<PluginApproval> {
+        if self.bundled {
+            return None;
+        }
         let plugin =
             self.manifest.as_ref().ok().filter(|plugin| {
                 plugin.compatible && !self.overridden && self.duplicate.is_none()
@@ -387,6 +394,11 @@ fn read_plugin_source(
     String::from_utf8(data).map_err(|error| error.to_string())
 }
 
+/// 自动授权只用于安装位置下的实际目录，不跟随链接到其他安装来源。
+fn bundled_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
 /// 插件目录及其已读出的清单。
 #[derive(Debug)]
 pub struct PluginCatalog {
@@ -428,9 +440,30 @@ impl PluginCatalog {
                 .take_while(|_| active())
                 .map(|path| InstalledPlugin::read(path.clone(), true, locale)),
         );
+        if let Some(root) = winc_config::bundled_plugins_dir().filter(|dir| bundled_directory(dir))
+            && let Ok(entries) = fs::read_dir(root)
+        {
+            plugins.extend(
+                entries
+                    .take_while(|_| active())
+                    .filter_map(Result::ok)
+                    .filter(|entry| entry.kind.is_dir() && bundled_directory(&entry.path()))
+                    .map(|entry| {
+                        let mut plugin = InstalledPlugin::read(entry.path(), false, locale);
+                        plugin.bundled = true;
+                        plugin
+                    }),
+            );
+        }
         let id = |plugin: &InstalledPlugin| plugin.manifest.as_ref().ok().map(|m| m.id.clone());
-        plugins
-            .sort_by_cached_key(|plugin| (id(plugin), !plugin.development, plugin.folder.clone()));
+        plugins.sort_by_cached_key(|plugin| {
+            (
+                id(plugin),
+                !plugin.bundled,
+                !plugin.development,
+                plugin.folder.clone(),
+            )
+        });
         let mut previous = None;
         for plugin in &mut plugins {
             let Some(id) = id(plugin) else { continue };

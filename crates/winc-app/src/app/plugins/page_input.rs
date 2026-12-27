@@ -449,8 +449,14 @@ impl App {
             | HitKind::Repeat => self.click_control(doc, &id, kind, rect),
             HitKind::Tab(at, _) => self.click_page_tab(doc, &id, at),
             HitKind::TreeRow(at) => {
-                if let Some((item, _)) = self.hits.page_items.get(at).cloned() {
-                    self.click_tree_item(doc, &id, &item);
+                if let Some((item, _, check)) = self.hits.page_items.get(at).cloned() {
+                    if check.is_some_and(|rect| {
+                        rect.contains(self.pointer.mouse.0, self.pointer.mouse.1)
+                    }) {
+                        self.check_tree_item(doc, &id, &item);
+                    } else {
+                        self.click_tree_item(doc, &id, &item);
+                    }
                 }
             }
             HitKind::Details(scope) => self.toggle_page_details(doc, scope, &id),

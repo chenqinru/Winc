@@ -858,6 +858,9 @@ impl App {
             }
             Inbound::SetStatus(update) => self.code_set_status(plugin, update),
             Inbound::SetBadge(update) => self.code_set_badge(plugin, update),
+            Inbound::SetPageVisible { page, visible } => {
+                self.set_plugin_page_visible(plugin, &page, visible)
+            }
             Inbound::RedrawCanvas { page, tab, id } => self.redraw_canvas(plugin, &page, tab, &id),
             Inbound::PostMessage(post) => self.code_post_message(plugin, post),
             Inbound::WatchSelection(enabled) => self.code_watch_selection(plugin, enabled),

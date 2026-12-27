@@ -75,6 +75,29 @@
           <Component Id="InstallationKind" Guid="*" Win64="yes">
             <File Source="$(var.Source)\msi\winc-installation" KeyPath="yes"/>
           </Component>
+          <Directory Id="BundledPlugins" Name="bundled-plugins">
+            <Directory Id="SvnPlugin" Name="winc.svn">
+              <Component Id="SvnPluginBinary" Guid="*" Win64="yes">
+                <File Source="$(var.Source)\bundled-plugins\winc.svn\winc-svn.exe" KeyPath="yes"/>
+              </Component>
+              <Component Id="SvnPluginManifest" Guid="*" Win64="yes">
+                <File Source="$(var.Source)\bundled-plugins\winc.svn\plugin.json" KeyPath="yes"/>
+              </Component>
+              <Directory Id="SvnPluginIcons" Name="icons">
+                <Component Id="SvnPluginIcon" Guid="*" Win64="yes">
+                  <File Source="$(var.Source)\bundled-plugins\winc.svn\icons\svn.svg" KeyPath="yes"/>
+                </Component>
+              </Directory>
+              <Directory Id="SvnPluginLocales" Name="locales">
+                <Component Id="SvnPluginEnglish" Guid="*" Win64="yes">
+                  <File Source="$(var.Source)\bundled-plugins\winc.svn\locales\en-US.json" KeyPath="yes"/>
+                </Component>
+                <Component Id="SvnPluginChinese" Guid="*" Win64="yes">
+                  <File Source="$(var.Source)\bundled-plugins\winc.svn\locales\zh-CN.json" KeyPath="yes"/>
+                </Component>
+              </Directory>
+            </Directory>
+          </Directory>
           <Component Id="FileAssociations" Guid="*" Win64="yes">
             <RegistryValue Root="HKLM" Key="Software\Classes\Applications\winc.exe" Name="FriendlyAppName" Value="Winc" Type="string" KeyPath="yes"/>
             <!-- .winc-project is Winc's own project file: the extension opens with winc by default. -->
@@ -311,6 +334,8 @@
     </Directory>
     <Feature Id="Main" Title="winc" Level="1">
       <ComponentRef Id="Application"/><ComponentRef Id="TerminalHelper"/><ComponentRef Id="InstallationKind"/>
+      <ComponentRef Id="SvnPluginBinary"/><ComponentRef Id="SvnPluginManifest"/><ComponentRef Id="SvnPluginIcon"/>
+      <ComponentRef Id="SvnPluginEnglish"/><ComponentRef Id="SvnPluginChinese"/>
       <ComponentRef Id="ConptyLibrary"/><ComponentRef Id="ConsoleHost"/>
       <ComponentRef Id="FileAssociations"/><ComponentRef Id="UrlScheme"/><ComponentRef Id="AppPath"/>
       <ComponentRef Id="CommandLine"/><ComponentRef Id="CommandLineCmd"/><ComponentRef Id="WslServer"/>

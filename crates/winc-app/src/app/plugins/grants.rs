@@ -36,7 +36,9 @@ impl App {
             entries.push(MenuEntry::Item(MenuCommand::RestartPluginProcess, true));
             entries.push(MenuEntry::Item(MenuCommand::ShowPluginProcessLog, true));
         }
-        entries.push(MenuEntry::Item(MenuCommand::RemovePlugin, true));
+        if !plugin.bundled {
+            entries.push(MenuEntry::Item(MenuCommand::RemovePlugin, true));
+        }
         if let Some(approval) = plugin.approval()
             && let Some(grants) =
                 self.state

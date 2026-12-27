@@ -39,6 +39,7 @@ A native Rust editor with its own rendering engine, Git integration and terminal
 %install
 src=%{winc_files}
 install -Dm755 "$src/winc" "$src/winc-pty" -t %{buildroot}%{_bindir}
+cp -a "$src/bundled-plugins" %{buildroot}%{_bindir}/
 install -Dm644 "$src/winc.desktop" "$src/winc-url-handler.desktop" \
   -t %{buildroot}%{_datadir}/applications
 install -Dm644 "$src/winc.png" %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/winc.png
@@ -53,6 +54,7 @@ install -Dm644 "$src/LICENSE" "$src/NOTICE" -t %{buildroot}%{_datadir}/licenses/
 %files
 %{_bindir}/winc
 %{_bindir}/winc-pty
+%{_bindir}/bundled-plugins
 %{_datadir}/applications/winc.desktop
 %{_datadir}/applications/winc-url-handler.desktop
 %{_datadir}/icons/hicolor/256x256/apps/winc.png

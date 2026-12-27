@@ -8,7 +8,9 @@ use winc_config::Json;
 use super::super::marks::file_kind;
 use super::super::messages::{MAX_INTEGER, integer, plain};
 use super::{MAX_TOOLTIP, Reader, flag};
-use crate::app::plugins::pages::{ButtonImage, ItemIcon, ItemTree, MAX_TREE_DEPTH, TreeItem};
+use crate::app::plugins::pages::{
+    ButtonImage, ItemIcon, ItemTree, MAX_TREE_DEPTH, TreeItem, TreeMenuItem,
+};
 
 /// 项的标识最多的字符数。文件路径可以直接用作标识，因此比节点的标识长。
 pub(in crate::app::plugins::code) const MAX_ITEM_ID: usize = 1024;
@@ -99,6 +101,31 @@ impl<'j> Items<'_, '_, 'j> {
             end: 0,
             expandable: flag(item, "expandable"),
             expanded: item.get("expanded").and_then(Json::as_bool),
+            checked: item.get("checked").and_then(Json::as_bool),
+            menu: item
+                .get("menu")
+                .and_then(Json::as_array)
+                .unwrap_or(&[])
+                .iter()
+                .take(24)
+                .filter_map(|action| {
+                    let id = action.get("id")?.as_str()?;
+                    let title = plain(action.get("title")?.as_str()?, 120, false);
+                    let icon = action
+                        .get("icon")
+                        .and_then(Json::as_str)
+                        .filter(|icon| icon.len() <= 64)
+                        .map(Into::into);
+                    (super::super::messages::valid_id(id) && !title.trim().is_empty()).then(|| {
+                        TreeMenuItem {
+                            id: id.into(),
+                            title: title.into(),
+                            icon,
+                            disabled: flag(action, "disabled"),
+                        }
+                    })
+                })
+                .collect(),
         });
 
         let children = (item.get("items").and_then(Json::as_array)).unwrap_or(&[]);

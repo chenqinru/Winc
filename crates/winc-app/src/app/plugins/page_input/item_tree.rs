@@ -23,13 +23,13 @@ impl App {
         let HitKind::TreeRow(at) = hit.kind else {
             return None;
         };
-        let (item, _) = self.hits.page_items.get(at)?;
+        let (item, _, _) = self.hits.page_items.get(at)?;
         Some((hit.doc, hit.id, Arc::clone(item)))
     }
 
     /// 命中范围 `hit` 所在的行没有完整显示时，返回完整的名称和说明。`at` 是本帧各行中的序号。
     pub(super) fn tree_row_tip(&self, hit: &PageHit, at: usize) -> Option<Arc<str>> {
-        let (item, _) = self.hits.page_items.get(at).filter(|(_, cut)| *cut)?;
+        let (item, _, _) = self.hits.page_items.get(at).filter(|(_, cut, _)| *cut)?;
         let tree = self.plugin_page(hit.doc)?.item_tree(&hit.id)?;
         let item = &tree.items[tree.find(item)?];
         Some(match item.detail.is_empty() {
@@ -76,6 +76,54 @@ impl App {
         }
         let (id, item) = (id.to_owned(), item.id.to_string());
         self.send_page_event(doc, PageEvent::ClickItem { id, item });
+    }
+
+    pub(super) fn check_tree_item(&mut self, doc: DocumentId, id: &str, item: &str) {
+        let Some((tree, _)) = self.page_tree(doc, id) else {
+            return;
+        };
+        let Some(checked) = tree.find(item).and_then(|at| tree.items[at].checked) else {
+            return;
+        };
+        self.send_page_event(
+            doc,
+            PageEvent::CheckItem {
+                id: id.into(),
+                item: item.into(),
+                checked: !checked,
+            },
+        );
+    }
+
+    pub(in crate::app) fn page_tree_menu_target(
+        &self,
+        at: (f32, f32),
+    ) -> Option<crate::app::input::context_menu::MenuTarget> {
+        let Hover::PluginPage(index) = self.hover_at(at.0, at.1) else {
+            return None;
+        };
+        let row = self.page_tree_row(index, at)?;
+        let (tree, _) = self.page_tree(row.0, &row.1)?;
+        let actions = &tree.items[tree.find(&row.2)?].menu;
+        (!actions.is_empty())
+            .then(|| crate::app::input::context_menu::MenuTarget::PageTree(row, actions.clone()))
+    }
+
+    pub(in crate::app) fn choose_page_tree_action(
+        &mut self,
+        (doc, id, item): PageItem,
+        action: &str,
+    ) {
+        if self.page_visible(doc) {
+            self.send_page_event(
+                doc,
+                PageEvent::TreeAction {
+                    id: id.to_string(),
+                    item: item.to_string(),
+                    action: action.into(),
+                },
+            );
+        }
     }
 
     /// 选中 `tree` 中的第 `at` 项，键盘焦点移到列表。选中项改变时告知插件。
@@ -212,7 +260,11 @@ impl App {
             }
             _ if space || *key == Key::Named(NamedKey::Enter) => {
                 if current.is_some() {
-                    self.click_tree_item(doc, &id, &item.id);
+                    if space && item.checked.is_some() {
+                        self.check_tree_item(doc, &id, &item.id);
+                    } else {
+                        self.click_tree_item(doc, &id, &item.id);
+                    }
                     self.reveal_page_focus(doc, &id);
                 }
                 return true;

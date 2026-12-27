@@ -281,6 +281,10 @@ impl App {
                 return self.code_host(plugin, id, method, request, received, receipt);
             }
             Ok(Request::Ask(ask)) => return self.code_ask(plugin, id, method, ask, received),
+            Ok(Request::OpenMerge(merge)) => {
+                let result = self.code_open_merge(plugin, merge, received, receipt);
+                return self.code_answer(plugin, id, method, result);
+            }
             Ok(Request::Diff(diff)) => {
                 return self.code_show_diff(plugin, id, method, diff, received, receipt);
             }
@@ -304,7 +308,7 @@ impl App {
                 return self.code_answer(plugin, id, method, result);
             }
             Ok(Request::Commands(request)) => {
-                return self.code_commands(plugin, id, method, request);
+                return self.code_commands(plugin, id, method, request, received);
             }
             Ok(Request::Language(request)) => {
                 match self.code_language(plugin, &id, method, request, (received, receipt)) {

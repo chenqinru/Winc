@@ -81,6 +81,15 @@ impl App {
             MenuCommand::PluginContribution(i) => self.plugin_menu_icon(i).map(MenuIcon::Stroke),
             MenuCommand::PluginButton(i) => self.plugin_button_icon(i),
             MenuCommand::PageOption(i) => {
+                if let Some(MenuTarget::PageTree(_, actions)) =
+                    self.overlays.context_menu.as_ref().map(|menu| &menu.target)
+                {
+                    let icon = actions.get(i)?.icon.as_deref()?;
+                    return crate::app::plugins::tree_menu_icon(
+                        icon.strip_prefix("winc:").unwrap_or(icon),
+                    )
+                    .map(MenuIcon::Stroke);
+                }
                 self.note_menu_icon(i)?;
                 Some(MenuIcon::PluginNote(i))
             }

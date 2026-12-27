@@ -451,14 +451,20 @@ impl Contributions {
             .enumerate()
             .filter_map(|(index, installed)| {
                 let status = *plugins.on.get(index)?;
-                let full = config.plugins_enabled == Some(true) && status == PluginStatus::On;
+                let full = (config.plugins_enabled == Some(true)
+                    || installed.bundled && config.plugins_enabled != Some(false))
+                    && status == PluginStatus::On;
                 let tools_only = !full && official::tools_only(installed, status, config, state);
                 if !full && !tools_only {
                     return None;
                 }
                 let plugin = installed.manifest.as_ref().ok()?;
                 let key = installed.approval_key(&plugin.id);
-                let grants = state.plugin_grants(key, &plugin.version, &plugin.permissions)?;
+                let grants = if installed.bundled {
+                    plugin.permissions.as_slice()
+                } else {
+                    state.plugin_grants(key, &plugin.version, &plugin.permissions)?
+                };
                 Some((index, installed, plugin, grants, tools_only))
             });
         let source_plugins = (tool_plugins.clone())
@@ -1041,6 +1047,23 @@ impl App {
         self.code_contributions_changed(&old);
         self.reset_preview_pages();
         self.sidebar_pages_changed();
+        let bundled: Vec<_> = self
+            .plugins
+            .as_ref()
+            .and_then(|p| p.catalog.as_ref())
+            .into_iter()
+            .flat_map(|catalog| &catalog.plugins)
+            .filter(|plugin| plugin.bundled && plugin.owns_values())
+            .filter_map(|plugin| plugin.manifest.as_ref().ok())
+            .filter(|plugin| {
+                self.contributions()
+                    .is_some_and(|all| all.code.contains_key(&plugin.id))
+            })
+            .map(|plugin| plugin.id.clone())
+            .collect();
+        for id in bundled {
+            let _ = self.code_activate(&id, false);
+        }
         let active = self.contributions();
         winc_config::add_settings_sections(
             active

@@ -146,6 +146,15 @@ pub(super) fn blocked(
     if plugin.duplicate.is_some() {
         return Some(Blocked::Duplicate);
     }
+    if plugin.bundled {
+        return if !manifest.compatible {
+            Some(Blocked::Incompatible)
+        } else if project.is_some_and(|project| !project.loaded) {
+            Some(Blocked::ProjectLoading)
+        } else {
+            None
+        };
+    }
     if !plugin.development
         && state
             .plugin_source(&manifest.id)

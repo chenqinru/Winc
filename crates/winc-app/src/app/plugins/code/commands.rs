@@ -263,11 +263,33 @@ impl App {
         id: Json,
         method: &'static str,
         request: CommandRequest,
+        received: Instant,
     ) {
         let granted = self.code_has_permission(plugin, &Permission::Commands);
         let result = match request {
             CommandRequest::Keymap => return self.code_send_keymap(plugin, id),
             _ if !granted => Err(host::denied()),
+            CommandRequest::Run(command) if command.starts_with("page:") => {
+                let page = command
+                    .strip_prefix("page:")
+                    .and_then(|id| id.strip_prefix(plugin))
+                    .and_then(|id| id.strip_prefix('.'))
+                    .filter(|id| {
+                        self.contributions()
+                            .and_then(|all| all.code.get(plugin))
+                            .is_some_and(|code| code.pages.iter().any(|page| page.id == *id))
+                    });
+                match page {
+                    Some(page) => match self.code_require_interaction(plugin, method, received) {
+                        Ok(()) => {
+                            self.open_code_page(plugin, page);
+                            Ok(Json::object([("ran", Json::Bool(true))]))
+                        }
+                        Err(error) => Err(error),
+                    },
+                    None => Err(host::denied()),
+                }
+            }
             CommandRequest::Run(command) => match Action::from_id(&command) {
                 Some(action) if plugin_may_run(action) => {
                     let ran = self.code_command_surface_ready() && self.run_action(action);

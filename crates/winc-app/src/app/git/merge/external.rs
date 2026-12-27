@@ -14,6 +14,7 @@ pub(crate) struct External {
     pub doc: DocumentId,
     /// 当前一侧和对方的文件，三栏合并的两侧读取它们。
     pub sides: [PathBuf; 2],
+    pub(crate) plugin: Option<(String, u64)>,
 }
 
 /// 后台合并的结果。
@@ -36,7 +37,11 @@ impl App {
             };
             let sides = [merge.ours.clone(), merge.theirs.clone()];
             self.git.merge.external.retain(|e| e.doc != doc);
-            self.git.merge.external.push(External { doc, sides });
+            self.git.merge.external.push(External {
+                doc,
+                sides,
+                plugin: None,
+            });
             let files = [merge.ours.clone(), merge.base.clone(), merge.theirs.clone()];
             // 在当前一侧的文件所在的目录中运行：结果文件所在的目录可能还不存在。
             let dir = (merge.ours.parent()).map_or_else(PathBuf::new, Path::to_path_buf);
@@ -53,6 +58,35 @@ impl App {
                 let _ = sender.send(Merged { doc, text });
             });
         }
+    }
+
+    /// 为已打开的结果文件接入原生冲突操作及可选的三栏视图。
+    pub(in crate::app) fn open_plugin_merge(
+        &mut self,
+        doc: DocumentId,
+        path: PathBuf,
+        sides: [PathBuf; 2],
+        plugin: (String, u64),
+        three_pane: bool,
+    ) {
+        if !self
+            .editor
+            .document(doc)
+            .is_some_and(|document| document.edits_text())
+        {
+            return;
+        }
+        self.git.merge.external.retain(|entry| entry.doc != doc);
+        self.git.merge.external.push(External {
+            doc,
+            sides,
+            plugin: Some(plugin),
+        });
+        if three_pane {
+            self.load_external_sides(doc, path);
+        }
+        self.relayout();
+        self.request_redraw();
     }
 
     /// 文档 `doc` 是否为命令行要求的三路合并的结果，是时返回它。
@@ -135,7 +169,18 @@ impl App {
         if self.editor.documents[index].is_dirty() && !self.write_document(doc, None, true) {
             return;
         }
+        let owner = self
+            .external_merge(doc)
+            .and_then(|merge| merge.plugin.clone());
         self.git.merge.external.retain(|e| e.doc != doc);
-        self.close_tab(index);
+        if let Some((plugin, generation)) = owner {
+            if let Some(path) = self.editor.documents[index].path.clone() {
+                self.code_merge_resolved(&plugin, generation, doc, &path);
+            }
+            self.relayout();
+            self.request_redraw();
+        } else {
+            self.close_tab(index);
+        }
     }
 }

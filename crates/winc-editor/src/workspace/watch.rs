@@ -131,7 +131,7 @@ impl Pending {
                 }
             } else if (self.git_dir.as_ref()).is_some_and(|dir| path.starts_with(dir)) {
                 // 公共 Git 目录里的其他文件不是打开的目录里的东西。
-            } else if !self.rescan && !hidden(base, &path) {
+            } else if !self.rescan && (is_svn_meta(&path) || !hidden(base, &path)) {
                 self.paths.insert(path);
             }
         }
@@ -565,6 +565,16 @@ fn git_state(path: &Path, own_git_dir: Option<&Path>) -> Option<GitChange> {
     }
 }
 
+/// 工作副本数据库及其日志供订阅文件通知的插件使用。
+fn is_svn_meta(path: &Path) -> bool {
+    path.ends_with(".svn")
+        || (path.parent().is_some_and(|parent| parent.ends_with(".svn"))
+            && matches!(
+                path.file_name().and_then(|name| name.to_str()),
+                Some("wc.db" | "wc.db-journal" | "wc.db-wal" | "wc.db-shm")
+            ))
+}
+
 /// `path` 是否位于文件树、⌘P 和全局搜索都排除的条目中（如 `.git`，见
 /// [`winc_search::rules_for`]）。
 ///
@@ -575,3 +585,17 @@ fn hidden(root: &Path, path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn svn_metadata_bypasses_hidden_filter() {
+    let root = Path::new("/workspace");
+    let db = root.join("copy/.svn/wc.db");
+    let svn = root.join("copy/.svn");
+    let mut pending = Pending::default();
+    pending.add_paths(root, [svn.clone(), db.clone()].into_iter());
+    assert!(pending.paths.contains(&svn));
+    assert!(pending.paths.contains(&db));
+    assert!(pending.git.is_none());
+    assert!(!is_svn_meta(&root.join("copy/.svn/pristine/some-file")));
+}

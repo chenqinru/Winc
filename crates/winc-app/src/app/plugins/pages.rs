@@ -21,6 +21,7 @@ mod typeset;
 
 pub(crate) use super::interface::{Icon as ButtonImage, IconPixels};
 use controls::{Controls, InputKind};
+pub(crate) use item_tree::TreeMenuItem;
 pub(crate) use item_tree::{
     ItemIcon, ItemTree, MAX_TREE_DEPTH, MAX_TREE_ITEMS, TreeItem, TreeState,
 };
@@ -448,6 +449,8 @@ impl PluginPage {
             | PageEvent::ViewClick(id, _)
             | PageEvent::Click(id)
             | PageEvent::ClickItem { id, .. }
+            | PageEvent::CheckItem { id, .. }
+            | PageEvent::TreeAction { id, .. }
             | PageEvent::Expand { id, .. }
             | PageEvent::Submit { id, .. } => self.editing.persists(id, false),
             PageEvent::Change { id, .. } => self.editing.control(id, self.widget(id)),
@@ -734,6 +737,7 @@ pub(crate) struct PluginPages {
     pub(super) reported: Option<(DocumentId, Arc<str>)>,
     /// 按声明顺序排列的侧栏视图和各视图的页面。
     pub(super) sidebar_views: Vec<winc_layout::SidebarView>,
+    pub(super) hidden_sidebar_views: BTreeSet<u32>,
     /// 编辑区右边的面板。
     pub(super) panel: super::panel::PanelState,
     /// 按视图序号查找插件标识和页面声明。

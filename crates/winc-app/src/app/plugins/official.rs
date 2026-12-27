@@ -515,7 +515,7 @@ impl PluginCatalog {
                 .manifest
                 .as_ref()
                 .map(|manifest| manifest.id.as_str());
-            !plugin.development && id.is_ok_and(is_official)
+            plugin.bundled || !plugin.development && id.is_ok_and(is_official)
         });
         kept
     }
@@ -533,7 +533,10 @@ impl PluginCatalog {
 impl App {
     /// 是否需要读取插件：插件模块开启，或要使用官方插件提供的语言服务器和调试适配器。
     pub(crate) fn plugins_wanted(&self) -> bool {
-        self.plugins_enabled() || wants_tools(&self.config)
+        self.plugins_enabled()
+            || wants_tools(&self.config)
+            || self.config.plugins_enabled != Some(false)
+                && winc_config::bundled_plugins_dir().is_some_and(|dir| bundled_directory(&dir))
     }
 
     /// 清单为 `catalog` 时本窗口是否使用插件：插件模块开启，或装有要使用的官方插件。
@@ -542,6 +545,8 @@ impl App {
             (plugin.manifest.as_ref()).is_ok_and(|manifest| is_official(&manifest.id))
         };
         self.plugins_enabled()
+            || self.config.plugins_enabled != Some(false)
+                && catalog.is_some_and(|catalog| catalog.plugins.iter().any(|p| p.bundled))
             || self.plugins_wanted()
                 && catalog.is_some_and(|catalog| catalog.plugins.iter().any(official))
     }

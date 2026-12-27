@@ -95,9 +95,17 @@ pub(super) fn draw(
             true => place.rect,
             false => Rect::new(slot.x, y, slot.w, TREE_ROW),
         };
-        app.hits.page_items.push((Arc::clone(&item.id), cut));
+        let check = item
+            .checked
+            .map(|_| check_rect(app, place).intersect(bounds).intersect(area));
+        app.hits.page_items.push((Arc::clone(&item.id), cut, check));
         app.hits.plugin_page.push((bounds.intersect(area), hit));
     }
+}
+
+fn check_rect(app: &App, place: TreeRow) -> Rect {
+    let (x, _) = place.icon_at(app);
+    Rect::new(x, place.rect.y, 18.0, place.rect.h)
 }
 
 /// 一行的显示状态。
@@ -158,6 +166,8 @@ fn draw_item(
         Some(_) => tree_label_x(rect, place.depth, place.shift),
         None => place.icon_at(app).0,
     };
+    let offset = if item.checked.is_some() { 18.0 } else { 0.0 };
+    let label_x = label_x + offset;
     let label_end = label_x + frame.measure(Font::ui(size), &item.text);
     let overflows = look.flush && label_overflows(rect, label_end);
     let limit = match marked {
@@ -186,11 +196,41 @@ fn draw_item(
         Some(ItemIcon::Folder) => Some(RowIcon::Folder(look.open)),
         Some(ItemIcon::Image(_)) | None => None,
     };
-    place.draw_lead(app, frame, arrow, icon);
+    place.draw_lead(
+        app,
+        frame,
+        arrow,
+        if item.checked.is_none() { icon } else { None },
+    );
+    let icon_place = TreeRow {
+        shift: place.shift + offset,
+        ..place
+    };
+    if let Some(checked) = item.checked {
+        let (x, cy) = icon_place.icon_at(app);
+        match icon {
+            Some(RowIcon::Folder(open)) => {
+                icons::folder(frame, (x, (cy - 6.0).round()), open, p.folder, area);
+            }
+            Some(RowIcon::File(name)) => {
+                draw_file_icon(frame, app, (x + 1.5, cy), name, area);
+            }
+            None => {}
+        }
+        icons::checkbox(
+            frame,
+            center(check_rect(app, place)),
+            checked.then_some(true),
+            p.accent,
+            p.text_dim,
+            p.text_on_accent,
+            area,
+        );
+    }
     if let Some(ItemIcon::Image(at)) = item.icon
         && let Some(icon) = rows.tree.icons.get(usize::from(at))
     {
-        let (x, cy) = place.icon_at(app);
+        let (x, cy) = icon_place.icon_at(app);
         let center = (x + icons::FOLDER_WIDTH / 2.0, cy);
         draw_coloured_icon(app, frame, icon, p.text_muted, area, |_| center);
     }

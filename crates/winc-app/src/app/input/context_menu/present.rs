@@ -72,6 +72,10 @@ impl App {
             return;
         }
         self.close_log_refs_popover();
+        if let Some(target) = self.page_tree_menu_target((x, y)) {
+            self.open_context_menu(target, (x, y));
+            return;
+        }
 
         // Git 面板最大化时盖在侧栏、编辑区和终端上面：面板中只有日志的菜单。
         if self.in_git_panel(x, y) {
@@ -225,6 +229,13 @@ impl App {
             MenuTarget::PreviewProviders(_, options, _) => targets::page_options(options.len()),
             MenuTarget::PageSelect(_, _, options, _) => targets::page_options(options.len()),
             MenuTarget::PluginNotes(menu) => menu.entries(),
+            MenuTarget::PageTree(_, actions) => actions
+                .iter()
+                .enumerate()
+                .map(|(index, action)| {
+                    MenuEntry::Item(MenuCommand::PageOption(index), !action.disabled)
+                })
+                .collect(),
             &MenuTarget::AddLanguage(task) => {
                 let listed = match task {
                     Task::Format => &self.settings.listed.format,
