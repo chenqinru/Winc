@@ -2,6 +2,7 @@ mod auth;
 mod branches;
 mod commit;
 mod conflict;
+mod generate;
 mod history;
 mod ignore;
 mod incoming;
@@ -73,6 +74,7 @@ pub struct Workspace<W> {
     actions: BTreeMap<String, sidebar::Row>,
     changes_expanded: BTreeMap<String, bool>,
     message: String,
+    generation: Option<generate::Generation>,
     always_visible: bool,
     chinese: bool,
     history: history::History,
@@ -142,6 +144,7 @@ impl<W: Write + 'static> Workspace<W> {
             actions: BTreeMap::new(),
             changes_expanded: BTreeMap::new(),
             message: String::new(),
+            generation: None,
             always_visible: false,
             chinese: false,
             history: history::History::default(),
@@ -176,6 +179,7 @@ impl<W: Write + 'static> Workspace<W> {
 
     fn reset_scope(&mut self) {
         self.scope_generation += 1;
+        self.cancel_generation();
         self.cancel_job();
         self.pending_resolutions.clear();
         self.pending_history = false;
@@ -254,7 +258,9 @@ impl<W: Write + 'static> Workspace<W> {
 
     pub fn event(&mut self, event: Value) {
         if event.get("method").is_none() {
-            self.job_response(&event);
+            if !self.generation_response(&event) {
+                self.job_response(&event);
+            }
             return;
         }
         let p = &event["params"];
@@ -468,6 +474,7 @@ impl<W: Write + 'static> Workspace<W> {
 
     pub fn tick(&mut self) {
         self.poll_job();
+        self.expire_generation();
         self.poll_recent();
         if self.job.is_some() {
             let cached: Vec<_> = self

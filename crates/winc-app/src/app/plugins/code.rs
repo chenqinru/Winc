@@ -12,6 +12,7 @@ mod base64;
 mod buffers;
 mod colors;
 mod commands;
+mod commit_message;
 pub(in crate::app) mod completion;
 mod decorations;
 mod diagnostics;

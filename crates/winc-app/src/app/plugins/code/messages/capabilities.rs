@@ -516,6 +516,10 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                 ),
                 ("winc/showPick", "items.detail placeholder selected"),
                 ("winc/showInput", "value placeholder password"),
+                (
+                    "winc/generateCommitMessage",
+                    "changes branch recentCommits message",
+                ),
                 ("winc/run", "cwd stdin timeout"),
                 ("winc/openTerminal", "cwd env title show save id"),
                 (

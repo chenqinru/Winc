@@ -910,6 +910,9 @@ impl<W: Write + 'static> Workspace<W> {
         if history && action == "log-move-view" {
             return self.move_history_page();
         }
+        if params["page"] == "changes" && action == "generate-message" {
+            return self.toggle_generation();
+        }
         if action == "cancel-job" {
             self.cancel_job();
             return Ok(());

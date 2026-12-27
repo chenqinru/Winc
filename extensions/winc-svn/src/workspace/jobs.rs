@@ -151,6 +151,9 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn cancel_job(&mut self) {
+        if matches!(self.generation, Some(generate::Generation::Collecting)) {
+            self.generation = None;
+        }
         let Some(job) = &mut self.job else { return };
         if job.cancel.swap(true, Ordering::Relaxed) {
             return;
@@ -304,6 +307,7 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub fn shutdown(&mut self) {
+        self.cancel_generation();
         self.cancel_job();
         if let Some(job) = self.job.take() {
             let _ = job.worker.join();

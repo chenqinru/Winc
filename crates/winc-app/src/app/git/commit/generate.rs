@@ -257,7 +257,7 @@ impl App {
 ///
 /// 没有自定义模板时分别是内置指示和 [`prompt`]。有 `template` 时不发系统指示，内容就是模板
 /// 换入占位符后的全文；模板没有写 `{diff}` 时把改动附在末尾。
-fn request(
+pub(in crate::app) fn request(
     template: Option<&str>,
     language: &str,
     branch: Option<&str>,
@@ -448,7 +448,7 @@ fn shares(sizes: &[usize], budget: usize) -> Vec<usize> {
 }
 
 /// 从模型的回答中取出提交信息：去掉外层的代码块标记和各行末尾的空白。
-fn message_from(reply: &str) -> String {
+pub(in crate::app) fn message_from(reply: &str) -> String {
     let mut text = reply.trim();
     if let Some(rest) = text.strip_prefix("```") {
         // 代码块的首行可能带有语言名，如 ```text。
@@ -461,7 +461,7 @@ fn message_from(reply: &str) -> String {
 
 /// 返回调用模型失败的原因，以及提示中是否给出证书设置的入口：只在验证开着、失败于验证服务器
 /// 证书时给出。`curl` 以退出码 60 报告证书无法验证，7.62 以前的版本对主机名不符报告 51。
-fn describe(error: AiError, verify: bool) -> (String, bool) {
+pub(in crate::app) fn describe(error: AiError, verify: bool) -> (String, bool) {
     let certificate = verify
         && matches!(
             &error,

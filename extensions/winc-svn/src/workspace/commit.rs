@@ -12,35 +12,7 @@ struct CommitResult {
 impl<W: Write + 'static> Workspace<W> {
     pub(super) fn commit(&mut self) -> Result<(), String> {
         self.require_idle()?;
-        let conflicts: Vec<_> = self
-            .selected
-            .iter()
-            .filter(|path| {
-                self.owner(path)
-                    .and_then(|root| self.repositories[root].changes.get(*path))
-                    .is_some_and(Change::conflict)
-            })
-            .cloned()
-            .collect();
-        if !conflicts.is_empty() {
-            return Err(self.conflict_message(&conflicts));
-        }
-        let mut plan = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
-        for path in &self.selected {
-            if let Some(root) = self.owner(path) {
-                let repo = &self.repositories[root];
-                if repo.error.is_none() && repo.changes.get(path).is_some_and(Change::selectable) {
-                    plan.entry(root.to_path_buf())
-                        .or_default()
-                        .insert(path.clone());
-                }
-            }
-        }
-        if plan.is_empty() {
-            return Err(self
-                .tr("Select files to commit", "请勾选要提交的文件")
-                .into());
-        }
+        let plan = self.commit_selection()?;
         let message = self.message.trim().to_owned();
         if message.is_empty() {
             return Err(self.tr("Enter a commit message", "请输入提交说明").into());
@@ -52,6 +24,7 @@ impl<W: Write + 'static> Workspace<W> {
             plan.len(),
             file_count
         );
+        self.cancel_generation();
         if !self.confirmed(&title)? {
             return Ok(());
         }
@@ -105,6 +78,39 @@ impl<W: Write + 'static> Workspace<W> {
             },
             move |app, result| app.finish_commit(result, total, draft, message),
         )
+    }
+
+    pub(super) fn commit_selection(&self) -> Result<BTreeMap<PathBuf, BTreeSet<PathBuf>>, String> {
+        let conflicts: Vec<_> = self
+            .selected
+            .iter()
+            .filter(|path| {
+                self.owner(path)
+                    .and_then(|root| self.repositories[root].changes.get(*path))
+                    .is_some_and(Change::conflict)
+            })
+            .cloned()
+            .collect();
+        if !conflicts.is_empty() {
+            return Err(self.conflict_message(&conflicts));
+        }
+        let mut plan = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
+        for path in &self.selected {
+            if let Some(root) = self.owner(path) {
+                let repo = &self.repositories[root];
+                if repo.error.is_none() && repo.changes.get(path).is_some_and(Change::selectable) {
+                    plan.entry(root.to_path_buf())
+                        .or_default()
+                        .insert(path.clone());
+                }
+            }
+        }
+        if plan.is_empty() {
+            return Err(self
+                .tr("Select files to commit", "请勾选要提交的文件")
+                .into());
+        }
+        Ok(plan)
     }
 
     fn conflict_message(&self, paths: &[PathBuf]) -> String {

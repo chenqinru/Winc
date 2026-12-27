@@ -165,6 +165,7 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/chooseFile", asks::choose_file),
     ("winc/showDiff", diffs::show_diff),
     ("winc/openMerge", super::merge::read),
+    (super::commit_message::METHOD, super::commit_message::read),
     ("winc/openFolder", folders::open_folder),
     ("winc/getSymbols", symbols::get_symbols),
     ("winc/getSecret", secrets::get_secret),
@@ -958,6 +959,7 @@ pub(super) enum Request {
     /// `winc/showDiff`：在差异标签中比较两侧。
     Diff(diffs::DiffRequest),
     OpenMerge(super::merge::OpenMerge),
+    GenerateCommitMessage(super::commit_message::Generate),
     /// 使用文档已关联的语言服务器。
     Language(LanguageRequest),
     /// 经编辑器缓冲区读写文件。

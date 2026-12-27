@@ -9,7 +9,7 @@
 
 mod actions;
 mod compose;
-mod generate;
+pub(in crate::app) mod generate;
 mod ignore;
 mod reformat;
 mod strip;

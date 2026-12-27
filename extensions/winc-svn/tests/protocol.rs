@@ -2498,6 +2498,158 @@ fn layout_repo(dir: &std::path::Path) -> (String, std::path::PathBuf) {
 }
 
 #[test]
+fn ai_commit_message_uses_selected_context_and_discards_stale_replies() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (_, copy) = layout_repo(temp.path());
+    let tracked = [
+        "readme.txt",
+        "large1.txt",
+        "large2.txt",
+        "large3.txt",
+        "large4.txt",
+        "large5.txt",
+    ];
+    for name in tracked {
+        fs::write(copy.join(name), "base\n").unwrap();
+    }
+    svn(&copy, "svn", &["add", "--force", "."]);
+    svn(
+        &copy,
+        "svn",
+        &["commit", "-m", "docs: seed the repository\n\nOld body"],
+    );
+    svn(&copy, "svn", &["update"]);
+    fs::write(copy.join("readme.txt"), "selected summary\n").unwrap();
+    for name in &tracked[1..] {
+        fs::write(copy.join(name), "long patch line\n".repeat(6000)).unwrap();
+    }
+    fs::write(copy.join("binary.bin"), b"\0BINARY-PAYLOAD").unwrap();
+    fs::write(copy.join("new.txt"), "brand-new selected text\n").unwrap();
+    fs::write(copy.join("skipped.txt"), "not selected\n").unwrap();
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let page = plugin.open_changes();
+    let button = page_node(&page, "generate-message");
+    assert_eq!(button["icon"], "winc:generate");
+    assert_eq!(button["disabled"], true);
+    assert_eq!(button["tooltip"], "Generate commit message");
+    let repo = first_repo(&page);
+    plugin.checked(group(repo, "Changes"), true);
+    let new = group(repo, "Unversioned")["items"].as_array().unwrap();
+    for file in new.iter().filter(|file| file["text"] != "skipped.txt") {
+        plugin.checked(file, true);
+    }
+    plugin.until(|frame| {
+        find_node(&frame["params"]["nodes"], "commit")
+            .is_some_and(|item| item["text"] == "Commit (8)")
+    });
+
+    const GENERATE: &str = "winc/generateCommitMessage";
+    plugin.click("changes", "generate-message");
+    let request = plugin.next(GENERATE);
+    let params = &request["params"];
+    assert_eq!(params["branch"], "trunk");
+    assert_eq!(params["recentCommits"][0], "docs: seed the repository");
+    let changes = params["changes"].as_str().unwrap();
+    assert!(changes.contains("copy (trunk) · 8 selected"));
+    assert!(changes.contains("+selected summary"));
+    assert!(changes.contains("+brand-new selected text"));
+    assert!(changes.contains("binary.bin (binary)"));
+    assert!(!changes.contains("BINARY-PAYLOAD"));
+    assert!(!changes.contains("skipped.txt"));
+    let (_, patches) = changes.split_once("Selected patches:\n").unwrap();
+    assert!(patches.len() <= 64 << 10);
+    assert!(patches.contains("[Patch truncated]"));
+    let waiting = plugin.settled("changes");
+    let stop = page_node(&waiting, "generate-message");
+    assert_eq!(stop["icon"], "winc:stop");
+    assert_eq!(stop["tooltip"], "Stop generating commit message");
+    assert_eq!(stop["disabled"], false);
+    let generated = "docs: describe the selected changes\n\nExplain the context";
+    plugin.answer(&request, json!({"message":generated}));
+    assert_eq!(plugin.next("winc/setInput")["params"]["value"], generated);
+    assert_eq!(
+        page_node(&plugin.settled("changes"), "message")["value"],
+        generated
+    );
+
+    // svn diff is local, so a missing remote repository degrades only the log context.
+    fs::rename(temp.path().join("repo"), temp.path().join("unavailable")).unwrap();
+    plugin.click("changes", "generate-message");
+    let request = plugin.next(GENERATE);
+    assert_eq!(request["params"]["recentCommits"], json!([]));
+    assert!(
+        request["params"]["changes"]
+            .as_str()
+            .unwrap()
+            .contains("+selected summary")
+    );
+    plugin.click("changes", "generate-message");
+    assert_eq!(
+        plugin.next("$/cancelRequest")["params"]["id"],
+        request["id"]
+    );
+    plugin.answer(&request, json!({"message":"cancelled answer"}));
+
+    let check_draft = |plugin: &mut Plugin, draft: &str| {
+        plugin.notify(
+            "winc/input",
+            json!({"page":"changes","id":"message","value":draft}),
+        );
+        plugin.click("changes", "path-layout");
+        plugin.until(|frame| {
+            assert_ne!(frame["method"], "winc/setInput", "{frame}");
+            assert_ne!(frame["method"], "winc/notify", "{frame}");
+            find_node(&frame["params"]["nodes"], "message")
+                .is_some_and(|input| input["value"] == draft)
+        });
+    };
+    check_draft(&mut plugin, "manual draft");
+
+    plugin.click("changes", "generate-message");
+    let request = plugin.next(GENERATE);
+    protocol::write(&mut plugin.input, &json!({
+        "jsonrpc":"2.0","id":request["id"],"error":{"code":-32015,"message":"host already notified"}
+    })).unwrap();
+    check_draft(&mut plugin, "still my draft");
+
+    plugin.click("changes", "generate-message");
+    let request = plugin.next(GENERATE);
+    plugin.click("changes", "commit");
+    assert_eq!(
+        plugin.next("$/cancelRequest")["params"]["id"],
+        request["id"]
+    );
+    let confirm = plugin.next("winc/showPick");
+    plugin.answer(&confirm, json!({"index":0}));
+    plugin.answer(
+        &request,
+        json!({"message":"answer after starting a commit"}),
+    );
+    check_draft(&mut plugin, "commit was cancelled");
+
+    plugin.click("changes", "generate-message");
+    let request = plugin.next(GENERATE);
+    let plain = temp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+    plugin.notify("winc/workspaceChanged", json!({"path":plain}));
+    assert_eq!(
+        plugin.next("$/cancelRequest")["params"]["id"],
+        request["id"]
+    );
+    plugin.answer(&request, json!({"message":"answer from the old workspace"}));
+    plugin.notify("winc/pageOpened", json!({"page":"changes"}));
+    plugin.until(|frame| {
+        assert_ne!(frame["method"], "winc/setInput", "{frame}");
+        frame["method"] == "winc/render" && frame["params"]["page"] == "changes"
+    });
+    plugin.finish();
+}
+
+#[test]
 fn sidebar_directory_layout_folds_paths_and_restores_preference() {
     if !available() {
         return;

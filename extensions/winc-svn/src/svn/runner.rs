@@ -155,6 +155,7 @@ pub struct Runner {
     pub records: VecDeque<String>,
     pub output_revision: u64,
     cancelled: Arc<AtomicBool>,
+    deadline: Option<Instant>,
 }
 
 impl Default for Runner {
@@ -165,6 +166,7 @@ impl Default for Runner {
             records: VecDeque::new(),
             output_revision: 0,
             cancelled: Arc::default(),
+            deadline: None,
         }
     }
 }
@@ -179,6 +181,10 @@ impl Runner {
         }
     }
 
+    pub fn set_deadline(&mut self, deadline: Instant) {
+        self.deadline = Some(deadline);
+    }
+
     pub fn version(&mut self) -> Result<String, String> {
         if let Some(version) = &self.version {
             return version.clone();
@@ -187,6 +193,7 @@ impl Runner {
             None,
             &["--version".into(), "--quiet".into()],
             &Auth::default(),
+            None,
         );
         let version = result.text().and_then(|text| {
             let version = text.trim();
@@ -199,7 +206,9 @@ impl Runner {
                 Err(format!("Subversion 1.10+ is required (found {version})"))
             }
         });
-        self.version = Some(version.clone());
+        if self.deadline.is_none() || version.is_ok() {
+            self.version = Some(version.clone());
+        }
         version
     }
 
@@ -217,7 +226,22 @@ impl Runner {
     }
 
     pub fn run(&mut self, cwd: Option<&Path>, args: &[String], auth: &Auth) -> Output {
-        if stopped(&self.cancelled) {
+        self.run_with_limit(cwd, args, auth, None)
+    }
+
+    /// Keep only the start of stdout, draining the rest so SVN can exit normally.
+    pub fn run_prefix(&mut self, cwd: &Path, args: &[String], limit: u64) -> Output {
+        self.run_with_limit(Some(cwd), args, &Auth::default(), Some(limit))
+    }
+
+    fn run_with_limit(
+        &mut self,
+        cwd: Option<&Path>,
+        args: &[String],
+        auth: &Auth,
+        limit: Option<u64>,
+    ) -> Output {
+        if stopped(&self.cancelled) || self.deadline.is_some_and(|until| Instant::now() >= until) {
             return Output {
                 stdout: Vec::new(),
                 stderr: "SVN operation cancelled".into(),
@@ -225,7 +249,7 @@ impl Runner {
             };
         }
         match self.version() {
-            Ok(_) => self.execute(cwd, args, auth),
+            Ok(_) => self.execute(cwd, args, auth, limit),
             Err(stderr) => Output {
                 stdout: Vec::new(),
                 stderr,
@@ -334,7 +358,13 @@ impl Runner {
         None
     }
 
-    fn execute(&mut self, cwd: Option<&Path>, args: &[String], auth: &Auth) -> Output {
+    fn execute(
+        &mut self,
+        cwd: Option<&Path>,
+        args: &[String],
+        auth: &Auth,
+        limit: Option<u64>,
+    ) -> Output {
         let started = Instant::now();
         let program = resolve_executable(&self.executable);
         let mut command = Command::new(program.as_deref().unwrap_or(&self.executable));
@@ -347,7 +377,13 @@ impl Runner {
         command.args(targets);
         configure(&mut command, cwd);
         let result = if program.is_some() {
-            capture(command, auth.password.as_deref(), &self.cancelled)
+            capture(
+                command,
+                auth.password.as_deref(),
+                &self.cancelled,
+                self.deadline,
+                limit,
+            )
         } else {
             Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
@@ -548,6 +584,8 @@ fn capture(
     mut command: Command,
     password: Option<&str>,
     cancelled: &AtomicBool,
+    deadline: Option<Instant>,
+    limit: Option<u64>,
 ) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
     let mut child = command
         .stdin(if password.is_some() {
@@ -561,12 +599,15 @@ fn capture(
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
     thread::scope(|scope| {
-        let stdout = scope.spawn(|| read_pipe(stdout));
+        let stdout = scope.spawn(|| match limit {
+            Some(limit) => read_prefix(stdout, limit),
+            None => read_pipe(stdout),
+        });
         let stderr = scope.spawn(|| read_pipe(stderr));
         if let Some((mut stdin, password)) = child.stdin.take().zip(password) {
             let _ = writeln!(stdin, "{password}");
         }
-        let until = Instant::now() + Duration::from_secs(180);
+        let until = deadline.unwrap_or_else(|| Instant::now() + Duration::from_secs(180));
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -584,6 +625,13 @@ fn capture(
         let stderr = stderr.join().unwrap()?;
         Ok((status, stdout, stderr))
     })
+}
+
+fn read_prefix(mut pipe: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    (&mut pipe).take(limit).read_to_end(&mut bytes)?;
+    std::io::copy(&mut pipe, &mut std::io::sink())?;
+    Ok(bytes)
 }
 
 struct PromptProbe {

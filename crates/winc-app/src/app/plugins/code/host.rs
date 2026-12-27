@@ -105,9 +105,10 @@ pub(super) struct Reply {
 
 /// 程序输出在写入线程转换为文字，等待投递期间只保留原始字节。
 #[derive(Debug)]
-enum Payload {
+pub(super) enum Payload {
     File(Json),
     Program(HeadOutput),
+    CommitMessage(String),
 }
 
 impl Payload {
@@ -115,6 +116,7 @@ impl Payload {
         match self {
             Self::File(value) => value,
             Self::Program(output) => program_result(output),
+            Self::CommitMessage(text) => Json::object([("message", Json::String(text))]),
         }
     }
 }
@@ -212,6 +214,7 @@ impl Reply {
     fn bytes(&self) -> usize {
         let data = match &self.result {
             Ok(Payload::Program(output)) => output.stdout.bytes.len() + output.stderr.bytes.len(),
+            Ok(Payload::CommitMessage(text)) => text.len(),
             Ok(Payload::File(Json::Object(fields))) => {
                 fields.values().filter_map(Json::as_str).map(str::len).sum()
             }
@@ -1184,7 +1187,7 @@ impl App {
 
     /// 在工作线程上执行插件 `plugin` 的请求 `work`，`call` 为请求的标识和方法名。
     /// 同类请求已有 [`MAX_JOBS`] 个在进行时拒绝。
-    fn code_spawn(
+    pub(super) fn code_spawn(
         &mut self,
         plugin: &str,
         (id, method, stage): (Json, &'static str, Option<Box<Content>>),
@@ -1217,7 +1220,8 @@ impl App {
         let token = process.tokens;
         let cancel = Cancel::default();
         process.jobs.push(Job {
-            request: (run || method == "winc/readFile").then(|| id.clone()),
+            request: (run || matches!(method, "winc/readFile" | commit_message::METHOD))
+                .then(|| id.clone()),
             token,
             run,
             stage,
@@ -1407,7 +1411,7 @@ impl App {
                     }
                 });
             }
-            Err(error) => {
+            Err(mut error) => {
                 if !receipt.valid() {
                     return self.code_session_answer(
                         plugin,
@@ -1419,6 +1423,9 @@ impl App {
                 }
                 if reply.page_save && error.0 == CONFLICT {
                     self.notify(NoticeKind::Error, t!("plugin-page-conflict"));
+                }
+                if method == commit_message::METHOD {
+                    self.code_commit_message_failure(&mut error);
                 }
                 self.code_session_answer(plugin, id, method, Err(error), Some(receipt));
             }

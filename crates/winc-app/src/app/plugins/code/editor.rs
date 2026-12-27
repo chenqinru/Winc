@@ -285,6 +285,9 @@ impl App {
                 let result = self.code_open_merge(plugin, merge, received, receipt);
                 return self.code_answer(plugin, id, method, result);
             }
+            Ok(Request::GenerateCommitMessage(request)) => {
+                return self.code_generate_commit_message(plugin, id, request, received, receipt);
+            }
             Ok(Request::Diff(diff)) => {
                 return self.code_show_diff(plugin, id, method, diff, received, receipt);
             }

@@ -160,6 +160,21 @@ impl<W: Write + 'static> Workspace<W> {
             "Ctrl+Enter"
         };
         let placeholder = format!("{} ({shortcut})", self.tr("Commit message", "提交说明"));
+        let generate = if self.generation.is_some() {
+            icon_button(
+                "generate-message",
+                self.tr("Stop generating commit message", "停止生成提交说明"),
+                "winc:stop",
+                false,
+            )
+        } else {
+            icon_button(
+                "generate-message",
+                self.tr("Generate commit message", "AI 生成提交说明"),
+                "winc:generate",
+                self.selected.is_empty() || self.job.is_some(),
+            )
+        };
         json!({"type":"box","id":"commit-card","gap":6,"children":[
             {"type":"separator"},
             {"type":"input","id":"message","multiline":true,"value":self.message,
@@ -167,6 +182,7 @@ impl<W: Write + 'static> Workspace<W> {
             {"type":"box","direction":"row","gap":4,"children":[
                 {"type":"button","id":"commit","text":format!("{} ({})", self.tr("Commit", "提交"), self.selected.len()),
                     "primary":true,"icon":"winc:git-commit","disabled":self.selected.is_empty() || self.job.is_some()},
+                generate,
                 icon_button("messages", self.tr("Recent commit messages", "历史提交说明"), "winc:clock",
                     self.preferences.messages.is_empty() || self.job.is_some())
             ]}
