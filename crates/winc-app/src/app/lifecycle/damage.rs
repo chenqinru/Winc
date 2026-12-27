@@ -64,6 +64,8 @@ impl App {
             || self.overlays.has_dialog()
             || self.overlays.alert.is_some()
             || self.caches.highlight_pending
+            // 交换缓冲可能补画插件页，必须同时重建页面的命中表。
+            || self.has_visible_plugin_page()
         {
             return false;
         }

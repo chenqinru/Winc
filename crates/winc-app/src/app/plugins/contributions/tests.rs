@@ -394,6 +394,67 @@ fn svn_tree(docked: bool) -> (App, winc_editor::DocumentId, &'static str) {
     (app, doc, tree)
 }
 
+#[test]
+fn picker_blink_rebuilds_hits_for_a_visible_plugin_sidebar() {
+    use crate::app::Hover;
+    use crate::app::lifecycle::damage::FrameDamage;
+    use crate::app::plugins::page_input::HitKind;
+    use crate::app::snapshot::OffscreenRenderer;
+    use cpui_render::Renderer;
+
+    let (mut app, doc, tree) = svn_tree(false);
+    let mut renderer = Renderer::offscreen(1280.0, 820.0, 1.0, app.palette.frame_bg)
+        .unwrap()
+        .with_threads(1);
+    renderer.set_font_system(app.frame.fonts.clone());
+    app.frame.renderer = Some(OffscreenRenderer::unpooled(renderer));
+    app.measure_fonts();
+    app.window.focused = true;
+    app.panels.sidebar.motion = None;
+    app.open_palette();
+    app.paint_now();
+
+    assert_eq!(app.focus, Focus::Picker);
+    assert!(app.page_visible(doc));
+    assert!(app.has_recorded_blink_rects());
+    let (index, (rect, _)) = app
+        .hits
+        .plugin_page
+        .iter()
+        .enumerate()
+        .find(|(_, (_, hit))| {
+            hit.doc == doc && &*hit.id == tree && matches!(hit.kind, HitKind::TreeRow(_))
+        })
+        .unwrap();
+    let mouse = (rect.x + rect.w * 0.5, rect.y + rect.h * 0.5);
+    app.pointer.mouse = mouse;
+    let hover = app.hover_at(mouse.0, mouse.1);
+    assert_eq!(hover, Hover::PluginPage(index));
+    app.pointer.hover = hover;
+    app.request_redraw();
+    app.paint_now();
+    let row = app.page_tree_row(index, mouse).unwrap();
+    let hits = app.hits.plugin_page.len();
+    let items = app.hits.page_items.len();
+
+    for visible in [false, true] {
+        // Simulate a back buffer that missed a full frame and needs the sidebar redrawn.
+        app.frame.renderer.as_mut().unwrap().invalidate();
+        app.frame.dirty = false;
+        app.blink.visible = visible;
+        app.request_blink_redraw();
+        assert_eq!(app.frame.incremental.damage, FrameDamage::Blink);
+        app.paint_now();
+
+        assert!(!app.last_frame_was_partial());
+        assert_eq!(app.hits.plugin_page.len(), hits);
+        assert_eq!(app.hits.page_items.len(), items);
+        assert_eq!(app.pointer.hover, hover);
+        assert_eq!(app.hover_at(mouse.0, mouse.1), hover);
+        assert_eq!(app.page_tree_row(index, mouse), Some(row.clone()));
+    }
+}
+
 fn wait_svn_diff(app: &mut App, request: i32) -> winc_config::Json {
     use std::time::{Duration, Instant};
 

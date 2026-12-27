@@ -482,6 +482,12 @@ impl App {
             || self.section_page_shown(doc)
     }
 
+    pub(in crate::app) fn has_visible_plugin_page(&self) -> bool {
+        self.plugins
+            .as_ref()
+            .is_some_and(|p| p.pages.iter().any(|page| self.page_visible(page.doc)))
+    }
+
     /// 处理键盘焦点在侧栏页面上时的按键 `event`，见 [`App::on_key_docked_page`]。
     pub(in crate::app) fn on_key_sidebar_page(&mut self, event: &KeyEvent) {
         self.on_key_docked_page(self.shown_sidebar_page(), event);
