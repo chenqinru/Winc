@@ -3,8 +3,10 @@
 //! 各项按显示顺序平铺在一个数组中，每项记录其下各级子项的结尾，收起时整段跳过。
 
 use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 use winit::keyboard::ModifiersState;
 
 use super::super::code::FileMark;
@@ -79,6 +81,8 @@ pub(crate) struct ItemTree {
     pub selected: Option<Option<Arc<str>>>,
     pub multi_select: bool,
     pub selected_items: Option<Arc<[Arc<str>]>>,
+    /// 是否启用键入查找。
+    pub searchable: bool,
 }
 
 impl ItemTree {
@@ -210,9 +214,187 @@ pub(crate) struct TreeState {
     pub revision: u64,
     /// 上次绘制时列表所在滚动区域的高度（逻辑像素）。
     pub view_h: f32,
+    /// 查找胶囊已打开，快捷键打开时可以还没有输入。
+    pub search_open: bool,
+    /// 当前快速查找的内容，以及按树行顺序保存的命中项。
+    pub search: String,
+    matches: Arc<[SearchMatch]>,
+}
+
+#[derive(Debug, Clone)]
+struct SearchMatch {
+    at: usize,
+    text: Vec<Range<usize>>,
+    detail: Vec<Range<usize>>,
+}
+
+/// 在转成小写的字符上匹配，再把命中位置映射回原文的 UTF-8 字节区间。
+fn match_ranges(text: &str, query: &[char], fuzzy: bool) -> Vec<Range<usize>> {
+    if query.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    let chars: Vec<_> = text
+        .char_indices()
+        .flat_map(|(start, ch)| {
+            let end = start + ch.len_utf8();
+            ch.to_lowercase().map(move |lower| (lower, start, end))
+        })
+        .collect();
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut push = |start, end| match ranges.last_mut() {
+        Some(last) if last.end >= start => last.end = last.end.max(end),
+        _ => ranges.push(start..end),
+    };
+    if fuzzy {
+        let mut matched = 0;
+        for (ch, start, end) in chars {
+            if ch == query[matched] {
+                push(start, end);
+                matched += 1;
+                if matched == query.len() {
+                    return ranges;
+                }
+            }
+        }
+        return Vec::new();
+    }
+    for window in chars.windows(query.len()) {
+        if window.iter().map(|&(ch, ..)| ch).eq(query.iter().copied()) {
+            push(window[0].1, window[window.len() - 1].2);
+        }
+    }
+    ranges
 }
 
 impl TreeState {
+    /// 将普通按键或输入法提交的文字接到查询之后。
+    pub(crate) fn search_text(&mut self, tree: &ItemTree, text: &str) -> bool {
+        let before = self.search.len();
+        if text
+            .chars()
+            .any(|ch| !ch.is_control() && !ch.is_whitespace())
+        {
+            self.search
+                .extend(text.chars().filter(|ch| !ch.is_control()));
+        }
+        if self.search.len() == before {
+            return false;
+        }
+        self.search_open = true;
+        self.update_search(tree);
+        true
+    }
+
+    pub(crate) fn search_backspace(&mut self, tree: &ItemTree) {
+        if let Some((start, _)) = self.search.grapheme_indices(true).next_back() {
+            self.search.truncate(start);
+            if self.search.is_empty() {
+                self.clear_search();
+            } else {
+                self.update_search(tree);
+            }
+        }
+    }
+
+    pub(crate) fn clear_search(&mut self) -> bool {
+        if !self.search_open {
+            return false;
+        }
+        self.search_open = false;
+        self.search.clear();
+        self.matches = Arc::default();
+        true
+    }
+
+    fn update_search(&mut self, tree: &ItemTree) {
+        if self.search.is_empty() {
+            self.matches = Arc::default();
+            return;
+        }
+        let query: Vec<_> = self.search.chars().flat_map(char::to_lowercase).collect();
+        let find = |fuzzy| {
+            tree.items
+                .iter()
+                .enumerate()
+                .filter_map(|(at, item)| {
+                    let text = match_ranges(&item.text, &query, fuzzy);
+                    let detail = match_ranges(&item.detail, &query, fuzzy);
+                    (!text.is_empty() || !detail.is_empty()).then_some(SearchMatch {
+                        at,
+                        text,
+                        detail,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut matches = find(false);
+        if matches.is_empty() {
+            matches = find(true);
+        }
+        for hit in &matches {
+            self.open_search_path(tree, hit.at);
+        }
+        self.matches = matches.into();
+    }
+
+    pub(crate) fn open_search_path(&mut self, tree: &ItemTree, at: usize) {
+        let parent = |at: usize| tree.items[at].parent.map(|at| at as usize);
+        for at in std::iter::successors(parent(at), |&at| parent(at)) {
+            let item = &tree.items[at];
+            if !self.is_open(item) {
+                self.toggle(item);
+            }
+        }
+    }
+
+    pub(crate) fn first_match(&self) -> Option<usize> {
+        self.matches.first().map(|hit| hit.at)
+    }
+
+    pub(crate) fn search_position(&self, tree: &ItemTree) -> (Option<usize>, usize) {
+        let current = self.selected().and_then(|id| {
+            self.matches
+                .iter()
+                .position(|hit| tree.items.get(hit.at).is_some_and(|item| item.id == *id))
+        });
+        (current, self.matches.len())
+    }
+
+    pub(crate) fn step_match(&self, tree: &ItemTree, down: bool) -> Option<usize> {
+        let (current, count) = self.search_position(tree);
+        let last = count.checked_sub(1)?;
+        let next = match (current, down) {
+            (Some(at), true) => (at + 1) % count,
+            (Some(at), false) if at > 0 => at - 1,
+            (None, true) => 0,
+            _ => last,
+        };
+        Some(self.matches[next].at)
+    }
+
+    pub(crate) fn search_ranges(
+        &self,
+        at: usize,
+        item: &TreeItem,
+    ) -> (&[Range<usize>], &[Range<usize>]) {
+        self.matches
+            .binary_search_by_key(&at, |hit| hit.at)
+            .ok()
+            .filter(|_| {
+                self.items
+                    .as_ref()
+                    .and_then(|items| items.get(at))
+                    .is_some_and(|current| {
+                        current.id == item.id
+                            && current.text == item.text
+                            && current.detail == item.detail
+                    })
+            })
+            .map_or((&[], &[]), |i| {
+                (&self.matches[i].text, &self.matches[i].detail)
+            })
+    }
+
     /// 项 `item` 是否展开着。
     pub(crate) fn is_open(&self, item: &TreeItem) -> bool {
         item.expandable
@@ -363,11 +545,17 @@ impl TreeState {
     /// 选中项消失后改选仍在的最近的上级，与文件树相同。
     fn sync(&mut self, tree: &ItemTree) -> bool {
         let same = (self.items.as_ref()).is_some_and(|old| Arc::ptr_eq(old, &tree.items));
-        if tree.multi_select {
-            if !same {
-                self.items = Some(Arc::clone(&tree.items));
-                self.sync_folds(tree);
+        if !tree.searchable {
+            self.clear_search();
+        }
+        if !same {
+            self.items = Some(Arc::clone(&tree.items));
+            self.sync_folds(tree);
+            if !self.search.is_empty() {
+                self.update_search(tree);
             }
+        }
+        if tree.multi_select {
             self.sync_multi(tree, same);
             return false;
         }
@@ -378,8 +566,6 @@ impl TreeState {
         if same && tree.selected == self.given {
             return false;
         }
-        self.items = Some(Arc::clone(&tree.items));
-        self.sync_folds(tree);
         if tree.selected != self.given {
             self.given.clone_from(&tree.selected);
             self.pending =
@@ -488,6 +674,21 @@ impl TreeState {
 }
 
 impl PluginPage {
+    /// 优先查找焦点所在的树，否则用当前标签按文档顺序显示的第一棵可查找的树。
+    pub(in crate::app::plugins) fn searchable_tree(&self) -> Option<&str> {
+        if let Some(id) = self.focus.as_deref()
+            && self.item_tree(id).is_some_and(|tree| tree.searchable)
+        {
+            return Some(id);
+        }
+        let PageState::Ready(content) = &self.state else {
+            return None;
+        };
+        content.item_trees().into_iter().find_map(|(id, tree)| {
+            (tree.searchable && self.item_tree(id).is_some()).then_some(id.as_ref())
+        })
+    }
+
     /// 标识为 `id` 的显示出来的树形列表。
     pub(crate) fn item_tree(&self, id: &str) -> Option<&ItemTree> {
         let PageState::Ready(content) = &self.state else {
@@ -548,7 +749,62 @@ mod tests {
             selected: Some(Some(Arc::from("a"))),
             multi_select,
             selected_items: None,
+            searchable: true,
         }
+    }
+
+    #[test]
+    fn search_ranges_cover_case_insensitive_substrings_and_fuzzy_gaps() {
+        assert_eq!(
+            match_ranges("Client/client", &['c', 'l'], false),
+            [0..2, 7..9]
+        );
+        assert_eq!(
+            match_ranges("CLIENT.ts", &['c', 'n', 't'], true),
+            [0..1, 4..6]
+        );
+        assert!(match_ranges("client", &['t', 'c'], true).is_empty());
+        assert_eq!(
+            match_ranges("İ文件.9", &['i', '文'], true),
+            std::slice::from_ref(&(0..5))
+        );
+        assert_eq!(
+            match_ranges("项目/文件.9", &['文', '件', '.', '9'], false),
+            std::slice::from_ref(&(7..15))
+        );
+    }
+
+    #[test]
+    fn search_prefers_substrings_across_the_tree_and_opens_all_hit_paths() {
+        let mut tree = tree(false);
+        let items = Arc::make_mut(&mut tree.items);
+        items[0].end = 3;
+        items[1].expandable = true;
+        items[1].end = 3;
+        items[2].parent = Some(1);
+        items[2].text = "C-l-i.txt".into();
+        items[3].detail = "src/CLI.rs".into();
+
+        let mut state = TreeState::default();
+        state.sync(&tree);
+        assert!(state.search_text(&tree, "cli"));
+        assert_eq!(state.first_match(), Some(3));
+        assert!(!state.is_open(&tree.items[0]));
+        assert_eq!(
+            state.search_ranges(3, &tree.items[3]).1,
+            std::slice::from_ref(&(4..7))
+        );
+
+        let mut updated = tree.clone();
+        Arc::make_mut(&mut updated.items)[3].detail = "".into();
+        state.sync(&updated);
+        assert_eq!(state.first_match(), Some(2));
+        assert_eq!(state.shown(&updated), [0, 1, 2, 3]);
+        assert_eq!(
+            state.search_ranges(2, &updated.items[2]).0,
+            [0..1, 2..3, 4..5]
+        );
+        assert!(state.search_ranges(3, &tree.items[3]).1.is_empty());
     }
 
     #[test]

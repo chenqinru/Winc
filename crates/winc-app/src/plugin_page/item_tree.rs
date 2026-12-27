@@ -45,6 +45,11 @@ impl TreeRows {
         rows.map(|(row, &at)| (row, &self.tree.items[at as usize]))
     }
 
+    /// 该行在全部项中的序号，查找结果用同一套序号。
+    pub(crate) fn tree_index(&self, row: usize) -> usize {
+        self.shown[row] as usize
+    }
+
     /// 键盘所在行的上沿和高度，相对列表的上沿：选中的行，没有选中时为第一行。列表为空时为 `None`。
     pub(super) fn cursor_box(&self, state: Option<&TreeState>) -> Option<(f32, f32)> {
         let row = state

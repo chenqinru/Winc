@@ -168,7 +168,7 @@ impl<W: Write + 'static> Workspace<W> {
             json!({"type":"tree","id":"log-review-revisions","items":commits}),
             json!({"type":"separator"}),
             self.history_files_header(file_count, false),
-            json!({"type":"tree","id":"log-review-files","items":files}),
+            json!({"type":"tree","id":"log-review-files","searchable":true,"items":files}),
         ]
     }
 

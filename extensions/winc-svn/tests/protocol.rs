@@ -160,6 +160,7 @@ fn real_svn_working_copies_commit_selected_changes() {
     protocol::notify(&mut input, "winc/pageOpened", json!({"page":"changes"})).unwrap();
     let render = read(&|v| v["method"] == "winc/render");
     let tree = page_node(&render, "changes-tree");
+    assert_eq!(tree["searchable"], true);
     let repos = tree["items"].as_array().unwrap();
     assert_eq!(repos.len(), 2);
     for repo in repos {
@@ -2465,6 +2466,11 @@ fn clean_sidebar_caches_recent_revisions_and_jumps_to_the_selected_log_entry() {
         find_node(&frame["params"]["nodes"], "recent-commits").is_some()
     });
     assert_eq!(page_node(&summary, "recent-commits-card")["style"], "card");
+    assert!(
+        page_node(&summary, "recent-commits")
+            .get("searchable")
+            .is_none()
+    );
     let rows = page_node(&summary, "recent-commits")["items"]
         .as_array()
         .unwrap();
@@ -2933,9 +2939,9 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
     );
     action(&mut plugin, "log-entries", &head, "log-compare");
     let compare = plugin.settled("history");
-    let compared = page_node(&compare, "log-comparison")["items"]
-        .as_array()
-        .unwrap();
+    let comparison = page_node(&compare, "log-comparison");
+    assert_eq!(comparison["searchable"], true);
+    let compared = comparison["items"].as_array().unwrap();
     let flat_comparison = compared
         .iter()
         .find(|row| row["file"] == "source @.txt")
@@ -3082,6 +3088,7 @@ fn history_multi_selection_reviews_real_revision_ranges_per_repository() {
     let log = plugin.settled("history");
     let list = page_node(&log, "log-entries");
     assert_eq!(list["multiSelect"], true);
+    assert!(list.get("searchable").is_none());
     assert_eq!(list["selectedItems"].as_array().unwrap().len(), 1);
     let id = |title: &str| group(list, title)["id"].clone();
     let r2 = id("r2 · alpha second");
@@ -3129,6 +3136,12 @@ fn history_multi_selection_reviews_real_revision_ranges_per_repository() {
         "Changed files (3)"
     );
     let files = page_node(&review, "log-review-files");
+    assert_eq!(files["searchable"], true);
+    assert!(
+        page_node(&review, "log-review-revisions")
+            .get("searchable")
+            .is_none()
+    );
     assert!(
         files["items"]
             .as_array()

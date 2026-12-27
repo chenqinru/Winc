@@ -1,5 +1,6 @@
 //! 输入法组字、提交及候选窗的定位。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use winit::dpi::{LogicalPosition, LogicalSize};
@@ -20,6 +21,7 @@ enum Recipient {
     Combined(winc_editor::DocumentId, Option<u32>),
     PluginInput(Option<u64>, Option<usize>),
     Page(Option<winc_editor::DocumentId>, Option<u64>),
+    PageTree(winc_editor::DocumentId, Arc<str>),
     Terminal(Option<u16>),
     Dialog(Option<winc_layout::DialogPart>),
     Setting(Option<winc_layout::Setting>),
@@ -66,6 +68,9 @@ impl App {
     fn ime_recipient(&self) -> Recipient {
         if self.popup().is_some() {
             return Recipient::Popup;
+        }
+        if let Some((doc, tree)) = self.page_tree_target() {
+            return Recipient::PageTree(doc, Arc::from(tree));
         }
         match self.focus {
             Focus::Editor if self.combined_active() => {
@@ -121,6 +126,7 @@ impl App {
 
     /// 输入目标切换时清空画面上的组字缓冲并请求重绘，实际的系统输入法重置由下一帧统一完成。
     pub(in crate::app) fn sync_ime_focus_change(&mut self) {
+        self.settle_page_tree_search();
         let current = self.ime_recipient();
         if self.ime.recipient.as_ref().is_some_and(|r| *r != current)
             || self
@@ -165,6 +171,7 @@ impl App {
         }
         if self.focus == Focus::Editor
             && self.preview_has_focus()
+            && self.page_tree_target().is_none()
             && matches!(ime, Ime::Preedit(..) | Ime::Commit(_))
         {
             return;
@@ -224,7 +231,7 @@ impl App {
             // 组字文字只属于焦点所在的一处，另一处的清空。
             Ime::Preedit(text, cursor) => {
                 self.ime.preedit_cursor = cursor.map(|(_, end)| end);
-                if self.focus.is_field() {
+                if self.focus.is_field() || self.page_tree_target().is_some() {
                     self.ime.field_preedit = text;
                     self.ime.preedit.clear();
                 } else {
@@ -259,7 +266,7 @@ impl App {
     /// 原生字符检视器输入不属于任何组字，不能消费迟到提交的接收者。
     #[cfg(target_os = "macos")]
     pub(in crate::app) fn insert_native_text(&mut self, text: String) {
-        if !self.takes_text() || (self.focus == Focus::Editor && self.preview_has_focus()) {
+        if !self.takes_text() {
             return;
         }
         if self.plugins.is_some() {
@@ -274,6 +281,10 @@ impl App {
     fn commit_text(&mut self, text: String) {
         if self.popup().is_some() {
             self.popup_logical_key(&Key::Character(text.into()));
+            return;
+        }
+        if self.page_tree_target().is_some() {
+            self.page_tree_text(&text);
             return;
         }
         self.scroll.keyed = true;
@@ -358,6 +369,9 @@ impl App {
     pub(in crate::app) fn takes_text(&self) -> bool {
         if self.ime_blocked() {
             return false;
+        }
+        if self.page_tree_target().is_some() {
+            return true;
         }
         if self.table_filter_takes_input() && self.table_filter_open() {
             return true;

@@ -499,7 +499,7 @@ impl<W: Write + 'static> Workspace<W> {
             json!({"type":"text","text":commit.message}),
             json!({"type":"separator"}),
             self.history_files_header(files, true),
-            json!({"type":"tree","id":"log-changes","items":items}),
+            json!({"type":"tree","id":"log-changes","searchable":true,"items":items}),
         ]
     }
 
@@ -1075,6 +1075,7 @@ mod tests {
         assert_eq!(panels[1]["maxHeight"], 250);
         let list = node(panels[0]["children"].as_array().unwrap(), "log-entries");
         assert_eq!(list["selected"], "rev:0");
+        assert!(list.get("searchable").is_none());
         assert!(
             list["items"][0]["detail"]
                 .as_str()
@@ -1097,7 +1098,9 @@ mod tests {
         assert_eq!(actions[2]["id"], "log-detail-patch");
         assert_eq!(actions[2]["icon"], "winc:diff");
         assert_eq!(actions[2]["compact"], true);
-        let files = node(details, "log-changes")["items"].as_array().unwrap();
+        let changes = node(details, "log-changes");
+        assert_eq!(changes["searchable"], true);
+        let files = changes["items"].as_array().unwrap();
         let marks: Vec<_> = files
             .iter()
             .map(|row| row["mark"].as_str().unwrap())

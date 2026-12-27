@@ -5,11 +5,21 @@ use winc_config::Json;
 use winc_theme::TREE_ROW;
 use winit::keyboard::ModifiersState;
 
-use super::super::pages::{ItemTree, TreeState};
+use super::super::pages::{ItemTree, PluginPage, TreeState};
 use super::*;
 
 /// 树形列表中的一项：所在页面、列表的标识和项的标识。
 pub(crate) type PageItem = (DocumentId, Arc<str>, Arc<str>);
+
+enum SearchKey<'a> {
+    Open,
+    Text(&'a str),
+    Backspace,
+    Escape,
+    Step(bool),
+    Activate,
+    Check,
+}
 
 impl App {
     /// 页面 `doc` 上标识为 `id` 的列表和它的状态。
@@ -55,6 +65,7 @@ impl App {
         }
         self.set_focus(self.page_home_focus(*doc));
         if let Some(page) = self.plugin_page_mut(*doc) {
+            page.focus = Some(id.to_string());
             page.view.selection = None;
         }
         self.select_tree_item(*doc, id, &tree, at, self.pointer.modifiers);
@@ -129,7 +140,7 @@ impl App {
         }
     }
 
-    /// 选中 `tree` 中的第 `at` 项，键盘焦点移到列表。选中项改变时告知插件。
+    /// 选中 `tree` 中的第 `at` 项。选中项改变时告知插件。
     fn select_tree_item(
         &mut self,
         doc: DocumentId,
@@ -141,7 +152,6 @@ impl App {
         let Some(page) = self.plugin_page_mut(doc) else {
             return;
         };
-        page.focus = Some(id.to_owned());
         let plugin = (!page.detached()).then(|| page.plugin.clone());
         let Some(state) = page.view.trees.get_mut(id) else {
             return;
@@ -226,14 +236,170 @@ impl App {
         }
     }
 
-    /// 键盘焦点是否在页面的树形列表上。
+    /// 键盘是否可以操作页面中的树，包含当前聚焦的树和键入查找的树。
     pub(in crate::app) fn page_tree_focused(&self) -> bool {
-        self.keyboard_page()
-            .and_then(|doc| self.plugin_page(doc))
-            .is_some_and(|page| {
-                let key = page.focus.as_deref();
-                key.is_some_and(|key| page.item_tree(key).is_some())
-            })
+        self.keyboard_tree_page().is_some_and(|page| {
+            page.focus
+                .as_deref()
+                .is_some_and(|id| page.item_tree(id).is_some())
+                || page.searchable_tree().is_some()
+        })
+    }
+
+    fn keyboard_tree_page(&self) -> Option<&PluginPage> {
+        if self.focus == Focus::PageField {
+            return None;
+        }
+        self.plugin_page(self.page_with_keyboard()?)
+    }
+
+    /// 键入查找及输入法提交的目标，可以和普通导航所在的树不同。
+    pub(in crate::app) fn page_tree_target(&self) -> Option<(DocumentId, &str)> {
+        let page = self.keyboard_tree_page()?;
+        Some((page.doc, page.searchable_tree()?))
+    }
+
+    /// 页面或查找目标改变时结束旧树的查询。
+    pub(in crate::app) fn settle_page_tree_search(&mut self) {
+        let Some(plugins) = &self.plugins else { return };
+        if !plugins
+            .pages
+            .iter()
+            .any(|page| page.view.trees.values().any(|state| state.search_open))
+        {
+            return;
+        }
+        let target = self
+            .page_tree_target()
+            .map(|(doc, id)| (doc, id.to_owned()));
+        let Some(plugins) = &mut self.plugins else {
+            return;
+        };
+        let mut changed = false;
+        for page in plugins.pages.iter_mut() {
+            for (id, state) in &mut page.view.trees {
+                if !target
+                    .as_ref()
+                    .is_some_and(|(doc, key)| *doc == page.doc && key == &**id)
+                {
+                    changed |= state.clear_search();
+                }
+            }
+        }
+        if changed {
+            self.request_redraw();
+        }
+    }
+
+    pub(in crate::app) fn open_page_tree_search(&mut self) -> bool {
+        let Some((doc, id)) = self.page_tree_target() else {
+            return false;
+        };
+        let id = id.to_owned();
+        self.tree_search_input(doc, &id, SearchKey::Open)
+    }
+
+    pub(in crate::app) fn page_tree_text(&mut self, text: &str) -> bool {
+        let Some((doc, id)) = self.page_tree_target() else {
+            return false;
+        };
+        let id = id.to_owned();
+        self.tree_search_input(doc, &id, SearchKey::Text(text))
+    }
+
+    pub(in crate::app) fn page_tree_search_key(&mut self, key: &Key) -> bool {
+        let Some((doc, id)) = self.page_tree_target() else {
+            return false;
+        };
+        let key = match key {
+            Key::Named(NamedKey::Backspace) => SearchKey::Backspace,
+            Key::Named(NamedKey::Escape) => SearchKey::Escape,
+            Key::Named(NamedKey::ArrowUp) => SearchKey::Step(false),
+            Key::Named(NamedKey::ArrowDown) => SearchKey::Step(true),
+            Key::Named(NamedKey::Enter) => SearchKey::Activate,
+            Key::Named(NamedKey::Space) => SearchKey::Check,
+            Key::Character(text) if text == " " => SearchKey::Check,
+            _ => return false,
+        };
+        let id = id.to_owned();
+        self.tree_search_input(doc, &id, key)
+    }
+
+    fn tree_search_input(&mut self, doc: DocumentId, id: &str, key: SearchKey<'_>) -> bool {
+        let Some((tree, state)) = self.page_tree(doc, id) else {
+            return false;
+        };
+        let allowed = state.search_open || matches!(key, SearchKey::Open | SearchKey::Text(_));
+        if !allowed {
+            return false;
+        }
+        self.page_interaction(Some(doc));
+        self.set_page_keyboard(true);
+        let Some(page) = self.plugin_page_mut(doc) else {
+            return false;
+        };
+        let Some(state) = page.view.trees.get_mut(id) else {
+            return false;
+        };
+        let revision = state.revision;
+        if let SearchKey::Text(text) = key
+            && !state.search_text(&tree, text)
+        {
+            return false;
+        }
+        let new_focus = page.focus.is_none();
+        if new_focus {
+            page.focus = Some(id.to_owned());
+        }
+        let at = match key {
+            SearchKey::Open => {
+                state.search_open = true;
+                None
+            }
+            SearchKey::Text(_) => state.first_match(),
+            SearchKey::Backspace => {
+                state.search_backspace(&tree);
+                state.first_match()
+            }
+            SearchKey::Escape => {
+                state.clear_search();
+                None
+            }
+            SearchKey::Step(down) => state.step_match(&tree, down),
+            SearchKey::Activate | SearchKey::Check => {
+                let (current, _) = state.search_position(&tree);
+                if let Some(item) = current.and_then(|_| state.selected()) {
+                    let item = Arc::clone(item);
+                    if matches!(key, SearchKey::Activate) {
+                        self.click_tree_item(doc, id, &item);
+                    } else if tree
+                        .find(&item)
+                        .is_some_and(|at| tree.items[at].checked.is_some())
+                    {
+                        self.check_tree_item(doc, id, &item);
+                    }
+                    self.reveal_page_focus(doc, id);
+                }
+                return true;
+            }
+        };
+        if let Some(at) = at {
+            state.open_search_path(&tree, at);
+        }
+        if revision != state.revision {
+            page.view.revision += 1;
+        }
+        if let Some(at) = at {
+            self.select_tree_item(doc, id, &tree, at, ModifiersState::empty());
+        }
+        if at.is_some() || new_focus || matches!(key, SearchKey::Open) {
+            self.reveal_page_focus(doc, id);
+        }
+        if new_focus {
+            self.report_page_focus();
+        }
+        self.request_redraw();
+        true
     }
 
     /// 键盘焦点在页面 `doc` 的树形列表上时处理按键 `key`，返回是否已处理。
@@ -310,5 +476,193 @@ impl App {
         }
         self.reveal_page_focus(doc, &id);
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use winit::event::Ime;
+
+    const PLUGIN: &str = "acme.tree";
+
+    fn fixture() -> (App, DocumentId) {
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        app.plugins = Some(Box::default());
+        app.code_fake_start(PLUGIN, "test");
+        let (doc, _) = app.open_page_tab(PLUGIN, "list", None, "Tree").unwrap();
+        app.code_message(
+            PLUGIN,
+            r#"{"method":"winc/render","params":{"page":"list","nodes":[
+                {"type":"tree","id":"files","multiSelect":true,"searchable":true,"items":[
+                    {"id":"dir","text":"src","items":[
+                        {"id":"a","text":"Client.ts","detail":"文件","checked":false},
+                        {"id":"b","text":"client.test.ts","checked":false}]},
+                    {"id":"c","text":"other.ts","checked":true}]},
+                {"type":"tree","id":"other","searchable":true,"items":[{"id":"dir","text":"src"}]}]}}"#,
+        );
+        app.press_tree_row(&(doc, "files".into(), "c".into()));
+        app.code_fake_sent(PLUGIN);
+        (app, doc)
+    }
+
+    fn state(app: &App, doc: DocumentId) -> &TreeState {
+        &app.plugin_page(doc).unwrap().view.trees["files"]
+    }
+
+    #[test]
+    fn search_keys_wrap_activate_and_preserve_checkbox_and_multi_selection() {
+        let (mut app, doc) = fixture();
+        let key = |app: &mut App, key| app.page_tree_search_key(&Key::Named(key));
+        let selected = |app: &App| state(app, doc).selected().unwrap().to_string();
+        assert!(app.page_tree_text("CLIENT"));
+        assert_eq!(selected(&app), "a");
+        assert!(matches!(
+            &app.plugin_page(doc).unwrap().view.reveal,
+            Some(Reveal::Node(id)) if id == "files"
+        ));
+        assert!(key(&mut app, NamedKey::ArrowUp));
+        assert_eq!(selected(&app), "b");
+        assert!(key(&mut app, NamedKey::ArrowDown));
+        assert_eq!(selected(&app), "a");
+        assert!(key(&mut app, NamedKey::ArrowDown));
+        assert_eq!(selected(&app), "b");
+        assert!(key(&mut app, NamedKey::Enter));
+        assert!(key(&mut app, NamedKey::Space));
+        assert_eq!(state(&app, doc).search, "CLIENT");
+        assert!(key(&mut app, NamedKey::Backspace));
+        assert_eq!(state(&app, doc).search, "CLIEN");
+        assert_eq!(selected(&app), "a");
+        assert!(key(&mut app, NamedKey::ArrowDown));
+        assert!(key(&mut app, NamedKey::Escape));
+        assert_eq!(selected(&app), "b");
+        assert!(state(&app, doc).search.is_empty());
+        assert!(!key(&mut app, NamedKey::Space));
+        app.page_key_in(doc, &Key::Named(NamedKey::Space));
+        app.pointer.modifiers = ModifiersState::SHIFT;
+        app.page_key_in(doc, &Key::Named(NamedKey::ArrowUp));
+        let (tree, state) = app.page_tree(doc, "files").unwrap();
+        assert!(state.marks(&tree.items[1]) && state.marks(&tree.items[2]));
+        assert_eq!(tree.items[2].checked, Some(false));
+        app.flush_page_inputs();
+        let messages = app.code_fake_sent(PLUGIN);
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("selectedItems"))
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|message| message.contains("winc/click") && message.contains(r#""item":"b""#))
+        );
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.contains(r#""property":"checked""#)
+                    && message.contains(r#""value":true"#)
+                    && message.contains(r#""item":"b""#))
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn search_commits_ime_text_and_clears_on_tree_or_page_focus_change() {
+        let (mut app, doc) = fixture();
+        assert!(app.takes_text());
+        app.on_ime(Ime::Preedit("wenjian".into(), None));
+        assert!(state(&app, doc).search.is_empty());
+        app.on_ime(Ime::Preedit(String::new(), None));
+        app.on_ime(Ime::Commit("文件".into()));
+        assert_eq!(state(&app, doc).search, "文件");
+        assert_eq!(state(&app, doc).selected().unwrap().as_ref(), "a");
+        for expected in ["文", ""] {
+            assert!(app.page_tree_search_key(&Key::Named(NamedKey::Backspace)));
+            assert_eq!(state(&app, doc).search, expected);
+        }
+        assert_eq!(state(&app, doc).selected().unwrap().as_ref(), "a");
+        assert!(app.page_tree_text("no match"));
+        assert!(app.page_tree_search_key(&Key::Named(NamedKey::Enter)));
+        let sent = app.code_fake_sent(PLUGIN);
+        assert!(!sent.iter().any(|message| message.contains("winc/click")));
+        app.on_ime(Ime::Preedit("late".into(), None));
+        app.press_tree_row(&(doc, "other".into(), "dir".into()));
+        app.settle_focus();
+        assert!(state(&app, doc).search.is_empty());
+        app.on_ime(Ime::Commit("迟到".into()));
+        assert!(
+            app.plugin_page(doc).unwrap().view.trees["other"]
+                .search
+                .is_empty()
+        );
+        assert!(app.page_tree_text("s"));
+        app.open_page_tab(PLUGIN, "next", None, "Next").unwrap();
+        assert!(
+            app.plugin_page(doc).unwrap().view.trees["other"]
+                .search
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn ime_is_disabled_when_the_focused_page_only_has_a_non_searchable_tree() {
+        let (mut app, doc) = fixture();
+        assert!(app.takes_text());
+        app.code_message(
+            PLUGIN,
+            r#"{"method":"winc/render","params":{"page":"list","nodes":[
+                {"type":"tree","id":"files","items":[{"id":"c","text":"other.ts"}]}]}}"#,
+        );
+        app.press_tree_row(&(doc, "files".into(), "c".into()));
+        assert!(app.page_tree_focused());
+        assert_eq!(app.page_tree_target(), None);
+        assert!(!app.takes_text());
+    }
+
+    #[test]
+    fn search_paints_highlights_and_capsule_without_adding_a_row() {
+        use crate::app::snapshot::{OffscreenRenderer, paint_once};
+        use cpui_render::Renderer;
+
+        let (mut app, _) = fixture();
+        let mut renderer = Renderer::offscreen(420.0, 320.0, 1.0, app.palette.frame_bg)
+            .unwrap()
+            .with_threads(1);
+        renderer.set_font_system(app.frame.fonts.clone());
+        app.frame.renderer = Some(OffscreenRenderer::unpooled(renderer));
+        app.measure_fonts();
+        assert!(app.page_tree_text("client"));
+        paint_once(&mut app);
+        assert!(app.ime.cursor.unwrap().w > 1.0);
+
+        let row = |app: &App| {
+            app.hits
+                .plugin_page
+                .iter()
+                .find_map(|(rect, hit)| {
+                    let HitKind::TreeRow(at) = hit.kind else {
+                        return None;
+                    };
+                    (app.hits.page_items[at].0.as_ref() == "a").then_some(*rect)
+                })
+                .unwrap()
+        };
+        let scan = |app: &App| {
+            let image = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
+            let row = row(app);
+            let from = (row.y + 5.0) as usize * image.width as usize + row.x as usize;
+            image.pixels[from..from + row.w as usize].to_vec()
+        };
+        let highlighted = scan(&app);
+        let bounds = row(&app);
+        assert!(app.page_tree_search_key(&Key::Named(NamedKey::Escape)));
+        paint_once(&mut app);
+        assert_eq!(app.ime.cursor.unwrap().w, 1.0);
+        assert_eq!(row(&app), bounds);
+        assert_ne!(scan(&app), highlighted);
     }
 }

@@ -11,7 +11,7 @@ pub use ime::ImeState;
 use std::time::Instant;
 
 use winit::event::{ElementState, KeyEvent};
-use winit::keyboard::{Key, KeyLocation, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyLocation, ModifiersState, NamedKey, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
 use winc_core::Selection;
@@ -221,6 +221,15 @@ impl App {
         if self.suggest_key(&event.logical_key)
             || matches!(event.logical_key, Key::Named(NamedKey::Escape))
                 && self.dismiss_editor_completion_on_escape()
+        {
+            return;
+        }
+        // 插件树里的文字和正在查找时的移动键直接交给当前树。
+        if (altgr || (self.pointer.modifiers - ModifiersState::SHIFT).is_empty())
+            && (self.page_tree_search_key(&event.logical_key)
+                || matches!(&event.logical_key, Key::Character(text)
+                    if text.as_str() != " "
+                        && self.page_tree_text(event.text.as_deref().unwrap_or(text))))
         {
             return;
         }

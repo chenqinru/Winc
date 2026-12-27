@@ -289,3 +289,254 @@ fn hiding_docked_pages_closes_the_tabs_without_stealing_editor_focus() {
     assert_eq!(app.focus, Focus::Editor);
     assert_eq!(app.editor.active().unwrap().id, document);
 }
+
+fn svn_tree(docked: bool) -> (App, winc_editor::DocumentId, &'static str) {
+    let mut app = bundled_svn_app(winc_editor::Editor::default());
+    app.code_fake_start("winc.svn", "test");
+    let (page, tree, doc) = if docked {
+        app.show_plugin_dock_page("winc.svn", "history");
+        ("history", "log-changes", app.shown_dock_page().unwrap())
+    } else {
+        let view = app
+            .plugins
+            .as_ref()
+            .unwrap()
+            .pages
+            .view_of("winc.svn", "changes")
+            .unwrap();
+        app.show_plugin_view(view);
+        ("changes", "changes-tree", app.shown_sidebar_page().unwrap())
+    };
+    let render = r#"{"method":"winc/render","params":{"page":"PAGE","nodes":[
+        {"type":"input","id":"log-filter"},
+        {"type":"tree","id":"log-entries","multiSelect":true,"items":[
+            {"id":"r3","text":"r3 · legacy refactor"},{"id":"r2","text":"r2 · config"},{"id":"r1","text":"r1 · init"}]},
+        {"type":"tree","id":"TREE","searchable":true,"items":[
+            {"id":"first","text":"Client.ts"},{"id":"second","text":"client.test.ts"}]},
+        {"type":"tree","id":"other","items":[{"id":"another","text":"other"}]}]}}"#
+        .replace("PAGE", page)
+        .replace("TREE", tree);
+    app.code_message("winc.svn", &render);
+    (app, doc, tree)
+}
+
+fn wait_svn_diff(app: &mut App, request: i32) -> winc_config::Json {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        app.code_wake("winc.svn");
+        let response = app
+            .code_fake_sent("winc.svn")
+            .iter()
+            .filter_map(|body| winc_config::Json::parse(body))
+            .find(|body| {
+                body.get("id").and_then(winc_config::Json::as_number) == Some(f64::from(request))
+            });
+        if let Some(response) = response {
+            return response;
+        }
+        assert!(Instant::now() < deadline, "winc/showDiff did not reply");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
+#[test]
+fn typing_on_the_svn_sidebar_uses_the_first_tree_without_a_focused_node() {
+    let (mut app, doc, tree) = svn_tree(false);
+    let page = app.plugin_page(doc).unwrap();
+    assert!(page.focus.is_none());
+    assert_eq!(app.page_tree_target(), Some((doc, tree)));
+    assert!(app.page_tree_text("CLIENT"));
+    let page = app.plugin_page(doc).unwrap();
+    assert_eq!(page.focus.as_deref(), Some(tree));
+    let state = &page.view.trees[tree];
+    assert_eq!(state.selected().map(AsRef::as_ref), Some("first"));
+    let item = &page.item_tree(tree).unwrap().items[0];
+    assert_eq!(
+        state.search_ranges(0, item).0,
+        std::slice::from_ref(&(0..6))
+    );
+}
+
+#[test]
+fn plugin_diff_keeps_tree_focus_on_open_and_replacement() {
+    use winit::keyboard::{Key, NamedKey};
+
+    for docked in [false, true] {
+        let (mut app, doc, tree) = svn_tree(docked);
+        let focus = app.focus;
+        app.press_tree_row(&(doc, tree.into(), "first".into()));
+        assert!(app.page_tree_text("client"));
+        let mut tab = None;
+        for request in [1, 2] {
+            let message = r#"{"id":REQUEST,"method":"winc/showDiff","params":{
+                "id":"selected-change","title":"Client.ts",
+                "left":{"text":"old"},"right":{"text":"new"}}}"#
+                .replace("REQUEST", &request.to_string());
+            app.code_message("winc.svn", &message);
+            let result = wait_svn_diff(&mut app, request);
+            let current = app.editor.active().unwrap();
+            assert!(current.diff.is_some(), "{result:?}");
+            assert_eq!(
+                result
+                    .get("result")
+                    .and_then(|result| result.get("tab"))
+                    .and_then(winc_config::Json::as_number),
+                Some(current.id.0 as f64),
+                "{result:?}"
+            );
+            assert_eq!(*tab.get_or_insert(current.id), current.id);
+            assert_eq!(app.focus, focus);
+            assert_eq!(app.page_tree_target(), Some((doc, tree)));
+            assert_eq!(
+                app.plugin_page(doc).unwrap().view.trees[tree].search,
+                "client"
+            );
+        }
+        assert!(app.page_tree_search_key(&Key::Named(NamedKey::ArrowDown)));
+        assert_eq!(
+            app.plugin_page(doc).unwrap().view.trees[tree]
+                .selected()
+                .map(AsRef::as_ref),
+            Some("second")
+        );
+        assert!(app.page_tree_text("."));
+        assert!(app.page_tree_search_key(&Key::Named(NamedKey::ArrowUp)));
+        assert_eq!(
+            app.plugin_page(doc).unwrap().view.trees[tree].search,
+            "client."
+        );
+    }
+}
+
+#[test]
+fn find_shortcut_opens_an_empty_tree_capsule_and_escape_closes_it() {
+    use crate::app::snapshot::{OffscreenRenderer, paint_once};
+    use cpui_render::Renderer;
+    use winit::keyboard::{Key, NamedKey};
+
+    let (mut app, doc, tree) = svn_tree(false);
+    let mut renderer = Renderer::offscreen(640.0, 480.0, 1.0, app.palette.frame_bg)
+        .unwrap()
+        .with_threads(1);
+    renderer.set_font_system(app.frame.fonts.clone());
+    app.frame.renderer = Some(OffscreenRenderer::unpooled(renderer));
+    app.measure_fonts();
+    let shortcut = if cfg!(target_os = "macos") {
+        "cmd+f"
+    } else {
+        "ctrl+f"
+    };
+    let (stroke, _) = winc_keymap::parse_spec(shortcut).unwrap();
+    assert!(app.on_shortcut(stroke));
+    let state = &app.plugin_page(doc).unwrap().view.trees[tree];
+    assert!(state.search_open && state.search.is_empty());
+    paint_once(&mut app);
+    assert!(app.ime.cursor.unwrap().w > 1.0);
+    assert!(app.page_tree_search_key(&Key::Named(NamedKey::Escape)));
+    assert!(!app.plugin_page(doc).unwrap().view.trees[tree].search_open);
+    paint_once(&mut app);
+    assert_eq!(app.ime.cursor.unwrap().w, 1.0);
+    assert!(app.on_shortcut(stroke));
+    app.set_focus(Focus::Editor);
+    assert!(!app.plugin_page(doc).unwrap().view.trees[tree].search_open);
+}
+
+#[test]
+fn history_search_routes_to_file_details_without_stealing_revision_navigation() {
+    use crate::app::snapshot::{OffscreenRenderer, paint_once};
+    use cpui_render::Renderer;
+    use winit::keyboard::{Key, ModifiersState, NamedKey};
+
+    let (mut app, doc, files) = svn_tree(true);
+    let revisions = "log-entries";
+    let press = |app: &mut App, key| {
+        let key = Key::Named(key);
+        if !app.page_tree_search_key(&key) {
+            app.page_key_in(doc, &key);
+        }
+    };
+    app.press_tree_row(&(doc, revisions.into(), "r3".into()));
+    press(&mut app, NamedKey::ArrowDown);
+    press(&mut app, NamedKey::Enter);
+    let sent = app.code_fake_sent("winc.svn");
+    assert!(sent.iter().any(|message| {
+        message.contains("winc/click")
+            && message.contains(r#""id":"log-entries""#)
+            && message.contains(r#""item":"r2""#)
+    }));
+    app.pointer.modifiers = ModifiersState::SHIFT;
+    press(&mut app, NamedKey::ArrowDown);
+    app.pointer.modifiers = ModifiersState::empty();
+    let page = app.plugin_page(doc).unwrap();
+    let left = page.item_tree(revisions).unwrap();
+    assert!(!left.searchable);
+    assert!(page.view.trees[revisions].marks(&left.items[1]));
+    assert!(page.view.trees[revisions].marks(&left.items[2]));
+
+    let mut renderer = Renderer::offscreen(900.0, 640.0, 1.0, app.palette.frame_bg)
+        .unwrap()
+        .with_threads(1);
+    renderer.set_font_system(app.frame.fonts.clone());
+    app.frame.renderer = Some(OffscreenRenderer::unpooled(renderer));
+    app.measure_fonts();
+    assert!(app.page_tree_text("CLIENT"));
+    paint_once(&mut app);
+    assert!(app.ime.cursor.unwrap().w > 1.0);
+    let page = app.plugin_page(doc).unwrap();
+    assert_eq!(page.focus.as_deref(), Some(revisions));
+    assert!(!page.view.trees[revisions].search_open);
+    let right = page.item_tree(files).unwrap();
+    assert_eq!(
+        page.view.trees[files].search_ranges(0, &right.items[0]).0,
+        std::slice::from_ref(&(0..6))
+    );
+    press(&mut app, NamedKey::ArrowDown);
+    press(&mut app, NamedKey::Enter);
+    let sent = app.code_fake_sent("winc.svn");
+    assert!(sent.iter().any(|message| {
+        message.contains("winc/click")
+            && message.contains(r#""id":"log-changes""#)
+            && message.contains(r#""item":"second""#)
+    }));
+    app.code_message(
+        "winc.svn",
+        r#"{"id":3,"method":"winc/showDiff","params":{
+        "title":"client.test.ts","left":{"text":"old"},"right":{"text":"new"}}}"#,
+    );
+    let reply = wait_svn_diff(&mut app, 3);
+    assert!(reply.get("error").is_none(), "{reply:?}");
+    assert!(app.editor.active().unwrap().diff.is_some());
+    assert_eq!(app.focus, Focus::DockPage);
+
+    press(&mut app, NamedKey::Escape);
+    press(&mut app, NamedKey::ArrowUp);
+    let page = app.plugin_page(doc).unwrap();
+    assert_eq!(page.focus.as_deref(), Some(revisions));
+    assert_eq!(
+        page.view.trees[revisions].selected().unwrap().as_ref(),
+        "r2"
+    );
+    assert!(!page.view.trees[files].search_open);
+    let shortcut = if cfg!(target_os = "macos") {
+        "cmd+f"
+    } else {
+        "ctrl+f"
+    };
+    let (stroke, _) = winc_keymap::parse_spec(shortcut).unwrap();
+    assert!(app.on_shortcut(stroke));
+    assert!(app.plugin_page(doc).unwrap().view.trees[files].search_open);
+    press(&mut app, NamedKey::ArrowUp);
+    assert_eq!(
+        app.plugin_page(doc).unwrap().view.trees[revisions]
+            .selected()
+            .unwrap()
+            .as_ref(),
+        "r2"
+    );
+    press(&mut app, NamedKey::Escape);
+    app.focus_page_field(doc, "log-filter".into());
+    assert_eq!(app.page_tree_target(), None);
+    assert!(!app.page_tree_text("client"));
+}

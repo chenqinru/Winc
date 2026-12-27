@@ -61,6 +61,7 @@ pub(super) fn read(item: &Json, reader: &mut Reader<'_>) -> Option<ItemTree> {
         selected,
         multi_select,
         selected_items,
+        searchable: flag(item, "searchable"),
     })
 }
 

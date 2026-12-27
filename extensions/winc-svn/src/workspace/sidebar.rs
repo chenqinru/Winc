@@ -421,7 +421,7 @@ impl<W: Write + 'static> Workspace<W> {
             content.extend(self.recent_card(&mut actions));
         }
         if !rows.is_empty() {
-            content.push(json!({"type":"tree","id":"changes-tree","items":rows}));
+            content.push(json!({"type":"tree","id":"changes-tree","searchable":true,"items":rows}));
         }
         self.actions = actions;
         let mut nodes = vec![self.toolbar()];

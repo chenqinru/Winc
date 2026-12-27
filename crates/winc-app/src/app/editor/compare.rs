@@ -388,8 +388,18 @@ impl App {
     /// 在标题为 `title` 的差异标签中打开 `view`（已有同名的标签时替换它），定位到第一处改动，
     /// 返回该标签的序号。
     pub(in crate::app) fn show_compare(&mut self, title: &str, view: DiffView) -> usize {
+        self.show_compare_with_focus(title, view, Focus::Editor)
+    }
+
+    /// 打开差异标签，同时把键盘留给触发比较的控件。
+    pub(in crate::app) fn show_compare_with_focus(
+        &mut self,
+        title: &str,
+        view: DiffView,
+        focus: Focus,
+    ) -> usize {
         let index = self.editor.show_diff(title, view);
-        self.set_focus(Focus::Editor);
+        self.set_focus(focus);
         self.relayout();
         self.show_first_hunk(index);
         self.request_redraw();

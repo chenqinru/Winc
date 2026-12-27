@@ -746,7 +746,11 @@ impl App {
             self.request_redraw();
             tab
         } else {
-            let index = self.show_compare(&title, view);
+            let focus = match self.focus {
+                Focus::SidebarPage | Focus::DockPage if self.page_tree_focused() => self.focus,
+                _ => Focus::Editor,
+            };
+            let index = self.show_compare_with_focus(&title, view, focus);
             self.editor.documents[index].id
         };
         if let Some(index) = self.editor.index_of(tab) {
