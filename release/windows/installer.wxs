@@ -87,6 +87,18 @@
                 <Component Id="SvnPluginIcon" Guid="*" Win64="yes">
                   <File Source="$(var.Source)\bundled-plugins\winc.svn\icons\svn.svg" KeyPath="yes"/>
                 </Component>
+                <Component Id="SvnPluginIconCollapseAll" Guid="*" Win64="yes">
+                  <File Source="$(var.Source)\bundled-plugins\winc.svn\icons\collapse-all.svg" KeyPath="yes"/>
+                </Component>
+                <Component Id="SvnPluginIconExpandAll" Guid="*" Win64="yes">
+                  <File Source="$(var.Source)\bundled-plugins\winc.svn\icons\expand-all.svg" KeyPath="yes"/>
+                </Component>
+                <Component Id="SvnPluginIconMore" Guid="*" Win64="yes">
+                  <File Source="$(var.Source)\bundled-plugins\winc.svn\icons\more.svg" KeyPath="yes"/>
+                </Component>
+                <Component Id="SvnPluginIconToDock" Guid="*" Win64="yes">
+                  <File Source="$(var.Source)\bundled-plugins\winc.svn\icons\to-dock.svg" KeyPath="yes"/>
+                </Component>
               </Directory>
               <Directory Id="SvnPluginLocales" Name="locales">
                 <Component Id="SvnPluginEnglish" Guid="*" Win64="yes">
@@ -335,6 +347,7 @@
     <Feature Id="Main" Title="winc" Level="1">
       <ComponentRef Id="Application"/><ComponentRef Id="TerminalHelper"/><ComponentRef Id="InstallationKind"/>
       <ComponentRef Id="SvnPluginBinary"/><ComponentRef Id="SvnPluginManifest"/><ComponentRef Id="SvnPluginIcon"/>
+      <ComponentRef Id="SvnPluginIconCollapseAll"/><ComponentRef Id="SvnPluginIconExpandAll"/><ComponentRef Id="SvnPluginIconMore"/><ComponentRef Id="SvnPluginIconToDock"/>
       <ComponentRef Id="SvnPluginEnglish"/><ComponentRef Id="SvnPluginChinese"/>
       <ComponentRef Id="ConptyLibrary"/><ComponentRef Id="ConsoleHost"/>
       <ComponentRef Id="FileAssociations"/><ComponentRef Id="UrlScheme"/><ComponentRef Id="AppPath"/>
