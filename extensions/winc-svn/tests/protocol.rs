@@ -287,12 +287,8 @@ fn real_svn_text_conflict_uses_native_merge_protocol_and_blame() {
         badge["params"],
         json!({"page":"changes","badge":count,"tooltip":"1 conflict"})
     );
-    let changes = if count == 1 {
-        "1 change".into()
-    } else {
-        format!("{count} changes")
-    };
-    assert_eq!(status["params"]["text"], format!("SVN · b ({changes})"));
+    assert_eq!(status["params"]["text"], "b · r2 · 1 conflict");
+    assert_eq!(status["params"]["icon"], "icons/svn.svg");
     assert_eq!(repo["detail"], "");
     assert!(find_node(&render["params"]["nodes"], "changes-context").is_none());
     let conflict = &repo["items"][0];
@@ -914,7 +910,7 @@ fn svn_dock_pages_close_when_the_project_changes_or_loses_its_last_working_copy(
         "winc/settingsChanged",
         json!({"settings":{"alwaysVisible":true}}),
     );
-    plugin.status("SVN · first (0 changes)");
+    plugin.status("first · r0");
     plugin.notify("winc/workspaceChanged", json!({"path":next}));
     plugin.hidden_workspace_pages();
     plugin.until(|frame| {
@@ -922,7 +918,7 @@ fn svn_dock_pages_close_when_the_project_changes_or_loses_its_last_working_copy(
             frame["method"] != "winc/render" || frame["params"]["page"] == "changes",
             "unexpected dock render: {frame}"
         );
-        frame["method"] == "winc/setStatus" && frame["params"]["text"] == "SVN · next (1 change)"
+        frame["method"] == "winc/setStatus" && frame["params"]["text"] == "next · r0 (1)"
     });
     for page in ["history", "output"] {
         plugin.notify("winc/pageClosed", json!({"page":page}));
@@ -935,7 +931,7 @@ fn svn_dock_pages_close_when_the_project_changes_or_loses_its_last_working_copy(
     );
 
     plugin.notify("winc/settingsChanged", json!({"settings":{}}));
-    plugin.status("SVN · next (1 change)");
+    plugin.status("next · r0 (1)");
     fs::rename(next.join(".svn"), temp.path().join("saved-metadata")).unwrap();
     plugin.notify("winc/filesChanged", json!({"rescan":true}));
     plugin.hidden_workspace_pages();
@@ -1335,7 +1331,42 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
                 && mark["path"].as_str().unwrap().ends_with("one.txt"))
     );
     let status = plugin.next("winc/setStatus");
-    assert_eq!(status["params"]["text"], "SVN · 2 repositories (4 changes)");
+    assert_eq!(status["params"]["text"], "2 repos · 4 changes");
+    assert_eq!(status["params"]["icon"], "icons/svn.svg");
+    let tooltip = status["params"]["tooltip"].as_str().unwrap();
+    let names = |parent: &str| format!("{parent}{}copy", std::path::MAIN_SEPARATOR);
+    let (left_name, right_name) = (names("left"), names("right"));
+    assert_eq!(
+        tooltip,
+        format!(
+            "{left_name} · r0 · 4 changes · 0 conflicts · ↓0\n\
+                 {right_name} · r0 · 0 changes · 0 conflicts · ↓0\n\
+                 Click to manage SVN working copies"
+        )
+    );
+    // Activation is authoritative even before documentOpened, and follows already-open tabs.
+    let active = |id, file| json!({"document":id,"path":file,"remote":null});
+    plugin.notify("winc/activeEditorChanged", active(31, left.join("one.txt")));
+    plugin.status(&format!("{left_name} · r0 (4)"));
+    plugin.notify(
+        "winc/activeEditorChanged",
+        active(32, right.join("right.txt")),
+    );
+    plugin.status(&format!("{right_name} · r0"));
+    plugin.notify("winc/activeEditorChanged", active(31, left.join("one.txt")));
+    plugin.status(&format!("{left_name} · r0 (4)"));
+    plugin.notify(
+        "winc/activeEditorChanged",
+        active(33, workspace.join("plain.txt")),
+    );
+    plugin.status("2 repos · 4 changes");
+    plugin.notify("winc/activeEditorChanged", active(31, left.join("one.txt")));
+    plugin.status(&format!("{left_name} · r0 (4)"));
+    plugin.notify(
+        "winc/activeEditorChanged",
+        json!({"document":null,"plugin":"winc.svn","page":"history-tab","tab":34}),
+    );
+    plugin.status("2 repos · 4 changes");
     plugin.notify(
         "winc/documentOpened",
         json!({"document":31,"revision":1,"path":left.join("one.txt"),"text":"updated\n"}),
@@ -1896,6 +1927,13 @@ fn incoming_status_and_native_diff_are_read_only_until_update() {
     let running =
         plugin.until(|frame| find_node(&frame["params"]["nodes"], "cancel-job").is_some());
     assert_eq!(page_node(&running, "cancel-job")["icon"], "winc:stop");
+    let pending = plugin.status("copy · r0 ↓3 (1)");
+    assert!(
+        pending["params"]["tooltip"]
+            .as_str()
+            .unwrap()
+            .contains("1 change · 0 conflicts · ↓3")
+    );
     let refreshed = plugin.settled("changes");
     assert_eq!(first_repo(&refreshed)["detail"], "↓ 3");
     assert_eq!(page_node(&refreshed, "incoming-check")["text"], "↓ 3");
@@ -2172,8 +2210,9 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
         busy_badge["params"],
         json!({"page":"changes","badge":1,"tooltip":null})
     );
-    plugin.status("SVN · 正在更新…");
-    let status = plugin.status("SVN · 正在更新 (copy)…");
+    plugin.status("正在更新…");
+    let status = plugin.status("正在更新 (copy)…");
+    assert_eq!(status["params"]["icon"], "icons/svn.svg");
     assert!(
         status["params"]["tooltip"]
             .as_str()
@@ -2234,8 +2273,8 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     assert_eq!(busy["params"]["message"], "已有 SVN 操作正在运行");
     plugin.notify("winc/filesChanged", json!({"files":[{"path":endpoint}]}));
     plugin.click("changes", "cancel-job");
-    plugin.status("SVN · 正在取消 (copy)…");
-    let resumed = plugin.status("SVN · copy (1 改动)");
+    plugin.status("正在取消 (copy)…");
+    let resumed = plugin.status("copy · r1 (1)");
     assert!(
         resumed["params"]["tooltip"]
             .as_str()
@@ -2260,7 +2299,7 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
         "winc/pageOpened",
         json!({"page":"history","width":700,"height":400}),
     );
-    plugin.status("SVN · 正在加载日志 (copy)…");
+    plugin.status("正在加载日志 (copy)…");
     let running = plugin.render("history");
     assert_eq!(
         page_node(&running, "cancel-job")["tooltip"],
@@ -2270,7 +2309,7 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     assert_eq!(page_node(&running, "log-list")["maxHeight"], 360);
     let log_connection = accept_stalled("log");
     plugin.click("history", "cancel-job");
-    plugin.status("SVN · copy (1 改动)");
+    plugin.status("copy · r1 (1)");
     plugin.until(|frame| {
         frame["method"] == "winc/notify" && frame["params"]["message"] == "SVN 操作已取消"
     });
@@ -2284,10 +2323,10 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     drop(log_connection);
 
     plugin.click("history", "log-refresh");
-    plugin.status("SVN · 正在加载日志 (copy)…");
+    plugin.status("正在加载日志 (copy)…");
     let status_connection = accept_stalled("log refresh");
     plugin.notify("winc/statusClicked", json!({"id":"svn"}));
-    plugin.status("SVN · copy (1 改动)");
+    plugin.status("copy · r1 (1)");
     plugin.until(|frame| {
         frame["method"] == "winc/notify" && frame["params"]["message"] == "SVN 操作已取消"
     });
@@ -2829,7 +2868,7 @@ fn branch_copy_switch_and_tag_work_on_a_real_repository() {
     fs::write(copy.join("tracked.txt"), "local draft\n").unwrap();
     let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
     let status = plugin.next("winc/setStatus");
-    assert_eq!(status["params"]["text"], "SVN · copy · trunk (1 change)");
+    assert_eq!(status["params"]["text"], "copy · trunk (1)");
     let rendered = plugin.open_changes();
     assert_eq!(first_repo(&rendered)["detail"], "trunk");
 

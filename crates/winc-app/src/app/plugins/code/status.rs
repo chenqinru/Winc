@@ -3,8 +3,10 @@
 //! 文字项保存在进程的记录中，进程停止时随之清空。没有代码插件进程时状态栏不多做任何事。
 
 use super::messages::{Inbound, Reason, plain, valid_id};
+use super::nodes::PageIcons;
 use super::*;
 use crate::app::StatusItem;
+use crate::app::plugins::pages::ButtonImage;
 
 /// 状态项标识的字符数上限。
 pub(super) const MAX_ID: usize = 64;
@@ -29,6 +31,8 @@ pub(super) struct StatusUpdate {
 struct Shown {
     /// 截短后的文字。
     text: String,
+    /// 文字左侧的可选图标。
+    icon: Option<ButtonImage>,
     /// 悬停提示，空串表示没有。
     tooltip: String,
     /// 是否排在状态栏右侧一组的开头，否则排在插件按钮旁边。
@@ -57,7 +61,7 @@ fn clamp(text: &str) -> String {
 }
 
 /// 读取 `winc/setStatus` 的参数：`text` 为 `null` 时移去这一项，否则须为非空的文字。
-pub(super) fn set_status(params: &Json) -> Result<Inbound, Reason> {
+pub(super) fn set_status(params: &Json, icons: &PageIcons) -> Result<Inbound, Reason> {
     let bad = |field| Reason::BadParams {
         method: "winc/setStatus",
         field,
@@ -85,6 +89,7 @@ pub(super) fn set_status(params: &Json) -> Result<Inbound, Reason> {
     };
     let item = text.map(|text| Shown {
         text,
+        icon: params.get("icon").and_then(|icon| icons.get(icon)),
         tooltip,
         left,
     });
@@ -132,18 +137,24 @@ impl App {
         self.request_redraw();
     }
 
-    /// 状态栏上代码插件的文字项，按插件标识和设置的先后排列，元素为序号与文字。`left` 为真时
+    /// 状态栏上代码插件的文字项，按插件标识和设置的先后排列，元素为序号、文字和可选图标。`left` 为真时
     /// 只取排在右侧一组开头的项，否则只取排在插件按钮旁边的项。
     pub(crate) fn code_status_items(
         &self,
         left: bool,
-    ) -> impl DoubleEndedIterator<Item = (u64, &str)> {
+    ) -> impl DoubleEndedIterator<Item = (u64, &str, Option<&ButtonImage>)> {
         self.plugins
             .iter()
             .flat_map(|plugins| plugins.code.running.values())
             .flat_map(|process| &process.status)
             .filter(move |entry| entry.shown.left == left)
-            .map(|entry| (entry.serial, entry.shown.text.as_str()))
+            .map(|entry| {
+                (
+                    entry.serial,
+                    entry.shown.text.as_str(),
+                    entry.shown.icon.as_ref(),
+                )
+            })
     }
 
     /// 序号为 `serial` 的文字项所属的插件和它的项。
@@ -198,6 +209,43 @@ impl App {
         if count != code.status_count {
             code.status_count = count;
             self.request_redraw();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_icons_accept_builtins_and_local_svgs_without_requiring_an_icon() {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::create_dir(folder.path().join("icons")).unwrap();
+        std::fs::write(
+            folder.path().join("icons/status.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>"#,
+        )
+        .unwrap();
+        std::fs::write(folder.path().join("icons/broken.svg"), "invalid svg").unwrap();
+        let icons = PageIcons::new(folder.path().to_owned());
+        for (icon, valid) in [
+            (r#""winc:git-branch""#, true),
+            (r#""icons/status.svg""#, true),
+            (r#""winc:unknown""#, false),
+            (r#""../outside.svg""#, false),
+            (r#""/absolute.svg""#, false),
+            (r#""icons/broken.svg""#, false),
+            ("42", false),
+            ("null", false),
+        ] {
+            let params =
+                Json::parse(&format!(r#"{{"id":"test","text":"main","icon":{icon}}}"#)).unwrap();
+            let Inbound::SetStatus(update) = set_status(&params, &icons).unwrap() else {
+                panic!("expected status update");
+            };
+            let shown = update.item.unwrap();
+            assert_eq!(shown.text, "main");
+            assert_eq!(shown.icon.is_some(), valid, "{icon}");
         }
     }
 }

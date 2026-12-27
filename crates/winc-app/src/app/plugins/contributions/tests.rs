@@ -451,6 +451,67 @@ fn svn_tree(docked: bool) -> (App, winc_editor::DocumentId, &'static str) {
 }
 
 #[test]
+fn status_icon_draws_inside_the_item_and_adds_to_its_hit_width() {
+    use crate::app::StatusItem;
+    use crate::app::plugins::pages::IconPixels;
+    use crate::app::snapshot::OffscreenRenderer;
+    use cpui_render::Renderer;
+    use std::time::{Duration, Instant};
+
+    let mut app = bundled_svn_app(winc_editor::Editor::default());
+    app.code_fake_start("winc.svn", "test");
+    let mut renderer = Renderer::offscreen(1280.0, 820.0, 1.0, app.palette.frame_bg)
+        .unwrap()
+        .with_threads(1);
+    renderer.set_font_system(app.frame.fonts.clone());
+    app.frame.renderer = Some(OffscreenRenderer::unpooled(renderer));
+    app.measure_fonts();
+    let hit = |app: &App| {
+        app.hits
+            .status
+            .iter()
+            .copied()
+            .find(|(_, item)| matches!(item, StatusItem::Plugin(_)))
+            .unwrap()
+    };
+    let text = "trunk · working copy";
+    app.code_message(
+        "winc.svn",
+        &format!(r#"{{"method":"winc/setStatus","params":{{"id":"svn","text":"{text}"}}}}"#),
+    );
+    app.paint_now();
+    let (plain, item) = hit(&app);
+
+    app.code_message("winc.svn", &format!(
+        r#"{{"method":"winc/setStatus","params":{{"id":"svn","text":"{text}","icon":"winc:git-branch"}}}}"#
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let (_, _, icon) = app.code_status_items(false).next().unwrap();
+    let icon = icon.unwrap();
+    while !matches!(
+        icon.coloured(&app, 12, app.palette.text_muted),
+        IconPixels::Ready(_)
+    ) {
+        assert!(Instant::now() < deadline, "status icon did not rasterize");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    app.paint_now();
+    let (with_icon, same_item) = hit(&app);
+    assert_eq!(item, same_item);
+    assert!((with_icon.w - plain.w - 17.0).abs() < 0.01);
+    assert!((with_icon.right() - plain.right()).abs() < 0.01);
+    let snapshot = app.frame.renderer.as_ref().unwrap().snapshot().unwrap();
+    // The old left edge is now where the label starts. This strip only contains the icon.
+    let y = (with_icon.y + with_icon.h / 2.0).round() as usize;
+    let scan = &snapshot.pixels[y * snapshot.width as usize + with_icon.x.ceil() as usize
+        ..y * snapshot.width as usize + plain.x.floor() as usize];
+    assert!(
+        scan.iter().any(|&pixel| pixel != scan[0]),
+        "missing icon pixels"
+    );
+}
+
+#[test]
 fn picker_blink_rebuilds_hits_for_a_visible_plugin_sidebar() {
     use crate::app::Hover;
     use crate::app::lifecycle::damage::FrameDamage;

@@ -61,7 +61,7 @@ impl PageIcons {
         }
     }
 
-    fn get(&self, value: &Json) -> Option<ButtonImage> {
+    pub(super) fn get(&self, value: &Json) -> Option<ButtonImage> {
         let name = value.as_str().filter(|s| s.len() <= 1024)?;
         let mut current = self.current.borrow_mut();
         if let Some(icon) = current.get(name) {

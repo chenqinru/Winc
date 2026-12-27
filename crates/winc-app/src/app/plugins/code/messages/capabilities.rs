@@ -458,7 +458,7 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                 ("winc/setTitle", "tab"),
                 ("winc/setInput", "tab"),
                 ("winc/notify", "level"),
-                ("winc/setStatus", "text tooltip align"),
+                ("winc/setStatus", "text tooltip align icon"),
                 (
                     "winc/getEditor",
                     "text vim vim.mode vim.pending vim.recording",

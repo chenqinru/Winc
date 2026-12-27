@@ -4,6 +4,7 @@ use winc_config::plugin::ButtonLocation;
 
 use super::*;
 use crate::app::bar_buttons::{BuiltinButton, PLACED, STATUS};
+use crate::app::plugins::pages::IconPixels;
 use crate::app::plugins::{ICON_EDGE, MORE_BUTTON, VisibleButton};
 use crate::app::{BarButtonId, StatusItem};
 
@@ -184,8 +185,11 @@ pub(super) fn draw_status_texts(
 ) {
     let p = &app.palette;
     let size = app.fonts.ui_small;
-    for (serial, text) in app.code_status_items(left).rev() {
-        let width = (frame.measure(Font::ui(size), text) + TAB_GAP * 2.0).max(BUTTON);
+    const EDGE: f32 = 12.0;
+    let pixeledge = (EDGE * frame.scale()).round().max(1.0) as u32;
+    for (serial, text, icon) in app.code_status_items(left).rev() {
+        let offset = if icon.is_some() { EDGE + 5.0 } else { 0.0 };
+        let width = (frame.measure(Font::ui(size), text) + offset + TAB_GAP * 2.0).max(BUTTON);
         if *right - width < min_x {
             break;
         }
@@ -195,15 +199,16 @@ pub(super) fn draw_status_texts(
         draw_button(frame, p, rect, bar, hovered, false);
         let color = if hovered { p.text } else { p.text_muted };
         let clip = rect.intersect(bar);
-        label(
-            frame,
-            app,
-            size,
-            (rect.x + TAB_GAP, rect),
-            text,
-            color,
-            clip,
-        );
+        let x = rect.x + TAB_GAP;
+        if let Some(icon) = icon
+            && let IconPixels::Ready(pixels) = icon.coloured(app, pixeledge, color)
+        {
+            let scale = EDGE / pixels.width.max(pixels.height) as f32;
+            let (w, h) = (pixels.width as f32 * scale, pixels.height as f32 * scale);
+            let dest = Rect::new(x + (EDGE - w) / 2.0, rect.y + (rect.h - h) / 2.0, w, h);
+            frame.pixels_scaled(dest, pixels.width, pixels.height, &pixels.rgba, clip);
+        }
+        label(frame, app, size, (x + offset, rect), text, color, clip);
         *right -= width + gap;
         hits.push((clip, item));
     }

@@ -72,99 +72,215 @@ impl<W: Write + 'static> Workspace<W> {
         self.repositories.keys().nth(index).cloned()
     }
 
-    pub(super) fn render_status(&mut self) {
-        let (mut changes, mut conflicts) = (0usize, 0usize);
-        for (root, repo) in &self.repositories {
-            for (path, change) in &repo.changes {
-                if self.owner(path) == Some(root.as_path()) {
-                    changes += 1;
-                    conflicts += usize::from(change.conflict());
-                }
-            }
-        }
-        let badge = if changes == 0 {
-            json!({"page":"changes","badge":0})
-        } else {
-            let tooltip = (conflicts > 0).then(|| {
-                if self.chinese {
-                    format!("{conflicts} 个冲突")
-                } else if conflicts == 1 {
-                    "1 conflict".into()
+    pub(super) fn active_editor_changed(&mut self, params: &Value) {
+        let file = path(params)
+            .filter(|_| params["document"].as_u64().is_some() && params["remote"].is_null())
+            .map(|file| {
+                if self.owner(&file).is_some() {
+                    file
                 } else {
-                    format!("{conflicts} conflicts")
+                    svn::normalize_parent(file)
                 }
             });
-            json!({"page":"changes","badge":changes,"tooltip":tooltip})
+        let previous = std::mem::replace(&mut self.active_file, file);
+        if previous.as_deref().and_then(|file| self.owner(file))
+            != self
+                .active_file
+                .as_deref()
+                .and_then(|file| self.owner(file))
+        {
+            self.render_status();
+        }
+    }
+
+    fn conflict_count(&self, count: usize) -> String {
+        match (self.chinese, count) {
+            (true, _) => format!("{count} 冲突"),
+            (false, 1) => "1 conflict".into(),
+            (false, _) => format!("{count} conflicts"),
+        }
+    }
+
+    fn change_count(&self, count: usize) -> String {
+        match (self.chinese, count) {
+            (true, _) => format!("{count} 改动"),
+            (false, 1) => "1 change".into(),
+            (false, _) => format!("{count} changes"),
+        }
+    }
+
+    pub(super) fn render_status(&mut self) {
+        let names = short_repo_names(self.repositories.keys().map(PathBuf::as_path));
+        let summaries: BTreeMap<_, _> = self
+            .repositories
+            .iter()
+            .map(|(root, repo)| {
+                let mut counts = StatusCounts::default();
+                for (path, change) in &repo.changes {
+                    if self.owner(path) == Some(root.as_path()) {
+                        counts.changes += 1;
+                        counts.conflicts += usize::from(change.conflict());
+                    }
+                }
+                counts.incoming = repo
+                    .incoming
+                    .keys()
+                    .filter(|path| self.owner(path) == Some(root.as_path()))
+                    .count();
+                let mut label = names[root.as_path()].clone();
+                if let Some(branch) = repo.branch.label() {
+                    label.push_str(&format!(" · {branch}"));
+                } else if let Some((info, _)) = repo.branch.info() {
+                    label.push_str(&format!(" · r{}", info.revision));
+                }
+                (root.as_path(), (label, counts))
+            })
+            .collect();
+        let totals = summaries
+            .values()
+            .fold(StatusCounts::default(), |mut total, (_, repo)| {
+                total.changes += repo.changes;
+                total.conflicts += repo.conflicts;
+                total.incoming += repo.incoming;
+                total
+            });
+
+        let badge_tooltip = (totals.conflicts > 0).then(|| {
+            if self.chinese {
+                format!("{} 个冲突", totals.conflicts)
+            } else {
+                self.conflict_count(totals.conflicts)
+            }
+        });
+        let badge = if totals.changes == 0 {
+            json!({"page":"changes","badge":0})
+        } else {
+            json!({"page":"changes","badge":totals.changes,"tooltip":badge_tooltip})
         };
         self.client.notify("winc/setBadge", badge);
 
-        if let Some((activity, cancelled)) = self.job_progress() {
-            let full = format!("SVN · {activity}…");
-            let text = if full.chars().nth(48).is_some() {
-                full.chars().take(47).chain(['…']).collect::<String>()
-            } else {
-                full.clone()
-            };
-            let tooltip = if cancelled {
-                full
-            } else {
-                format!(
-                    "{full}\n{}",
-                    self.tr(
-                        "Click to cancel the current SVN task",
-                        "点击取消当前 SVN 任务"
-                    )
-                )
-            };
-            self.client.notify(
-                "winc/setStatus",
-                json!({"id":"svn","text":text,"tooltip":tooltip}),
-            );
-            return;
-        }
-        let count = self.repositories.len();
-        if count == 0 && !self.always_visible {
+        let activity = self
+            .job_progress()
+            .map(|(activity, _)| format!("{activity}…"));
+        if activity.is_none() && summaries.is_empty() && !self.always_visible {
             self.client
                 .notify("winc/setStatus", json!({"id":"svn","text":null}));
             return;
         }
-        let change_count = if self.chinese {
-            format!("{changes} 改动")
-        } else if changes == 1 {
-            "1 change".into()
+
+        let selected = if summaries.len() == 1 {
+            summaries.values().next()
         } else {
-            format!("{changes} changes")
+            self.active_file
+                .as_deref()
+                .and_then(|file| self.owner(file))
+                .and_then(|root| summaries.get(root))
         };
-        let detail = match count {
-            0 => self.tr("No repositories", "无仓库").to_owned(),
-            1 => {
-                let (root, repo) = self.repositories.first_key_value().unwrap();
-                let short = name(root);
-                repo.branch
-                    .label()
-                    .map_or_else(|| short.clone(), |label| format!("{short} · {label}"))
+        let mut lines = Vec::new();
+        let (text, hint) = if let Some(activity) = activity {
+            let text = elide(&activity, 48);
+            lines.push(activity);
+            (
+                text,
+                self.tr(
+                    "Click to cancel the current SVN task",
+                    "点击取消当前 SVN 任务",
+                ),
+            )
+        } else {
+            let fallback = if summaries.is_empty() {
+                self.tr("No repositories", "无仓库").to_owned()
+            } else {
+                let count = summaries.len();
+                let unit = self.tr("repos", "仓");
+                format!("{count} {unit}")
+            };
+            let (label, counts) = selected
+                .map_or((fallback.as_str(), totals), |(label, counts)| {
+                    (label.as_str(), *counts)
+                });
+            let mut suffix = String::new();
+            if counts.incoming > 0 {
+                suffix.push_str(&format!(" ↓{}", counts.incoming));
             }
-            _ if self.chinese => format!("{count} 个仓库"),
-            _ => format!("{count} repositories"),
+            if counts.conflicts > 0 {
+                suffix.push_str(&format!(" · {}", self.conflict_count(counts.conflicts)));
+            } else if counts.changes > 0 {
+                if selected.is_some() {
+                    suffix.push_str(&format!(" ({})", counts.changes));
+                } else {
+                    suffix.push_str(&format!(" · {}", self.change_count(counts.changes)));
+                }
+            }
+            // Preserve counts when the host's 48-character limit truncates a long branch or name.
+            let label = elide(label, 48usize.saturating_sub(suffix.chars().count()));
+            (
+                format!("{label}{suffix}"),
+                self.tr(
+                    "Click to manage SVN working copies",
+                    "点击管理 SVN 工作副本",
+                ),
+            )
         };
-        let full = format!("SVN · {detail} ({change_count})");
-        // Preserve the count when the status bar's 48-character limit truncates a long name.
-        let suffix = format!(" ({change_count})");
-        let room = 48usize.saturating_sub("SVN · ".chars().count() + suffix.chars().count());
-        let detail = if detail.chars().count() > room {
-            let prefix: String = detail.chars().take(room.saturating_sub(1)).collect();
-            format!("{prefix}…")
-        } else {
-            detail
-        };
-        self.client.notify("winc/setStatus", json!({"id":"svn","text":format!("SVN · {detail}{suffix}"),
-            "tooltip":format!("{full}\n{}",self.tr("Manage SVN working copies","管理 SVN 工作副本"))}));
+        for (label, counts) in summaries.values() {
+            let changes = self.change_count(counts.changes);
+            let conflicts = self.conflict_count(counts.conflicts);
+            let incoming = counts.incoming;
+            lines.push(format!("{label} · {changes} · {conflicts} · ↓{incoming}"));
+        }
+        if lines.is_empty() {
+            lines.push(text.clone());
+        }
+        let tooltip = status_tooltip(&lines, hint);
+        self.client.notify(
+            "winc/setStatus",
+            json!({"id":"svn","text":text,"tooltip":tooltip,"icon":"icons/svn.svg"}),
+        );
     }
+}
+
+#[derive(Clone, Copy, Default)]
+struct StatusCounts {
+    changes: usize,
+    conflicts: usize,
+    incoming: usize,
+}
+
+fn elide(text: &str, limit: usize) -> String {
+    if limit == 0 {
+        String::new()
+    } else if text.chars().nth(limit).is_none() {
+        text.to_owned()
+    } else {
+        text.chars().take(limit - 1).chain(['…']).collect()
+    }
+}
+
+fn status_tooltip(lines: &[String], hint: &str) -> String {
+    // Reserve the last line for the click action even when repository summaries overflow.
+    let summary = elide(&lines.join("\n"), 499 - hint.chars().count());
+    format!("{summary}\n{hint}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_status_summary_preserves_the_action_and_the_character_limit() {
+        let hint = "点击管理 SVN 工作副本";
+        let rows = ["仓 · r42 · 0 改动 · 0 冲突 · ↓0", "分支"].map(str::to_owned);
+        let tooltip = status_tooltip(&rows, hint);
+        assert_eq!(
+            tooltip.lines().collect::<Vec<_>>(),
+            [&rows[0], &rows[1], hint]
+        );
+        let tooltip = status_tooltip(&[rows[0].clone(), "目录".repeat(300)], hint);
+        assert_eq!(tooltip.chars().count(), 500);
+        assert_eq!(tooltip.lines().next(), Some(rows[0].as_str()));
+        assert!(tooltip.ends_with(&format!("…\n{hint}")));
+        assert_eq!(elide("正在更新 (admin)…", 7), "正在更新 (…");
+    }
 
     #[test]
     fn repository_names_only_add_ancestors_when_needed() {

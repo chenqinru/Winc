@@ -103,8 +103,11 @@ type Handler = fn(&Json) -> Result<Inbound, Reason>;
 
 /// 插件发给 Winc 的通知：方法名与解析函数，在 `winc/initialize` 中告知插件。
 type PageHandler = fn(&Json, &PageIcons) -> Result<Inbound, Reason>;
-const PAGE_NOTIFICATIONS: &[(&str, PageHandler)] =
-    &[("winc/render", render), ("winc/update", update)];
+const PAGE_NOTIFICATIONS: &[(&str, PageHandler)] = &[
+    ("winc/render", render),
+    ("winc/update", update),
+    ("winc/setStatus", status::set_status),
+];
 const NOTIFICATIONS: &[(&str, Handler)] = &[
     ("$/cancelRequest", |params| {
         params
@@ -122,7 +125,6 @@ const NOTIFICATIONS: &[(&str, Handler)] = &[
     ("winc/openFile", open_file),
     ("winc/setInput", set_input),
     ("winc/setColors", set_colors),
-    ("winc/setStatus", status::set_status),
     ("winc/setBadge", badges::set_badge),
     ("winc/setPageVisible", set_page_visible),
     ("winc/redrawCanvas", super::views::canvas_redraw),

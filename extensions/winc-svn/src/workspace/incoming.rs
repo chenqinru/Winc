@@ -55,6 +55,7 @@ impl<W: Write + 'static> Workspace<W> {
                         repo.incoming = incoming;
                     }
                 }
+                app.render_status();
                 app.batch_summary("status -u", total, succeeded, failures, cancelled)
             },
         )

@@ -58,6 +58,7 @@ pub struct Workspace<W> {
     externals: BTreeSet<PathBuf>,
     selected: BTreeSet<PathBuf>,
     pick: Option<PathBuf>,
+    active_file: Option<PathBuf>,
     documents: BTreeMap<u64, OpenDocument>,
     dirty_documents: BTreeSet<u64>,
     refresh: Option<(Instant, bool)>,
@@ -126,6 +127,7 @@ impl<W: Write + 'static> Workspace<W> {
             externals: BTreeSet::new(),
             selected: BTreeSet::new(),
             pick: None,
+            active_file: None,
             documents: BTreeMap::new(),
             dirty_documents: BTreeSet::new(),
             refresh: None,
@@ -428,6 +430,10 @@ impl<W: Write + 'static> Workspace<W> {
                     && self.job.is_none() =>
             {
                 self.more_history()
+            }
+            "winc/activeEditorChanged" => {
+                self.active_editor_changed(p);
+                Ok(())
             }
             "winc/documentOpened"
             | "winc/documentChanged"
