@@ -408,6 +408,10 @@ impl<W: Write + 'static> Workspace<W> {
                 }
                 Ok(())
             }
+            "winc/submit" if p["id"] == "message" => {
+                self.message = p["value"].as_str().unwrap_or_default().to_owned();
+                self.commit()
+            }
             "winc/click" | "winc/treeAction" | "winc/action" => self.action(p),
             "winc/statusClicked" if self.job.is_some() => {
                 self.cancel_job();

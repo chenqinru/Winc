@@ -154,9 +154,16 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn commit_card(&self) -> Value {
-        json!({"type":"box","id":"commit-card","style":"card","gap":6,"children":[
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘↩"
+        } else {
+            "Ctrl+Enter"
+        };
+        let placeholder = format!("{} ({shortcut})", self.tr("Commit message", "提交说明"));
+        json!({"type":"box","id":"commit-card","gap":6,"children":[
+            {"type":"separator"},
             {"type":"input","id":"message","multiline":true,"value":self.message,
-                "placeholder":self.tr("Commit message", "提交说明")},
+                "placeholder":placeholder},
             {"type":"box","direction":"row","gap":4,"children":[
                 {"type":"button","id":"commit","text":format!("{} ({})", self.tr("Commit", "提交"), self.selected.len()),
                     "primary":true,"icon":"winc:git-commit","disabled":self.selected.is_empty() || self.job.is_some()},
@@ -282,6 +289,26 @@ mod tests {
         let toolbar = app.toolbar();
         assert_eq!(toolbar["children"][4]["icon"], "winc:list");
         assert_eq!(toolbar["children"][4]["tooltip"], "切换到平铺列表");
-        assert_eq!(app.commit_card()["children"][0]["placeholder"], "提交说明");
+    }
+
+    #[test]
+    fn commit_form_has_a_separator_and_a_localized_shortcut() {
+        let (_, input) = std::sync::mpsc::channel();
+        let mut app = Workspace::new(Client::new(Vec::new(), input));
+        let (english, chinese) = if cfg!(target_os = "macos") {
+            ("Commit message (⌘↩)", "提交说明 (⌘↩)")
+        } else {
+            ("Commit message (Ctrl+Enter)", "提交说明 (Ctrl+Enter)")
+        };
+        for (localized, placeholder) in [(false, english), (true, chinese)] {
+            app.chinese = localized;
+            let form = app.commit_card();
+            assert_eq!(form["type"], "box");
+            assert!(form.get("style").is_none());
+            assert_eq!(form["children"][0], json!({"type":"separator"}));
+            assert_eq!(form["children"][1]["placeholder"], placeholder);
+            assert_eq!(form["children"][1]["multiline"], true);
+            assert_eq!(form["children"][2]["children"][0]["id"], "commit");
+        }
     }
 }

@@ -96,7 +96,7 @@ fn svn(root: &std::path::Path, program: &str, args: &[&str]) -> String {
 }
 
 #[test]
-fn real_svn_working_copies_commit_selected_changes() {
+fn submitting_the_message_commits_selected_changes_in_real_working_copies() {
     if ["svn", "svnadmin"]
         .iter()
         .any(|name| Command::new(name).arg("--version").output().is_err())
@@ -168,6 +168,18 @@ fn real_svn_working_copies_commit_selected_changes() {
     assert_eq!(tree["searchable"], true);
     let repos = tree["items"].as_array().unwrap();
     assert_eq!(repos.len(), 2);
+    let submit = |input: &mut _, value: &str| {
+        protocol::notify(
+            input,
+            "winc/submit",
+            json!({"page":"changes","id":"message","value":value}),
+        )
+        .unwrap();
+    };
+    submit(&mut input, "no selection");
+    let empty = read(&|v| v["method"] == "winc/notify" || v["method"] == "winc/showPick");
+    assert_eq!(empty["method"], "winc/notify");
+    assert_eq!(empty["params"]["message"], "Select files to commit");
     for repo in repos {
         assert_eq!(repo["items"][0]["text"], "demo");
         let file = &repo["items"][0]["items"][0];
@@ -179,15 +191,11 @@ fn real_svn_working_copies_commit_selected_changes() {
     protocol::notify(
         &mut input,
         "winc/input",
-        json!({"page":"changes","id":"message","value":"两仓库提交"}),
+        json!({"page":"changes","id":"message","value":"previous draft"}),
     )
     .unwrap();
-    protocol::notify(
-        &mut input,
-        "winc/click",
-        json!({"page":"changes","id":"commit"}),
-    )
-    .unwrap();
+    let message = "两仓库提交\n\n通过快捷键提交";
+    submit(&mut input, message);
     let pick = read(&|v| v["method"] == "winc/showPick");
     protocol::write(
         &mut input,
@@ -204,7 +212,8 @@ fn real_svn_working_copies_commit_selected_changes() {
     for name in ["alpha", "beta"] {
         let copy = workspace.join(name);
         assert!(svn(&copy, "svn", &["status"]).trim().is_empty());
-        assert!(svn(&copy, "svn", &["log", "-l", "1", "测试.txt"]).contains("两仓库提交"));
+        let log = svn(&copy, "svn", &["log", "-l", "1", "测试.txt"]);
+        assert!(log.contains(message), "{log}");
     }
     protocol::notify(&mut input, "winc/exit", json!({})).unwrap();
     assert!(plugin.wait().unwrap().success());
@@ -1403,14 +1412,25 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
     let left_name: std::path::PathBuf = ["left", "copy"].into_iter().collect();
     let right_name: std::path::PathBuf = ["right", "copy"].into_iter().collect();
     assert_eq!(labels, &[json!("All"), json!(left_name), json!(right_name)]);
-    assert_eq!(page_node(&render, "message")["multiline"], true);
+    let message = page_node(&render, "message");
+    assert_eq!(message["multiline"], true);
+    assert_eq!(
+        message["placeholder"],
+        if cfg!(target_os = "macos") {
+            "Commit message (⌘↩)"
+        } else {
+            "Commit message (Ctrl+Enter)"
+        }
+    );
     assert_eq!(page_node(&render, "commit")["icon"], "winc:git-commit");
     assert_eq!(page_node(&render, "commit")["primary"], true);
     assert_eq!(page_node(&render, "messages")["icon"], "winc:clock");
     let card = page_node(&render, "commit-card");
-    assert_eq!(card["style"], "card");
+    assert_eq!(card["type"], "box");
+    assert!(card.get("style").is_none());
     assert_eq!(card["gap"], 6);
-    assert!(find_node(&card["children"], "message").is_some());
+    assert_eq!(card["children"][0], json!({"type":"separator"}));
+    assert_eq!(card["children"][1]["id"], "message");
     assert!(find_node(&card["children"], "commit").is_some());
     assert_eq!(render["params"]["nodes"][0]["id"], "changes-toolbar");
     assert!(find_node(&render["params"]["nodes"], "changes-context").is_none());
@@ -2265,9 +2285,11 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     let update = plugin.next("winc/setLineMarks");
     assert_eq!(update["params"]["revision"], 2);
     plugin.notify(
-        "winc/input",
+        "winc/submit",
         json!({"page":"changes","id":"message","value":"still editing"}),
     );
+    let busy = plugin.next("winc/notify");
+    assert_eq!(busy["params"]["message"], "已有 SVN 操作正在运行");
     plugin.click("changes", "update");
     let busy = plugin.next("winc/notify");
     assert_eq!(busy["params"]["message"], "已有 SVN 操作正在运行");

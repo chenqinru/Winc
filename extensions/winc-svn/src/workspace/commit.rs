@@ -11,6 +11,7 @@ struct CommitResult {
 
 impl<W: Write + 'static> Workspace<W> {
     pub(super) fn commit(&mut self) -> Result<(), String> {
+        self.require_idle()?;
         let conflicts: Vec<_> = self
             .selected
             .iter()
@@ -24,10 +25,6 @@ impl<W: Write + 'static> Workspace<W> {
         if !conflicts.is_empty() {
             return Err(self.conflict_message(&conflicts));
         }
-        let message = self.message.trim().to_owned();
-        if message.is_empty() {
-            return Err(self.tr("Enter a commit message", "请输入提交说明").into());
-        }
         let mut plan = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
         for path in &self.selected {
             if let Some(root) = self.owner(path) {
@@ -40,7 +37,13 @@ impl<W: Write + 'static> Workspace<W> {
             }
         }
         if plan.is_empty() {
-            return Ok(());
+            return Err(self
+                .tr("Select files to commit", "请勾选要提交的文件")
+                .into());
+        }
+        let message = self.message.trim().to_owned();
+        if message.is_empty() {
+            return Err(self.tr("Enter a commit message", "请输入提交说明").into());
         }
         let file_count: usize = plan.values().map(BTreeSet::len).sum();
         let title = format!(
