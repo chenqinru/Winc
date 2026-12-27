@@ -873,11 +873,15 @@ fn svn_dock_pages_close_when_the_project_changes_or_loses_its_last_working_copy(
             page_node(&log, "log-entries")["items"][0]["text"],
             format!("r1 · {revision}")
         );
+        assert_eq!(page_node(&log, "log-path-layout")["icon"], "winc:list");
         plugin.notify("winc/pageOpened", json!({"page":"output"}));
         plugin.render("output")
     };
     let output = show_docks(&mut plugin, "first project commit");
     assert!(output["params"]["nodes"].to_string().contains("first"));
+    plugin.click("history", "log-path-layout");
+    let flat = plugin.settled("history");
+    assert_eq!(page_node(&flat, "log-path-layout")["icon"], "winc:folder");
 
     // Keep alwaysVisible enabled during a project switch. It must not retain project-specific tabs.
     plugin.notify(
@@ -1522,12 +1526,19 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
     let all = plugin.settled("history");
     assert!(find_node(&all["params"]["nodes"], "log-clear-path").is_none());
     assert_eq!(page_node(&all, "log-repository")["value"], 0);
+    plugin.click("history", "log-path-layout");
+    let flat = plugin.settled("history");
+    assert_eq!(page_node(&flat, "log-path-layout")["icon"], "winc:folder");
     plugin.notify(
         "winc/change",
         json!({"page":"history","id":"log-repository","property":"value","value":2}),
     );
     let right_log = plugin.settled("history");
     assert_eq!(page_node(&right_log, "log-entries")["selected"], "rev:0");
+    assert_eq!(
+        page_node(&right_log, "log-path-layout")["icon"],
+        "winc:folder"
+    );
     assert!(
         page_node(&right_log, "log-detail")["children"]
             .to_string()
@@ -2933,17 +2944,21 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
     let toolbar = page_node(&log, "log-files-header");
     assert_eq!(toolbar["children"][0]["text"], "Changed files (4)");
     assert_eq!(toolbar["children"][1]["id"], "log-path-layout");
+    assert_eq!(toolbar["children"][1]["icon"], "winc:list");
     assert_eq!(toolbar["children"][2]["id"], "log-detail-patch");
-    let flat_src = page_node(&log, "log-changes")["items"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|row| row["file"] == "source @.txt")
-        .unwrap();
+    let folder = group(page_node(&log, "log-changes"), folder_path);
+    assert_eq!(folder["tooltip"], format!("/trunk/{folder_path}"));
+    let initial = group(folder, "source @.txt");
+    plugin.click("history", "log-path-layout");
+    let flat = plugin.settled("history");
+    assert_eq!(page_node(&flat, "log-path-layout")["icon"], "winc:folder");
+    let flat_src = group(page_node(&flat, "log-changes"), "source @.txt");
+    assert_eq!(flat_src["id"], initial["id"]);
     assert_eq!(flat_src["detail"], folder_path);
     assert_eq!(flat_src["tooltip"], format!("/trunk/{source_path}"));
     plugin.click("history", "log-path-layout");
     let tree = plugin.settled("history");
+    assert_eq!(page_node(&tree, "log-path-layout")["icon"], "winc:list");
     assert_eq!(
         page_node(&tree, "log-files-header")["children"][0]["text"],
         "Changed files (4)"
@@ -2972,16 +2987,6 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
     assert_eq!(diff["params"]["title"], "source @.txt · r3 ↔ Working copy");
     assert_eq!(diff["params"]["left"]["text"], "after\n");
     plugin.answer(&diff, json!({}));
-    plugin.click("history", "log-path-layout");
-    let flat = plugin.settled("history");
-    assert!(
-        page_node(&flat, "log-changes")["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["file"] == "source @.txt")
-    );
-
     action(&mut plugin, "log-entries", &base, "log-base");
     let marked = plugin.settled("history");
     let target = page_node(&marked, "log-entries")["items"]
@@ -3001,12 +3006,14 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
     let compare = plugin.settled("history");
     let comparison = page_node(&compare, "log-comparison");
     assert_eq!(comparison["searchable"], true);
-    let compared = comparison["items"].as_array().unwrap();
-    let flat_comparison = compared
-        .iter()
-        .find(|row| row["file"] == "source @.txt")
-        .unwrap();
+    assert_eq!(page_node(&compare, "log-path-layout")["icon"], "winc:list");
+    let initial = group(group(comparison, folder_path), "source @.txt");
+    plugin.click("history", "log-path-layout");
+    let flat = plugin.settled("history");
+    assert_eq!(page_node(&flat, "log-path-layout")["icon"], "winc:folder");
+    let flat_comparison = group(page_node(&flat, "log-comparison"), "source @.txt");
     assert_eq!(flat_comparison["detail"], folder_path);
+    assert_eq!(flat_comparison["id"], initial["id"]);
     plugin.click("history", "log-path-layout");
     let compare_tree = plugin.settled("history");
     let compare_items = page_node(&compare_tree, "log-comparison");
@@ -3086,6 +3093,10 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
     plugin.click("history", "log-refresh");
     let refreshed = plugin.settled("history");
     assert_eq!(page_node(&refreshed, "log-entries")["selected"], base["id"]);
+    assert_eq!(
+        page_node(&refreshed, "log-path-layout")["icon"],
+        "winc:folder"
+    );
 
     plugin.notify(
         "winc/action",
@@ -3209,11 +3220,19 @@ fn history_multi_selection_reviews_real_revision_ranges_per_repository() {
             .iter()
             .all(|row| row["text"] != "unselected.txt")
     );
-    assert_eq!(group(files, "edit.txt")["detail"], folder);
+    assert_eq!(page_node(&review, "log-path-layout")["icon"], "winc:list");
+    let initial = group(group(files, folder), "edit.txt");
+    plugin.click("history", "log-path-layout");
+    let flat = plugin.settled("history");
+    assert_eq!(page_node(&flat, "log-path-layout")["icon"], "winc:folder");
+    let flat_edit = group(page_node(&flat, "log-review-files"), "edit.txt");
+    assert_eq!(flat_edit["detail"], folder);
+    assert_eq!(flat_edit["id"], initial["id"]);
     plugin.click("history", "log-path-layout");
     let tree = plugin.settled("history");
     let files = page_node(&tree, "log-review-files");
     let edit = group(group(files, folder), "edit.txt");
+    assert_eq!(edit["id"], flat_edit["id"]);
     let click = |plugin: &mut Plugin, row: &Value| {
         plugin.notify(
             "winc/click",

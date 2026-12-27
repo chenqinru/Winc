@@ -10,7 +10,6 @@ use std::collections::VecDeque;
 
 const PAGE_SIZE: usize = 40;
 
-#[derive(Default)]
 pub(super) struct History {
     target: Target,
     initialized: bool,
@@ -21,6 +20,22 @@ pub(super) struct History {
     base: Option<revisions::Revision>,
     extra: Option<revisions::Extra>,
     tree_paths: bool,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self {
+            target: Target::default(),
+            initialized: false,
+            streams: Vec::new(),
+            entries: Vec::new(),
+            selected: BTreeSet::new(),
+            filter: String::new(),
+            base: None,
+            extra: None,
+            tree_paths: true,
+        }
+    }
 }
 
 impl History {
@@ -1095,12 +1110,24 @@ mod tests {
         );
         assert_eq!(actions[1]["id"], "log-path-layout");
         assert_eq!(actions[1]["compact"], true);
+        assert_eq!(actions[1]["icon"], "winc:list");
         assert_eq!(actions[2]["id"], "log-detail-patch");
         assert_eq!(actions[2]["icon"], "winc:diff");
         assert_eq!(actions[2]["compact"], true);
         let changes = node(details, "log-changes");
         assert_eq!(changes["searchable"], true);
         let files = changes["items"].as_array().unwrap();
+        let folder = files.iter().find(|row| row["text"] == "src").unwrap();
+        assert_eq!(folder["mark"], "modified");
+        let edit = &folder["items"][0];
+        assert_eq!(edit["file"], "edit.rs");
+        assert_eq!(edit["detail"], "");
+        assert_eq!(edit["tooltip"], "/src/edit.rs");
+
+        app.history_action(&Value::Null, "log-path-layout").unwrap();
+        let flat = app.history_details(0);
+        assert_eq!(flat[4]["children"][1]["icon"], "winc:folder");
+        let files = node(&flat, "log-changes")["items"].as_array().unwrap();
         let marks: Vec<_> = files
             .iter()
             .map(|row| row["mark"].as_str().unwrap())
@@ -1112,6 +1139,9 @@ mod tests {
         assert_eq!(files[1]["file"], "edit.rs");
         assert_eq!(files[1]["detail"], "src");
         assert_eq!(files[1]["tooltip"], "/src/edit.rs");
+        assert_eq!(files[1]["id"], edit["id"]);
+        app.history_action(&Value::Null, "log-path-layout").unwrap();
+        assert_eq!(app.history_details(0), *details);
         assert_eq!(details[2]["text"], "change files\n\nfull commit message");
         let expected = DateTime::parse_from_rfc3339(date)
             .unwrap()
