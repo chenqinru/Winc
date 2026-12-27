@@ -465,15 +465,17 @@ impl<W: Write + 'static> Workspace<W> {
                 "icons/to-dock.svg",
             ),
         };
-        let mut header = vec![json!({"type":"box","direction":"row","gap":4,"children":[
-            self.repository_select("log-repository", picked),
-            {"type":"input","id":"log-filter","value":self.history.filter,
-                "placeholder":self.tr("Search · author:name · r123","搜索 · author:作者 · r123")},
-            self.refresh_or_cancel("log-refresh", self.tr("Refresh log", "刷新日志")),
-            icon_button("log-move-view", label, icon, false)
-        ]})];
+        let mut header = vec![
+            json!({"type":"box","direction":"row","center":true,"gap":4,"children":[
+                self.repository_select("log-repository", picked),
+                {"type":"input","id":"log-filter","value":self.history.filter,
+                    "placeholder":self.tr("Search · author:name · r123","搜索 · author:作者 · r123")},
+                self.refresh_or_cancel("log-refresh", self.tr("Refresh log", "刷新日志")),
+                icon_button("log-move-view", label, icon, false)
+            ]}),
+        ];
         if let Some(path) = path {
-            header.push(json!({"type":"box","direction":"row","gap":4,"children":[
+            header.push(json!({"type":"box","direction":"row","center":true,"gap":4,"children":[
                 icon_button("log-clear-path",self.tr("Back to all repositories","返回全部仓库"),"winc:clean",false),
                 {"type":"text","text":path.display().to_string(),"muted":true}
             ]}));
@@ -646,7 +648,7 @@ impl<W: Write + 'static> Workspace<W> {
             "winc:download",
             self.job.is_some(),
         ));
-        json!({"type":"box","id":"log-files-header","direction":"row","gap":4,"children":children})
+        json!({"type":"box","id":"log-files-header","direction":"row","center":true,"gap":4,"children":children})
     }
 
     fn history_paths_button(&self) -> Value {
@@ -1200,6 +1202,7 @@ mod tests {
         let wide = app.history_nodes(Page::Editor, wide_size);
         let columns = node(&wide, "log-columns");
         let header = node(&wide, "log-header");
+        assert_eq!(header["children"][0]["center"], true);
         assert_eq!(header["children"][0]["children"][3]["id"], "log-move-view");
         assert_eq!(
             header["children"][0]["children"][3]["icon"],
@@ -1244,6 +1247,7 @@ mod tests {
         let header = &details[4];
         assert_eq!(header["id"], "log-files-header");
         assert_eq!(header["direction"], "row");
+        assert_eq!(header["center"], true);
         assert_eq!(header["gap"], 4);
         let actions = header["children"].as_array().unwrap();
         assert_eq!(

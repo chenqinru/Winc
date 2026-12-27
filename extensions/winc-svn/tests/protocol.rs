@@ -1773,6 +1773,7 @@ fn svn_batch_update_and_cleanup_continue_after_a_bad_repository() {
     plugin.notify("winc/pageOpened", json!({"page":"output"}));
     let output = plugin.render("output");
     assert_eq!(output["params"]["width"], "full");
+    assert_eq!(output["params"]["nodes"][0]["center"], true);
     assert!(find_node(&output["params"]["nodes"], "checkout").is_none());
     assert!(find_node(&output["params"]["nodes"], "add-repo").is_none());
     assert_eq!(page_node(&output, "clear-output")["icon"], "winc:clean");
@@ -1791,14 +1792,38 @@ fn svn_batch_update_and_cleanup_continue_after_a_bad_repository() {
             .unwrap()
             .iter()
             .any(|node| {
-                node["text"]
-                    .as_str()
-                    .and_then(|text| text.lines().next())
-                    .is_some_and(|line| {
-                        line.starts_with("$ svn cleanup")
-                            && line.ends_with(subfolder.to_str().unwrap())
-                    })
+                node["text"].as_str().is_some_and(|record| {
+                    let prefix = format!("{} · ", subfolder.display());
+                    record.starts_with("$ svn cleanup")
+                        && record.contains(&prefix)
+                        && record.ends_with(" ms · exit 0")
+                        && !record.contains('\n')
+                })
             }),
+        "{output}"
+    );
+    let records = output["params"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|node| node["text"].as_str());
+    assert!(
+        records.clone().any(|line| {
+            line.starts_with("$ svn status --xml")
+                && !line.contains('\n')
+                && line.contains(" ms · exit 0 · ")
+                && line.ends_with(" bytes")
+        }),
+        "{output}"
+    );
+    assert!(
+        records.clone().any(|record| {
+            record.starts_with("$ svn update")
+                && record.split_once('\n').is_some_and(|(head, stderr)| {
+                    head.ends_with(" ms · exit 1") && stderr.contains("svn:")
+                })
+                && !record.ends_with('\n')
+        }),
         "{output}"
     );
     plugin.click("output", "clear-output");

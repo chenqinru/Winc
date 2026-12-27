@@ -839,6 +839,7 @@ impl PageLayout {
             pending: false,
             grows: false,
             center: false,
+            vertical: Vec::new(),
             row: None,
         };
         let mut named = HashMap::new();

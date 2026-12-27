@@ -202,7 +202,7 @@ impl<W: Write + 'static> Workspace<W> {
                 } else {
                     let count = text.len().div_ceil(PATCH_PAGE_BYTES);
                     if count > 1 {
-                        nodes.push(json!({"type":"box","direction":"row","gap":4,"children":[
+                        nodes.push(json!({"type":"box","direction":"row","center":true,"gap":4,"children":[
                             icon_button("log-patch-previous", self.tr("Previous patch page", "上一页补丁"), "winc:upload", *page == 0),
                             {"type":"text","text":format!("{} / {count}", page + 1),"muted":true},
                             icon_button("log-patch-next", self.tr("Next patch page", "下一页补丁"), "winc:download", page + 1 >= count)

@@ -33,6 +33,66 @@ fn sent_messages(app: &mut App) -> Vec<Json> {
         .collect()
 }
 
+#[test]
+fn horizontal_box_center_aligns_children_without_changing_column_centering() {
+    let (mut app, dir) = page_app("plugin-page-row-center");
+    let doc = app.editor.active().unwrap().id;
+    let measure = |app: &mut App, source: &str| {
+        render_nodes(app, vec![Json::parse(source).unwrap()]);
+        paint(app);
+        let layout = app.preview.pages.take(doc, None).unwrap();
+        let row = |id| {
+            layout
+                .blocks
+                .iter()
+                .flat_map(|block| block.laid.all_rows())
+                .find(|row| row.holds(id))
+                .unwrap()
+        };
+        let (button, link) = (row("action"), row("caption"));
+        (
+            [button.x, button.y, button.w, button.h],
+            [link.x, link.y, link.w, link.h],
+        )
+    };
+    let controls = r#"[
+        {"type":"button","id":"action","text":"Update","compact":true,"icon":"winc:refresh"},
+        {"type":"link","id":"caption","text":"3 entries"}
+    ]"#;
+    let horizontal = |center: bool| {
+        format!(
+            r#"{{"type":"box","direction":"row","center":{center},"gap":4,"children":{controls}}}"#
+        )
+    };
+    let (button, caption) = measure(&mut app, &horizontal(false));
+    assert_eq!(button[1], caption[1]);
+    assert!(button[3] > caption[3]);
+    let (centered_button, centered_caption) = measure(&mut app, &horizontal(true));
+    assert_eq!(button, centered_button);
+    assert_eq!(caption[0], centered_caption[0]);
+    assert_eq!(
+        centered_button[1] + centered_button[3] / 2.0,
+        centered_caption[1] + centered_caption[3] / 2.0
+    );
+
+    let nested = |center| {
+        format!(
+            r#"{{"type":"box","align":"center","maxHeight":100,"id":"outer","children":[{}]}}"#,
+            horizontal(center)
+        )
+    };
+    let (before, before_caption) = measure(&mut app, &nested(false));
+    let (after, after_caption) = measure(&mut app, &nested(true));
+    assert!(before[0] > button[0]);
+    assert_eq!(before[0], after[0]);
+    assert_eq!(before_caption[0], after_caption[0]);
+    assert_eq!(
+        after[1] + after[3] / 2.0,
+        after_caption[1] + after_caption[3] / 2.0
+    );
+    delete_for_test(&dir).unwrap();
+}
+
 /// 超出输入框数或节点数的替换保留原树及尚未送出的文字。
 #[test]
 fn page_update_rejects_truncated_children_atomically() {

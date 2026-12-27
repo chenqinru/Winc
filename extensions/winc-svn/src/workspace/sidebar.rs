@@ -259,7 +259,8 @@ impl<W: Write + 'static> Workspace<W> {
             ]);
         }
         tools.push(json!({"type":"text","text":count,"muted":true}));
-        let mut nodes = vec![json!({"type":"box","direction":"row","gap":4,"children":tools})];
+        let mut nodes =
+            vec![json!({"type":"box","direction":"row","center":true,"gap":4,"children":tools})];
         if let Some(page) = pages.get(self.output_page) {
             nodes.extend(page.iter().map(|line| {
                 if line.len() > 2000 {

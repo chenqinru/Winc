@@ -362,7 +362,7 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                 ),
                 (
                     "box",
-                    "id direction gap children style selected maxHeight anchor grow align activate backdrop click drop",
+                    "id direction gap children style selected maxHeight anchor grow align center activate backdrop click drop",
                 ),
                 ("tabs", "id kind titles children selected"),
                 (

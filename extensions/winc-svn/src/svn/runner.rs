@@ -449,10 +449,12 @@ impl Runner {
             .collect::<Vec<_>>()
             .join(" ");
         let error: String = stderr.chars().take(4000).collect();
-        self.record(format!(
-            "$ svn {safe_args}\n{} ms · exit {}\n{summary}\n{error}",
-            started.elapsed().as_millis(),
-            code.map_or_else(|| "—".into(), |n| n.to_string())
+        self.record(command_record(
+            &safe_args,
+            started.elapsed(),
+            code,
+            &summary,
+            &error,
         ));
         Output {
             stdout,
@@ -460,6 +462,29 @@ impl Runner {
             success,
         }
     }
+}
+
+fn command_record(
+    args: &str,
+    duration: Duration,
+    code: Option<i32>,
+    summary: &str,
+    error: &str,
+) -> String {
+    let args = args.replace('\r', "\\r").replace('\n', "\\n");
+    let code = code.map_or_else(|| "—".into(), |n| n.to_string());
+    let mut record = format!("$ svn {args} · {} ms · exit {code}", duration.as_millis());
+    let (summary, error) = (summary.trim_end(), error.trim_end());
+    let block = summary.contains(['\r', '\n']) || !error.is_empty();
+    if !summary.is_empty() {
+        record.push_str(if block { "\n" } else { " · " });
+        record.push_str(summary);
+    }
+    if !error.is_empty() {
+        record.push('\n');
+        record.push_str(error);
+    }
+    record
 }
 
 pub fn reported_realm(message: &str) -> Option<&str> {
@@ -758,6 +783,31 @@ fn read_pipe(mut pipe: impl Read) -> std::io::Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_records_use_one_line_unless_output_or_errors_need_a_body() {
+        let duration = Duration::from_millis(27);
+        let log =
+            |summary, stderr| command_record("status --xml", duration, Some(0), summary, stderr);
+        let header = "$ svn status --xml · 27 ms · exit 0";
+        assert_eq!(
+            log("676 bytes\r\n\r\n", ""),
+            format!("{header} · 676 bytes")
+        );
+        assert_eq!(log("\n  \n", "\n"), header);
+        assert_eq!(
+            log("Updating '.'\nAt revision 5.\n\n", ""),
+            format!("{header}\nUpdating '.'\nAt revision 5.")
+        );
+        assert_eq!(
+            log("676 bytes", "svn: warning\r\n\r\n"),
+            format!("{header}\n676 bytes\nsvn: warning")
+        );
+        assert_eq!(
+            command_record("update odd\nname", duration, Some(1), "", "svn: failed\n\n"),
+            "$ svn update odd\\nname · 27 ms · exit 1\nsvn: failed"
+        );
+    }
 
     #[test]
     fn errors_and_output_are_safe_to_present() {

@@ -197,11 +197,32 @@ pub(super) struct Flow<'a> {
     pub(super) grows: bool,
     /// 正在排的节点所在的纵排容器是否让子节点横向居中。
     pub(super) center: bool,
+    /// 同行的纵向偏移，等当前容器内的横向居中完成后再应用。
+    pub(super) vertical: Vec<VerticalOffset>,
     /// 正在排的节点是横排中按自身内容定宽的一个时，该横排的宽度。
     pub(super) row: Option<f32>,
 }
 
+pub(super) struct VerticalOffset {
+    rows: Range<usize>,
+    anchors: Range<usize>,
+    offset: f32,
+}
+
 impl Flow<'_> {
+    fn apply_vertical(&mut self, rows: &mut [PageRow], start: usize) {
+        for shift in self.vertical.drain(start..) {
+            for row in &mut rows[shift.rows] {
+                row.y += shift.offset;
+            }
+            for pos in &mut self.anchors[shift.anchors] {
+                if pos.route == self.route {
+                    pos.y += shift.offset;
+                }
+            }
+        }
+    }
+
     /// 排出顶层节点 `roots[range]` 组成的块。
     pub(super) fn block(&mut self, roots: &Nodes, range: Range<usize>) -> Laid {
         let mut rows = Vec::new();
@@ -215,6 +236,7 @@ impl Flow<'_> {
             None,
             &mut rows,
         );
+        self.apply_vertical(&mut rows, 0);
         self.width_at = 0;
         Laid {
             widths: std::mem::take(&mut self.widths),
@@ -315,13 +337,14 @@ impl Flow<'_> {
     }
 
     /// 把 `nodes` 横排在左边为 `x`、宽 `width` 的范围中，从 `y` 起，节点之间相距 `gap`，返回
-    /// 总高度。放不下时换行，每一排的高度为其中最高的节点。
+    /// 总高度。放不下时换行，每一排的高度为其中最高的节点；`center` 使同一排的节点上下居中。
     fn row(
         &mut self,
         nodes: &Nodes,
         path: &mut Vec<u16>,
         (x, y, width): (f32, f32, f32),
         gap: f32,
+        center: bool,
         rows: &mut Vec<PageRow>,
     ) -> f32 {
         let least = MIN_FILL.min(width);
@@ -375,6 +398,7 @@ impl Flow<'_> {
             lines.push(start..nodes.len());
         }
         let mut top = y;
+        let mut children = Vec::new();
         for (n, line) in lines.into_iter().enumerate() {
             if self.pending {
                 break;
@@ -401,11 +425,25 @@ impl Flow<'_> {
                     .max(1.0);
                 path.push(at as u16);
                 self.row = self.widths[base + at].map(|_| width);
+                let (first_row, first_anchor) = (rows.len(), self.anchors.len());
                 let h = self.node(&nodes[at], path, (left, top, w), rows);
+                if center {
+                    children.push((first_row..rows.len(), first_anchor..self.anchors.len(), h));
+                }
                 self.row = None;
                 path.pop();
                 tallest = tallest.max(h);
                 left += w + gap;
+            }
+            for (rows, anchors, height) in children.drain(..) {
+                let offset = (tallest - height) / 2.0;
+                if offset > 0.0 {
+                    self.vertical.push(VerticalOffset {
+                        rows,
+                        anchors,
+                        offset,
+                    });
+                }
             }
             top += tallest;
         }
@@ -754,7 +792,7 @@ impl Flow<'_> {
                 let centers = !*row && (*center || inherits && self.center);
                 let outer_center = std::mem::replace(&mut self.center, centers);
                 let mut layout = |flow: &mut Self, pos, out: &mut Vec<PageRow>| match row {
-                    true => flow.row(children, path, pos, gap.unwrap_or(ROW_GAP), out),
+                    true => flow.row(children, path, pos, gap.unwrap_or(ROW_GAP), *center, out),
                     false => flow.column(children, 0..children.len(), path, pos, gap, out),
                 };
                 if plain && backdrop.is_none() {
@@ -788,12 +826,14 @@ impl Flow<'_> {
                     self.route[level] = rows.len() as u16 + 1;
                 }
                 let anchor = self.anchor.take();
+                let vertical = self.vertical.len();
                 let h = layout(self, (x + inset, 0.0, inner), &mut nested);
                 self.anchor = anchor;
                 (self.grows, self.center) = (outer, outer_center);
                 if centers {
                     center::rows(&mut nested, (x + inset, (width - 2.0 * inset).max(1.0)));
                 }
+                self.apply_vertical(&mut nested, vertical);
                 if let Some(level) = level {
                     self.route[level] = 0;
                 }
