@@ -206,7 +206,7 @@ fn submitting_the_message_commits_selected_changes_in_real_working_copies() {
     assert_eq!(cleared["params"], json!({"page":"changes","badge":0}));
     let outcome = read(&|v| v["method"] == "winc/notify");
     assert_eq!(
-        outcome["params"]["message"], "SVN commit · 2/2",
+        outcome["params"]["message"], "Committed 2 repositories",
         "{outcome}"
     );
     for name in ["alpha", "beta"] {
@@ -215,6 +215,57 @@ fn submitting_the_message_commits_selected_changes_in_real_working_copies() {
         let log = svn(&copy, "svn", &["log", "-l", "1", "测试.txt"]);
         assert!(log.contains(message), "{log}");
     }
+
+    for name in ["alpha", "beta"] {
+        fs::write(workspace.join(name).join("测试.txt"), "second edit\n").unwrap();
+    }
+    fs::rename(dir.join("repo-beta"), dir.join("unavailable")).unwrap();
+    protocol::notify(
+        &mut input,
+        "winc/click",
+        json!({"page":"changes","id":"refresh"}),
+    )
+    .unwrap();
+    let changed = read(&|v| {
+        find_node(&v["params"]["nodes"], "changes-tree").is_some_and(|tree| {
+            tree["items"].as_array().is_some_and(|items| {
+                items.len() == 2 && items.iter().all(|repo| repo["count"] == 1)
+            })
+        })
+    });
+    for repo in page_node(&changed, "changes-tree")["items"]
+        .as_array()
+        .unwrap()
+    {
+        protocol::notify(
+            &mut input,
+            "winc/change",
+            json!({
+                "page":"changes","id":"changes-tree","item":repo["items"][0]["items"][0]["id"],
+                "property":"checked","value":true
+            }),
+        )
+        .unwrap();
+    }
+    submit(&mut input, "partial commit");
+    let pick = read(&|v| v["method"] == "winc/showPick");
+    protocol::write(
+        &mut input,
+        &json!({"jsonrpc":"2.0","id":pick["id"],"result":{"index":1}}),
+    )
+    .unwrap();
+    let outcome = read(&|v| v["method"] == "winc/notify");
+    assert_eq!(outcome["params"]["level"], "error");
+    assert_eq!(
+        outcome["params"]["message"],
+        "Committed 1/2 repositories. Couldn't finish the SVN commit. See SVN Output for details."
+    );
+    assert!(
+        svn(&workspace.join("alpha"), "svn", &["status"])
+            .trim()
+            .is_empty()
+    );
+    assert!(svn(&workspace.join("beta"), "svn", &["status"]).starts_with('M'));
     protocol::notify(&mut input, "winc/exit", json!({})).unwrap();
     assert!(plugin.wait().unwrap().success());
 }
@@ -1120,7 +1171,7 @@ fn svnserve_session_credentials_cross_repositories_log_jobs_and_foreground_diffs
     plugin.open_changes();
     plugin.click("changes", "update");
     authenticate(&mut plugin, "admin", "", TEST_SVN_PASSWORD);
-    auth_notice(&plugin, "SVN update · 3/3");
+    auth_notice(&plugin, "Updated 3 working copies");
 
     plugin.click("changes", "history");
     let open = no_auth_prompt(&plugin, |frame| frame["method"] == "winc/runCommand");
@@ -1152,7 +1203,7 @@ fn svnserve_session_credentials_cross_repositories_log_jobs_and_foreground_diffs
     }
     plugin.click("changes", "update");
     authenticate(&mut plugin, "admin", "fixture", replacement);
-    auth_notice(&plugin, "SVN update · 3/3");
+    auth_notice(&plugin, "Updated 3 working copies");
 
     // Even identical credentials must be explicitly supplied for a separate realm on this server.
     secure_repository(root, "other", "Separate realm", replacement);
@@ -1168,7 +1219,7 @@ fn svnserve_session_credentials_cross_repositories_log_jobs_and_foreground_diffs
     );
     plugin.click("changes", "update");
     authenticate(&mut plugin, "other", "", replacement);
-    auth_notice(&plugin, "SVN update · 1/1");
+    auth_notice(&plugin, "Updated the working copy");
 
     fs::write(root.join("admin/conf/authz"), "[/]\nfixture =\n").unwrap();
     plugin.notify(
@@ -1182,7 +1233,7 @@ fn svnserve_session_credentials_cross_repositories_log_jobs_and_foreground_diffs
         denied["params"]["message"]
             .as_str()
             .unwrap()
-            .contains("failed (1): admin (access forbidden)"),
+            .contains("Couldn't update from SVN: admin (access forbidden)"),
         "{denied}"
     );
     plugin.click("changes", "manage");
@@ -1670,7 +1721,7 @@ fn svn_batch_update_and_cleanup_continue_after_a_bad_repository() {
     assert_eq!(notice["params"]["level"], "error");
     let message = notice["params"]["message"].as_str().unwrap();
     assert!(
-        message.contains("update · 1/2 succeeded") && message.contains("alpha"),
+        message.contains("Updated 1/2 working copies") && message.contains("alpha"),
         "{message}"
     );
     assert_eq!(
@@ -1689,7 +1740,7 @@ fn svn_batch_update_and_cleanup_continue_after_a_bad_repository() {
             "action":"folder-update","context":{"target":"folder","path":folder}
         }),
     );
-    notice_text(&plugin, "SVN update · 1/1");
+    notice_text(&plugin, "Updated the working copy");
     assert_eq!(
         fs::read_to_string(folder.join("next.txt")).unwrap(),
         "next update\n"
@@ -1701,7 +1752,7 @@ fn svn_batch_update_and_cleanup_continue_after_a_bad_repository() {
             "action":"folder-cleanup","context":{"target":"folder","path":folder}
         }),
     );
-    notice_text(&plugin, "SVN cleanup · 1/1");
+    notice_text(&plugin, "Cleaned up the working copy");
 
     let db = bad.join(".svn/wc.db");
     fs::rename(&db, temp.path().join("bad-wc-backup.db")).unwrap();
@@ -1714,7 +1765,7 @@ fn svn_batch_update_and_cleanup_continue_after_a_bad_repository() {
         cleanup["params"]["message"]
             .as_str()
             .unwrap()
-            .contains("cleanup · 1/2 succeeded"),
+            .contains("Cleaned up 1/2 working copies"),
         "{cleanup}"
     );
 
@@ -1726,7 +1777,7 @@ fn svn_batch_update_and_cleanup_continue_after_a_bad_repository() {
     assert_eq!(page_node(&output, "history")["icon"], "winc:history");
     let payload = output["params"].to_string();
     assert!(
-        payload.contains("cleanup · 1/2 succeeded")
+        payload.contains("Cleaned up 1/2 working copies")
             && payload.contains("alpha")
             && payload.contains("beta"),
         "{output}"
@@ -1872,7 +1923,7 @@ fn commit_auto_adds_only_checked_items_and_rejects_a_new_conflict() {
     plugin.click("changes", "commit");
     confirm(&mut plugin);
     let committed = plugin.until(|frame| {
-        frame["method"] == "winc/notify" && frame["params"]["message"] == "SVN commit · 1/1"
+        frame["method"] == "winc/notify" && frame["params"]["message"] == "Committed to SVN"
     });
     assert_eq!(committed["params"]["level"], "info");
     assert!(svn(&copy, "svn", &["log", "-v", "-r", "HEAD"]).contains("/new-dir/nested.txt"));
@@ -1954,6 +2005,7 @@ fn incoming_status_and_native_diff_are_read_only_until_update() {
             .unwrap()
             .contains("1 change · 0 conflicts · ↓3")
     );
+    notice_text(&plugin, "Found 3 incoming changes");
     let refreshed = plugin.settled("changes");
     assert_eq!(first_repo(&refreshed)["detail"], "↓ 3");
     assert_eq!(page_node(&refreshed, "incoming-check")["text"], "↓ 3");
@@ -2030,7 +2082,7 @@ fn incoming_status_and_native_diff_are_read_only_until_update() {
             button["tooltip"] == "Check incoming" && button["disabled"] == false
         })
     });
-    notice_text(&plugin, "SVN update · 1/1");
+    notice_text(&plugin, "Updated the working copy");
     assert!(
         first_repo(&updated)["items"]
             .as_array()
@@ -2042,6 +2094,8 @@ fn incoming_status_and_native_diff_are_read_only_until_update() {
         fs::read_to_string(copy.join("new @文件.txt")).unwrap(),
         "new file\n"
     );
+    plugin.click("changes", "incoming-check");
+    notice_text(&plugin, "Up to date");
     plugin.finish();
 }
 
@@ -2073,6 +2127,7 @@ fn grouped_actions_and_ignore_editor_update_the_working_copy() {
     plugin.row_action(group(first_repo(&first), "chosen"), "revert-group");
     confirm(&mut plugin);
     plugin.settled("changes");
+    notice_text(&plugin, "Changes reverted");
     assert_eq!(fs::read_to_string(copy.join("one")).unwrap(), "base\n");
     assert_eq!(fs::read_to_string(copy.join("two")).unwrap(), "edited\n");
     plugin.row_action(group(first_repo(&first), "Unversioned"), "add-group");
@@ -2124,6 +2179,7 @@ fn grouped_actions_and_ignore_editor_update_the_working_copy() {
             && find_node(&frame["params"]["nodes"], "cancel-job").is_none()
             && frame["params"]["nodes"].to_string().contains("Unversioned")
     });
+    notice_text(&plugin, "Changes reverted");
     assert!(
         group(first_repo(&clean), "Unversioned")["items"]
             .as_array()
@@ -2359,7 +2415,7 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     let menu = plugin.next("winc/showPick");
     plugin.answer(&menu, json!({"index":4}));
     let cleanup = plugin.until(|frame| {
-        frame["method"] == "winc/notify" && frame["params"]["message"] == "SVN cleanup · 1/1"
+        frame["method"] == "winc/notify" && frame["params"]["message"] == "已清理工作副本"
     });
     assert_eq!(cleanup["params"]["level"], "info");
 
@@ -2795,7 +2851,7 @@ fn clean_sidebar_caches_recent_revisions_and_jumps_to_the_selected_log_entry() {
     assert_eq!(rows[4]["text"], "r4 · revision 4");
 
     plugin.click("changes", "clean-incoming");
-    notice_text(&plugin, "SVN status -u · 1/1");
+    notice_text(&plugin, "Up to date");
     plugin.settled("changes");
     plugin.click("changes", "clean-history");
     let open = plugin.next("winc/runCommand");
@@ -2907,7 +2963,7 @@ fn branch_copy_switch_and_tag_work_on_a_real_repository() {
             .contains("Local changes exist")
     );
     plugin.answer(&dirty, json!({"index":1}));
-    notice_text(&plugin, "SVN switch completed");
+    notice_text(&plugin, "Working copy switched");
     assert!(
         svn(&copy, "svn", &["info", "--show-item", "url", "."])
             .contains("/branches/feature%20@%E6%B5%8B%E8%AF%95")
@@ -2970,7 +3026,7 @@ fn branch_copy_switch_and_tag_work_on_a_real_repository() {
     pick_label(&mut plugin, "Enter URL manually…");
     enter(&mut plugin, &format!("{url}/tags/v1"));
     confirm(&mut plugin);
-    notice_text(&plugin, "SVN switch completed");
+    notice_text(&plugin, "Working copy switched");
     let log = plugin.settled("history");
     assert!(
         page_node(&log, "log-entries")["items"][0]["text"]
@@ -3051,7 +3107,7 @@ fn merge_preview_preserves_the_working_copy_and_conflict_opens_native_merge() {
 
     plugin.click("changes", "branch-continue");
     confirm(&mut plugin);
-    notice_text(&plugin, "SVN merge completed");
+    notice_text(&plugin, "Changes merged.");
     assert!(
         svn(&copy, "svn", &["status"])
             .lines()
@@ -3119,7 +3175,7 @@ fn merging_all_eligible_revisions_uses_the_previewed_source_revision() {
     svn(&feature, "svn", &["add", "later.txt"]);
     svn(&feature, "svn", &["commit", "-m", "later change"]);
     plugin.answer(&preview, json!({"index":1}));
-    notice_text(&plugin, "SVN merge completed");
+    notice_text(&plugin, "Changes merged.");
     assert_eq!(
         fs::read_to_string(copy.join("reviewed.txt")).unwrap(),
         "ready to merge\n"

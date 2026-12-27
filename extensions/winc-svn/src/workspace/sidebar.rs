@@ -1111,21 +1111,35 @@ impl<W: Write + 'static> Workspace<W> {
         root: PathBuf,
         command: Vec<String>,
     ) -> Result<(), String> {
+        let reverting = command.first().is_some_and(|action| action == "revert");
         self.start_job(
             label,
             move |worker| {
-                let result = worker.run(Some(&root), &command);
-                if worker.cancelled() {
-                    Ok(())
-                } else {
-                    result.map(|_| ())
+                let result = worker.run(Some(&root), &command).map(|_| ());
+                (!worker.cancelled()).then_some(result)
+            },
+            move |app, result| {
+                app.refresh(false);
+                match result {
+                    Some(result) if reverting => app.report_revert(result),
+                    Some(result) => result,
+                    None => Ok(()),
                 }
             },
-            |app, result| {
-                app.refresh(false);
-                result
-            },
         )
+    }
+
+    fn report_revert(&mut self, result: Result<(), String>) -> Result<(), String> {
+        if let Err(error) = result {
+            let message = self.tr(
+                "Couldn't revert the changes. See SVN Output for details.",
+                "未能还原改动，详见 SVN 输出。",
+            );
+            self.runner.record(format!("{message}\n{error}"));
+            return Err(message.into());
+        }
+        self.notice(self.tr("Changes reverted", "已还原改动"), false);
+        Ok(())
     }
 
     fn batch(&mut self, command: &str, roots: Vec<PathBuf>) -> Result<(), String> {
@@ -1139,13 +1153,13 @@ impl<W: Write + 'static> Workspace<W> {
         if targets.is_empty() {
             return Ok(());
         }
-        let operation = command.to_owned();
+        let updating = command == "update";
         let total = targets.len();
         let commands: Vec<_> = targets
             .into_iter()
             .map(|(root, path)| {
                 let mut options = vec![command];
-                if command == "update"
+                if updating
                     && self.repositories.iter().any(|(other, repo)| {
                         repo.external && other != &root && other.starts_with(&path)
                     })
@@ -1156,13 +1170,28 @@ impl<W: Write + 'static> Workspace<W> {
                 (root, path, command)
             })
             .collect();
-        let label = match command {
-            "update" => self.tr("Updating", "正在更新"),
-            "cleanup" => self.tr("Cleaning up", "正在清理"),
-            _ => self.tr("Upgrading", "正在升级工作副本"),
+        let (activity, completed, single, failed) = match command {
+            "update" => (
+                self.tr("Updating", "正在更新"),
+                self.tr("Updated", "已更新"),
+                self.tr("Updated the working copy", "已更新工作副本"),
+                self.tr("Couldn't update from SVN", "未能更新"),
+            ),
+            "cleanup" => (
+                self.tr("Cleaning up", "正在清理"),
+                self.tr("Cleaned up", "已清理"),
+                self.tr("Cleaned up the working copy", "已清理工作副本"),
+                self.tr("Couldn't clean up the working copy", "未能清理工作副本"),
+            ),
+            _ => (
+                self.tr("Upgrading", "正在升级工作副本"),
+                self.tr("Upgraded", "已升级"),
+                self.tr("Upgraded the working copy", "已升级工作副本"),
+                self.tr("Couldn't upgrade the working copy", "未能升级工作副本"),
+            ),
         };
         self.start_job(
-            label,
+            activity,
             move |worker| {
                 let (mut successes, mut failures) = (Vec::new(), Vec::new());
                 for (root, path, command) in commands {
@@ -1178,7 +1207,7 @@ impl<W: Write + 'static> Workspace<W> {
                 (successes, failures, worker.cancelled())
             },
             move |app, (successes, failures, cancelled)| {
-                if operation == "update" {
+                if updating {
                     app.incoming_diff = None;
                     for (root, path) in &successes {
                         if let Some(repo) = app.repositories.get_mut(root) {
@@ -1187,29 +1216,40 @@ impl<W: Write + 'static> Workspace<W> {
                     }
                 }
                 app.refresh(true);
-                app.batch_summary(&operation, total, successes.len(), failures, cancelled)
+                let succeeded = successes.len();
+                let summary = match (succeeded, total) {
+                    (0, _) => failed.to_owned(),
+                    (1, 1) => single.to_owned(),
+                    _ => {
+                        let count = if succeeded == total {
+                            succeeded.to_string()
+                        } else {
+                            format!("{succeeded}/{total}")
+                        };
+                        format!(
+                            "{completed} {count} {}",
+                            app.tr("working copies", "个工作副本")
+                        )
+                    }
+                };
+                app.batch_summary(summary, succeeded, failures, cancelled)
             },
         )
     }
 
     pub(super) fn batch_summary(
         &mut self,
-        operation: &str,
-        total: usize,
+        summary: String,
         succeeded: usize,
         failures: Vec<(PathBuf, String)>,
         cancelled: bool,
     ) -> Result<(), String> {
         if failures.is_empty() {
             if !cancelled || succeeded > 0 {
-                self.notice(&format!("SVN {operation} · {succeeded}/{total}"), false);
+                self.notice(&summary, false);
             }
             return Ok(());
         }
-        let summary = format!(
-            "SVN {operation} · {succeeded}/{total} {}",
-            self.tr("succeeded", "成功")
-        );
         let details: Vec<_> = failures
             .iter()
             .map(|(path, error)| format!("{}: {}", path.display(), error.trim()))
@@ -1235,12 +1275,13 @@ impl<W: Write + 'static> Workspace<W> {
         } else {
             list
         };
-        Err(format!(
-            "{summary} · {} ({}): {list} · {}",
-            self.tr("failed", "失败"),
-            failures.len(),
-            self.tr("See SVN Output", "详见 SVN 输出")
-        ))
+        let details = match (self.chinese, succeeded > 0) {
+            (true, true) => format!("{summary}。未完成：{list}。详见 SVN 输出。"),
+            (true, false) => format!("{summary}：{list}。详见 SVN 输出。"),
+            (false, true) => format!("{summary}. Failed: {list}. See SVN Output for details."),
+            (false, false) => format!("{summary}: {list}. See SVN Output for details."),
+        };
+        Err(details)
     }
 
     fn file_action(&mut self, action: &str, path: &Path) -> Result<(), String> {
@@ -1292,9 +1333,13 @@ impl<W: Write + 'static> Workspace<W> {
             "ignore" => return self.ignore_path(&root, path),
             _ => return Ok(()),
         };
-        let result = self.run(Some(&root), &command);
+        let result = self.run(Some(&root), &command).map(|_| ());
         self.refresh(false);
-        result.map(|_| ())
+        if action == "revert" {
+            self.report_revert(result)
+        } else {
+            result
+        }
     }
 
     fn diff(&mut self, path: &Path) -> Result<(), String> {

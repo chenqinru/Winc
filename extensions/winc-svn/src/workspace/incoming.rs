@@ -33,6 +33,7 @@ impl<W: Write + 'static> Workspace<W> {
             },
             move |app, (updates, failures, cancelled)| {
                 let succeeded = updates.len();
+                let mut pending = 0;
                 app.incoming_diff = None;
                 for (root, changes) in updates {
                     let incoming = changes
@@ -50,15 +51,42 @@ impl<W: Write + 'static> Workspace<W> {
                         .filter(|(path, _)| {
                             path.starts_with(&root) && app.owner(path) == Some(root.as_path())
                         })
-                        .collect();
+                        .collect::<BTreeMap<_, _>>();
                     if let Some(repo) = app.repositories.get_mut(&root) {
+                        pending += incoming.len();
                         repo.incoming = incoming;
                     }
                 }
                 app.render_status();
-                app.batch_summary("status -u", total, succeeded, failures, cancelled)
+                let summary = app.incoming_summary(succeeded, total, pending);
+                app.batch_summary(summary, succeeded, failures, cancelled)
             },
         )
+    }
+
+    fn incoming_summary(&self, checked: usize, total: usize, pending: usize) -> String {
+        if checked == 0 {
+            self.tr("Couldn't check for incoming changes", "未能检查远端更新")
+                .into()
+        } else if pending > 0 {
+            match (self.chinese, pending) {
+                (true, _) => format!("发现 {pending} 处远端更新"),
+                (false, 1) => "Found 1 incoming change".into(),
+                (false, _) => format!("Found {pending} incoming changes"),
+            }
+        } else if checked < total {
+            self.tr(
+                "No incoming changes in the repositories checked",
+                "已检查的仓库没有待更新项",
+            )
+            .into()
+        } else if checked == 1 {
+            self.tr("Up to date", "已是最新").into()
+        } else if self.chinese {
+            format!("{checked} 个仓库均已是最新")
+        } else {
+            format!("All {checked} repositories are up to date")
+        }
     }
 
     pub(super) fn show_incoming_diff(
@@ -165,4 +193,46 @@ fn fetch_head<W>(worker: &mut jobs::Worker<W>, root: &Path, path: &Path) -> Resu
         &args(&["cat", "-r", "HEAD"], [format!("{source}@HEAD")]),
     )?;
     output.text().map(str::to_owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn incoming_notifications_describe_only_what_was_checked() {
+        let (_, input) = std::sync::mpsc::channel();
+        let mut app = Workspace::new(Client::new(Vec::new(), input));
+        for (checked, total, pending, english, chinese) in [
+            (1, 1, 0, "Up to date", "已是最新"),
+            (
+                2,
+                2,
+                0,
+                "All 2 repositories are up to date",
+                "2 个仓库均已是最新",
+            ),
+            (1, 1, 1, "Found 1 incoming change", "发现 1 处远端更新"),
+            (2, 2, 3, "Found 3 incoming changes", "发现 3 处远端更新"),
+            (
+                1,
+                2,
+                0,
+                "No incoming changes in the repositories checked",
+                "已检查的仓库没有待更新项",
+            ),
+            (
+                0,
+                2,
+                0,
+                "Couldn't check for incoming changes",
+                "未能检查远端更新",
+            ),
+        ] {
+            app.chinese = false;
+            assert_eq!(app.incoming_summary(checked, total, pending), english);
+            app.chinese = true;
+            assert_eq!(app.incoming_summary(checked, total, pending), chinese);
+        }
+    }
 }

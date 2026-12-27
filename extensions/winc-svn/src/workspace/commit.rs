@@ -89,11 +89,7 @@ impl<W: Write + 'static> Workspace<W> {
                                 commit_repository(worker, &root, &selected, &changes, &written)
                             {
                                 if !worker.cancelled() {
-                                    result.error = Some(format!(
-                                        "SVN commit {}/{total} · {} · {error}",
-                                        result.count,
-                                        root.display()
-                                    ));
+                                    result.error = Some(format!("{}: {error}", root.display()));
                                 }
                                 break;
                             }
@@ -161,12 +157,38 @@ impl<W: Write + 'static> Workspace<W> {
             return Err(self.conflict_message(&result.conflicts));
         }
         if let Some(error) = result.error {
-            return Err(error);
+            let failure = self.tr(
+                "Couldn't finish the SVN commit. See SVN Output for details.",
+                "SVN 提交未完成，详见 SVN 输出。",
+            );
+            let summary = if result.count == 0 {
+                failure.to_owned()
+            } else {
+                let committed = self.commit_summary(result.count, total);
+                if self.chinese {
+                    format!("{committed}。{failure}")
+                } else {
+                    format!("{committed}. {failure}")
+                }
+            };
+            self.runner.record(format!("{summary}\n{error}"));
+            return Err(summary);
         }
         if !result.cancelled || result.count > 0 {
-            self.notice(&format!("SVN commit · {}/{total}", result.count), false);
+            self.notice(&self.commit_summary(result.count, total), false);
         }
         Ok(())
+    }
+
+    fn commit_summary(&self, count: usize, total: usize) -> String {
+        match (self.chinese, count == total, count) {
+            (true, true, 1) => "SVN 已提交".into(),
+            (false, true, 1) => "Committed to SVN".into(),
+            (true, true, _) => format!("已提交 {count} 个仓库"),
+            (false, true, _) => format!("Committed {count} repositories"),
+            (true, false, _) => format!("已提交 {count}/{total} 个仓库"),
+            (false, false, _) => format!("Committed {count}/{total} repositories"),
+        }
     }
 }
 
@@ -247,4 +269,25 @@ fn commit_repository<W>(
         ),
     )?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_notifications_distinguish_single_multi_and_partial_success() {
+        let (_, input) = std::sync::mpsc::channel();
+        let mut app = Workspace::new(Client::new(Vec::new(), input));
+        for (count, total, english, chinese) in [
+            (1, 1, "Committed to SVN", "SVN 已提交"),
+            (2, 2, "Committed 2 repositories", "已提交 2 个仓库"),
+            (1, 2, "Committed 1/2 repositories", "已提交 1/2 个仓库"),
+        ] {
+            app.chinese = false;
+            assert_eq!(app.commit_summary(count, total), english);
+            app.chinese = true;
+            assert_eq!(app.commit_summary(count, total), chinese);
+        }
+    }
 }

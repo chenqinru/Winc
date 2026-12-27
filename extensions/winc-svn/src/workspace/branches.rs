@@ -404,7 +404,7 @@ impl<W: Write + 'static> Workspace<W> {
                     return Ok(());
                 }
                 result?;
-                app.notice(app.tr("SVN switch completed", "SVN 切换完成"), false);
+                app.notice(app.tr("Working copy switched", "工作副本已切换"), false);
                 app.refresh_switched_history(&root)
             },
         )
@@ -601,8 +601,8 @@ impl<W: Write + 'static> Workspace<W> {
                 }
                 app.notice(
                     app.tr(
-                        "SVN merge completed. Review the working copy before committing.",
-                        "SVN 合并完成，请在提交前检查工作副本。",
+                        "Changes merged. Review the working copy before committing.",
+                        "已合并改动，请在提交前检查工作副本。",
                     ),
                     false,
                 );
