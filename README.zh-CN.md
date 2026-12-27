@@ -8,6 +8,8 @@
   更轻、更快、更顺手的桌面编辑器。
 </p>
 
+> **分支说明**：本仓库基于 [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc) 二次开发，内置完整 Subversion（SVN）版本控制支持并保持最小宿主改动。详见 [extensions/winc-svn/README.md](./extensions/winc-svn/README.md)。
+
 <p align="center">
   <a href="./README.md">English</a> | 简体中文
 </p>

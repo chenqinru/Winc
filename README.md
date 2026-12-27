@@ -8,6 +8,8 @@
   A lighter, faster, more comfortable desktop editor.
 </p>
 
+> **Fork Notice**: This fork of [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc) adds built-in Subversion (SVN) support with minimal host changes. See [extensions/winc-svn/README.md](./extensions/winc-svn/README.md) for SVN features, requirements, and upstream sync notes.
+
 <p align="center">
   English | <a href="./README.zh-CN.md">简体中文</a>
 </p>

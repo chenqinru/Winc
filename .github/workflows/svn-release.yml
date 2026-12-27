@@ -1,0 +1,426 @@
+name: SVN Fork Release
+
+# Standalone 3-platform release workflow for this SVN-enabled fork.
+# Kept separate from upstream `.github/workflows/release*.yml` so upstream syncs stay conflict-free.
+# Requires no signing secrets or update keys; in-app auto-updates remain disabled by default.
+on:
+  push:
+    tags:
+      - "v*-svn*"
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: "Platforms to build on branch dry-run; tag builds always include all three platforms"
+        type: choice
+        options: [all, macos, windows, linux]
+        default: all
+      include_arm64_linux_windows:
+        description: "Also build Linux arm64 and Windows arm64 (requires arm64 runners)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: svn-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Prepare build matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      extra-arches: ${{ steps.matrix.outputs.extra_arches }}
+    steps:
+      - id: matrix
+        env:
+          INCLUDE_ARM64: ${{ inputs.include_arm64_linux_windows || false }}
+        run: |
+          if [[ "$INCLUDE_ARM64" == "true" ]]; then
+            echo 'extra_arches=["x64","arm64"]' >> "$GITHUB_OUTPUT"
+          else
+            echo 'extra_arches=["x64"]' >> "$GITHUB_OUTPUT"
+          fi
+
+  remote-servers:
+    name: Remote servers (Linux & macOS)
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/build-setup
+        with:
+          target: aarch64-apple-darwin
+          source-sha: ${{ github.sha }}
+      - name: Compile remote servers
+        run: cargo xtask server
+      - name: Verify remote servers
+        run: |
+          for binary in target/remote-server/winc-server-Linux-x86_64 target/remote-server/winc-server-Linux-aarch64; do
+            file -b "$binary" | grep -q '^ELF 64-bit'
+          done
+          darwin=target/remote-server/winc-server-Darwin
+          file -b "$darwin-arm64" | grep -q 'Mach-O 64-bit executable arm64'
+          file -b "$darwin-x86_64" | grep -q 'Mach-O 64-bit executable x86_64'
+          "$darwin-arm64" </dev/null
+      - uses: actions/upload-artifact@v7
+        with:
+          name: svn-remote-servers
+          path: target/remote-server/winc-server-*
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  windows-servers:
+    name: Remote servers (Windows)
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/build-setup
+        with:
+          target: x86_64-pc-windows-msvc
+          source-sha: ${{ github.sha }}
+      - name: Compile Windows remote servers
+        run: cargo xtask server windows
+      - name: Verify Windows remote servers
+        run: |
+          for binary in target/remote-server/winc-server-Windows-x86_64 target/remote-server/winc-server-Windows-aarch64; do
+            [ "$(head -c 2 "$binary")" = MZ ]
+          done
+          cp target/remote-server/winc-server-Windows-x86_64 "$RUNNER_TEMP/winc-server.exe"
+          "$RUNNER_TEMP/winc-server.exe" </dev/null
+      - uses: actions/upload-artifact@v7
+        with:
+          name: svn-remote-servers-windows
+          path: target/remote-server/winc-server-*
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  macos:
+    name: macOS (${{ matrix.arch }})
+    needs: [remote-servers, windows-servers]
+    if: >-
+      github.ref_type == 'tag' || inputs.targets == ''
+      || inputs.targets == 'all' || inputs.targets == 'macos'
+    runs-on: macos-26
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [arm64, x64]
+    env:
+      CARGO_INCREMENTAL: 0
+      SIGNING_MODE: adhoc
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/build-setup
+        with:
+          target: ${{ env.TARGET }}
+          source-sha: ${{ github.sha }}
+      - name: Download remote servers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: svn-remote-servers*
+          merge-multiple: true
+          path: target/remote-server
+      - name: Record remote servers
+        run: node release/common/servers.mjs manifest --dir target/remote-server
+      - name: Compile Winc
+        run: |
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          cargo xtask icons "target/$TARGET/release/bundle/icons"
+      - name: Bundle app with SVN plugin (ad-hoc signed)
+        run: bash release/macos/package.sh app "$TARGET"
+      - name: Verify bundled SVN plugin
+        run: |
+          plugin_dir="target/$TARGET/release/bundle/macos/winc.app/Contents/Resources/plugins/winc.svn"
+          test -x "$plugin_dir/winc-svn"
+          test -f "$plugin_dir/manifest.json"
+          if [[ "$ARCH" == "arm64" ]]; then
+            "target/$TARGET/release/winc" plugin check "$plugin_dir"
+          fi
+      - name: Create DMG
+        run: bash release/macos/package.sh dmg "$TARGET"
+      - name: Verify DMG
+        run: bash release/macos/package.sh verify "$TARGET"
+      - name: Stage macOS release assets
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          cp "target/$TARGET/release/bundle/dmg/"*.dmg "$RUNNER_TEMP/release-assets/"
+          ls -lh "$RUNNER_TEMP/release-assets"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: svn-release-assets-macos-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-assets
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  windows:
+    name: Windows (${{ matrix.arch }})
+    needs: [prepare, remote-servers, windows-servers]
+    if: >-
+      github.ref_type == 'tag' || inputs.targets == ''
+      || inputs.targets == 'all' || inputs.targets == 'windows'
+    runs-on: ${{ matrix.arch == 'arm64' && 'windows-11-arm' || 'windows-2022' }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJson(needs.prepare.outputs.extra-arches) }}
+    env:
+      CARGO_INCREMENTAL: 0
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/build-setup
+        with:
+          target: ${{ env.TARGET }}
+          source-sha: ${{ github.sha }}
+      - name: Write unsigned build config
+        run: |
+          node --input-type=module -e '
+            import { writeFileSync } from "node:fs";
+            import { msiVersion, version } from "./release/common/config.mjs";
+            const v = version();
+            writeFileSync(
+              `${process.env.RUNNER_TEMP}/build-config.json`,
+              `${JSON.stringify({ version: v, msiVersion: msiVersion(v) })}\n`,
+            );
+          '
+      - name: Download remote servers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: svn-remote-servers*
+          merge-multiple: true
+          path: target/remote-server
+      - name: Record remote servers
+        run: node release/common/servers.mjs manifest --dir target/remote-server
+      - name: Compile Winc
+        run: |
+          cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          cargo xtask icons "target/$TARGET/release/bundle/icons"
+      - name: Fetch console host
+        shell: pwsh
+        run: ./release/windows/conpty.ps1 -Destination "target/$env:TARGET/release" -Target $env:TARGET
+      - name: Install NSIS and WiX
+        shell: pwsh
+        run: |
+          choco install nsis --version=3.11 --allow-downgrade --yes --no-progress
+          choco install wixtoolset --version=3.14.1 --allow-downgrade --yes --no-progress
+      - name: Bundle NSIS and MSI installers
+        shell: pwsh
+        run: ./release/windows/package.ps1 -Phase installers -Target $env:TARGET
+      - name: Package portable archive
+        shell: pwsh
+        run: ./release/windows/package.ps1 -Phase portable -Target $env:TARGET
+      - name: Verify bundled SVN plugin
+        shell: pwsh
+        run: |
+          $pluginDir = "target/$env:TARGET/release/bundle/stage/bundled-plugins/winc.svn"
+          if (-not (Test-Path "$pluginDir/winc-svn.exe")) { throw "missing winc-svn.exe" }
+          if (-not (Test-Path "$pluginDir/manifest.json")) { throw "missing manifest.json" }
+          & "target/$env:TARGET/release/winc.exe" plugin check $pluginDir
+          if ($LASTEXITCODE -ne 0) { throw "winc plugin check failed with $LASTEXITCODE" }
+      - name: Verify installers and portable package
+        shell: pwsh
+        run: ./release/windows/verify.ps1 -Target $env:TARGET
+      - name: Stage Windows release assets
+        run: |
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          cp "target/$TARGET/release/bundle/nsis/"*-setup.exe "$RUNNER_TEMP/release-assets/"
+          cp "target/$TARGET/release/bundle/msi/"*.msi "$RUNNER_TEMP/release-assets/"
+          cp "target/$TARGET/release/bundle/portable/"*-portable.zip "$RUNNER_TEMP/release-assets/"
+          ls -lh "$RUNNER_TEMP/release-assets"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: svn-release-assets-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-assets
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  linux:
+    name: Linux (${{ matrix.arch }})
+    needs: [prepare, remote-servers, windows-servers]
+    if: >-
+      github.ref_type == 'tag' || inputs.targets == ''
+      || inputs.targets == 'all' || inputs.targets == 'linux'
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: ${{ fromJson(needs.prepare.outputs.extra-arches) }}
+    env:
+      CARGO_INCREMENTAL: 0
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - uses: ./.github/actions/build-setup
+        with:
+          target: ${{ env.TARGET }}
+          source-sha: ${{ github.sha }}
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev desktop-file-utils squashfs-tools patchelf
+      - name: Download remote servers
+        uses: actions/download-artifact@v8
+        with:
+          pattern: svn-remote-servers*
+          merge-multiple: true
+          path: target/remote-server
+      - name: Record remote servers
+        run: node release/common/servers.mjs manifest --dir target/remote-server
+      - name: Compile Winc and SVN plugin (glibc baseline)
+        run: |
+          bash release/linux/baseline.sh cargo build --release --locked --target "$TARGET" -p winc -p winc-pty
+          bash release/linux/baseline.sh bash extensions/winc-svn/scripts/build.sh "$TARGET" "target/$TARGET/release/bundle/bundled-plugins/winc.svn"
+          bash release/linux/baseline.sh cargo xtask icons "target/$TARGET/release/bundle/icons"
+      - name: Verify glibc baseline and SVN plugin
+        run: |
+          bash release/linux/verify-baseline.sh \
+            "target/$TARGET/release/winc" \
+            "target/$TARGET/release/winc-pty" \
+            "target/$TARGET/release/bundle/bundled-plugins/winc.svn/winc-svn"
+          "target/$TARGET/release/winc" plugin check "target/$TARGET/release/bundle/bundled-plugins/winc.svn"
+      - name: Bundle and verify Arch package
+        run: bash release/linux/arch/package.sh "$TARGET"
+      - name: Bundle and verify RPM package
+        run: bash release/linux/rpm/package.sh "$TARGET"
+      - name: Prepare AppImage packaging tools
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node release/linux/download-tools.mjs
+      - name: Bundle deb and AppImage
+        env:
+          LINUXDEPLOY_DEBUG_LOG: ${{ runner.temp }}/linuxdeploy.log
+        run: bash release/linux/package.sh "$TARGET"
+      - name: Show linuxdeploy log
+        if: always()
+        run: cat "$RUNNER_TEMP/linuxdeploy.log" 2>/dev/null || echo "(no linuxdeploy log)"
+      - name: Verify AppImage and deb
+        run: |
+          shopt -s nullglob
+          images=(target/"$TARGET"/release/bundle/appimage/*.AppImage)
+          ((${#images[@]} == 1)) || { echo "::error::expected one AppImage"; exit 1; }
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "$workdir"' EXIT
+          (cd "$workdir" && "$GITHUB_WORKSPACE/${images[0]}" --appimage-extract >/dev/null 2>&1)
+          test -x "$workdir/squashfs-root/usr/bin/bundled-plugins/winc.svn/winc-svn"
+          test -f "$workdir/squashfs-root/usr/bin/bundled-plugins/winc.svn/manifest.json"
+          dpkg-deb --contents target/"$TARGET"/release/bundle/deb/*.deb | tee "$RUNNER_TEMP/deb-contents"
+          grep -q ./usr/bin/winc "$RUNNER_TEMP/deb-contents"
+          grep -q ./usr/bin/bundled-plugins/winc.svn/winc-svn "$RUNNER_TEMP/deb-contents"
+      - name: Stage Linux release assets
+        run: |
+          shopt -s nullglob
+          mkdir -p "$RUNNER_TEMP/release-assets"
+          cp "target/$TARGET/release/bundle/appimage/"*.AppImage "$RUNNER_TEMP/release-assets/"
+          cp "target/$TARGET/release/bundle/deb/"*.deb "$RUNNER_TEMP/release-assets/"
+          cp "target/$TARGET/release/bundle/rpm/"*.rpm "$RUNNER_TEMP/release-assets/"
+          arch_pkgs=("target/$TARGET/release/bundle/arch/"*.pkg.tar.zst)
+          if ((${#arch_pkgs[@]} > 0)); then
+            cp "${arch_pkgs[@]}" "$RUNNER_TEMP/release-assets/"
+          fi
+          ls -lh "$RUNNER_TEMP/release-assets"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: svn-release-assets-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/release-assets
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    name: Publish GitHub Release
+    needs: [macos, windows, linux]
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+      - name: Download build assets
+        uses: actions/download-artifact@v8
+        with:
+          pattern: svn-release-assets-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256SUMS
+        run: |
+          cd release-assets
+          LC_ALL=C sha256sum * | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          base_version="$(cat VERSION | tr -d '[:space:]')"
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes_file" <<EOF
+          Winc \`${base_version}\` with built-in Subversion (SVN) support (\`${TAG}\`).
+
+          ### Notes
+          - Requires local **Subversion 1.10+** (\`svn\` in \`PATH\` or configured in SVN plugin settings).
+          - In-app auto-updater is disabled in this fork so upstream official builds do not overwrite SVN support.
+          - **macOS (ad-hoc signed, not notarized)**: after dragging \`Winc.app\` to \`/Applications\`, run:
+            \`\`\`sh
+            xattr -dr com.apple.quarantine /Applications/Winc.app
+            \`\`\`
+
+          See [extensions/winc-svn/README.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/extensions/winc-svn/README.md) for full details.
+          EOF
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber
+            gh release edit "$TAG" --notes-file "$notes_file"
+          else
+            extra_args=()
+            if [[ "$TAG" == *-alpha* || "$TAG" == *-beta* || "$TAG" == *-rc* || "$TAG" == *-nightly* ]]; then
+              extra_args+=(--prerelease)
+            fi
+            gh release create "$TAG" release-assets/* \
+              --title "Winc ${TAG}" \
+              --notes-file "$notes_file" \
+              "${extra_args[@]}"
+          fi

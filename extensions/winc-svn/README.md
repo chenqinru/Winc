@@ -1,8 +1,30 @@
-# Winc SVN 上游同步与二开维护说明
+# Winc SVN 内置插件与二开维护说明
 
-SVN 实现位于独立 Cargo 项目 `extensions/winc-svn`。它通过 Content-Length JSON-RPC 与 Winc 交换消息，并调用本机 Subversion 1.10 或更新版本。应用包包含插件进程和资源。SVN CLI 可从系统 PATH 查找，也可在插件设置中填绝对路径。macOS 额外查找常见的 Homebrew 和 MacPorts 安装目录。
+本仓库基于 [DEEIX-AI/Winc](https://github.com/DEEIX-AI/Winc) 维护，内置独立实现的 Subversion（SVN）版本控制插件 `extensions/winc-svn`。插件采用独立 Rust 项目（不改动根 `Cargo.toml` / `Cargo.lock`），通过 Content-Length JSON-RPC 与宿主通信，并调用本机 `svn` 命令行工具。
 
-## 本地验证
+## 功能概览
+
+- **多仓库与 Git 并存**：自动识别工作区中的单个或多个 SVN 工作副本，支持与 Git 仓库同窗共处、手动添加/移除工作副本、独立管理外链（`svn:externals`）及检出新工作副本。
+- **变更列表与提交**：
+  - 侧栏状态徽标、按仓库与变更列表（changelist）分组、勾选部分文件提交、支持平铺与目录树视图切换及一键全部折叠/展开。
+  - 支持 `⌘↩` / `Ctrl+Enter` 快捷键提交，以及复用 Winc AI 模型与密钥设置的 **AI 生成提交说明**。
+  - 支持 `svn update`、检查远端更新（`svn status -u`）、清理（`svn cleanup`）、还原、删除、忽略规则编辑（`svn:ignore`）与文件对比。
+- **日志审查与快速查找**：
+  - 底部停靠面板（SVN 日志）支持筛选作者/版本号/关键字、多选修订（`Shift` / `⌘` / `Ctrl`）聚合查看变更文件，并可一键移至编辑区标签页或移回底栏。
+  - 变更文件详情支持 JetBrains 风格快速键入查找与高亮。
+- **原生冲突合并**：文本冲突接入 Winc 原生三窗格合并编辑器，「完成合并」后自动保存结果并执行 `svn resolved`；树冲突支持常见传入编辑/删除处理或手动调整后标记已解决。
+- **状态栏与认证**：状态栏显示当前活动文件所属 SVN 仓库的分支/修订号、本地改动与远端更新摘要；HTTPS 仓库支持证书信任确认与 SVN 本地凭据缓存。
+
+## 环境要求与安装提示
+
+- 本机需安装 **Subversion 1.10 或更新版本**。插件默认从系统 `PATH` 查找 `svn`，也可在插件设置中指定绝对路径；macOS 会额外查找常见 Homebrew 与 MacPorts 安装目录。
+- 本分支的预构建安装包**不启用官方自动更新通道**（未注入 `WINC_UPDATE_CHANNELS` / `WINC_UPDATE_PUBLIC_KEY`），避免被上游官方包覆盖；更新请从本仓库 Releases 下载。
+- **macOS 首次启动**：预构建 `.dmg` 使用 ad-hoc 签名、未经 Apple 公证，如系统提示“已损坏”或无法验证开发者，可在拖入 `/Applications` 后执行：
+  ```sh
+  xattr -dr com.apple.quarantine /Applications/Winc.app
+  ```
+
+## 本地构建与验证
 
 ```sh
 cargo test --locked --manifest-path extensions/winc-svn/Cargo.toml
@@ -10,9 +32,12 @@ cargo test --locked -p winc-editor --lib
 cargo test --locked -p winc-app --lib
 ```
 
-真实仓库测试使用系统 `svn`、`svnadmin` 和 `svnserve`，用临时目录和回环端口。Windows 打包时，PowerShell 脚本把清单入口改为 `winc-svn.exe`。macOS 应用包从 `Contents/Resources/plugins` 加载。Linux 和 Windows 从可执行文件旁的 `bundled-plugins` 加载。Linux 发布流程在既有 glibc 基线容器里构建插件，再将相同产物放入 deb、AppImage、RPM 和 Arch 包。
+真实仓库测试使用系统 `svn`、`svnadmin` 和 `svnserve`，在临时目录和回环端口运行。各平台内置插件打包位置如下：
 
-开发时可先构建 Winc，再把插件布置到调试版可执行文件旁。安装目录可用 Winc CLI 校验。
+- **macOS**：`winc.app/Contents/Resources/plugins/winc.svn`
+- **Windows / Linux**：可执行文件同级目录 `bundled-plugins/winc.svn`（Windows 打包脚本自动将清单入口切换为 `winc-svn.exe`；Linux 发布流程在官方 glibc 基线容器内构建并打包到 deb、AppImage、RPM 和 Arch 包）
+
+本地开发调试与插件清单校验：
 
 ```sh
 cargo build --locked -p winc
@@ -20,19 +45,30 @@ bash extensions/winc-svn/scripts/build.sh aarch64-apple-darwin target/debug/bund
 target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 ```
 
+## 三端自动构建与发布
+
+独立工作流位于 [.github/workflows/svn-release.yml](../../.github/workflows/svn-release.yml)（未修改官方 `release*.yml`，保持与上游零冲突），无需配置任何签名密钥即可在 GitHub Actions 上自动构建 macOS（arm64 / x64）、Windows（x64，可选 arm64）和 Linux（x64，可选 arm64）安装包：
+
+- **打标签自动发布 Release**：推送形如 `v0.3.1030-svn.1` 的标签（匹配 `v*-svn*`）即可自动构建并创建 GitHub Release 与 `SHA256SUMS.txt`：
+  ```sh
+  git tag v0.3.1030-svn.1
+  git push origin v0.3.1030-svn.1
+  ```
+- **手动触发试构建**：在 GitHub Actions 中手动运行 `SVN Fork Release` 工作流，可按需选择构建平台与是否包含 Linux/Windows arm64 架构；分支触发仅上传构建产物（Artifacts），不创建 Release。
+
 ## 同步上游
 
-更新上游前保留 `extensions/winc-svn`，按下面的入口重放宿主补丁。先核对根 Cargo 文件的自定义差异，再运行上面的测试。
+已配置 `upstream` 指向官方仓库时，可用 `git fetch upstream` 拉取上游更新；更新前保留 `extensions/winc-svn`，核对根 `Cargo.toml` / `Cargo.lock` 保持零差异，按以下入口核对或重放宿主补丁后运行全部测试：
 
 | 补丁 | 同步位置 |
 | --- | --- |
 | P1 内置加载和授权 | 插件目录、目录枚举、贡献收集、进程激活和插件设置 |
 | P2 文件监听 | `workspace/watch.rs` 的事件筛选 |
 | P3 原生合并 | Code Plugin 的 `winc/openMerge` 与 `winc/mergeResolved`，以及 `app/git/merge/external.rs` 的外部合并入口 |
-| P4 页面显隐和导航 | 侧栏的 `winc/setPageVisible`，通过 `winc/runCommand` 打开插件自己的停靠页面 |
-| P5 树控件 | 协议节点、树行布局、鼠标与键盘事件、原生菜单 |
-| P6 应用打包 | macOS 应用包、Windows 便携包和两个安装器、Linux 发布工作流及安装包 |
+| P4 页面显隐、徽标与导航 | 侧栏 `winc/setPageVisible` / `winc/setBadge`、状态栏图标与活动编辑器事件、编辑区/停靠页互转、切项目关闭停靠页 |
+| P5 树控件与快捷交互 | 协议节点、树行布局、快速键入查找与高亮、`winc/submit` 提交快捷键、鼠标与键盘事件、原生菜单、AI 提交说明协议 |
+| P6 应用打包 | macOS 应用包、Windows 便携包和两个安装器（NSIS / WiX）、Linux 发布工作流及安装包 |
 
-上线前在各系统打开含两个 SVN 工作副本和一个 Git 仓库的工作区，检查内置启动、侧栏显隐、外部更新、中文路径、提交和历史。对 HTTPS SVN 测试证书确认和 SVN 自身缓存，对文本冲突检查「完成合并」保存结果并清除 SVN 冲突状态。目录结构冲突可保留当前结构或标记已解决。常见的更新冲突支持采用传入的删除或编辑，其他结构变动由用户先调整实际文件再标记已解决。
+上线前建议在各系统打开含两个 SVN 工作副本和一个 Git 仓库的工作区，检查内置启动、侧栏显隐、外部更新、中文路径、提交、AI 生成提交说明和历史日志。对 HTTPS SVN 测试证书确认和 SVN 自身缓存，对文本冲突检查「完成合并」保存结果并清除 SVN 冲突状态。目录结构冲突可保留当前结构或标记已解决；常见的更新冲突支持采用传入的删除或编辑，其他结构变动由用户先调整实际文件再标记已解决。
 
-本次用上游 `dev` 的 `cd67936` 在临时检出中演练应用补丁。上游在 `hidden.rs` 补充了插件市场封禁判断，与 P1 的上下文重叠。演练保留了上游判断，并在其前面接入安装目录内置插件的授权分支。其他已跟踪文件的补丁可直接应用，根 Cargo 文件无需改动。
+历史演练记录：曾用上游 `dev` 的 `cd67936` 在临时检出中演练应用补丁，上游在 `hidden.rs` 补充了插件市场封禁判断并与 P1 上下文重叠，合并时保留上游判断并在其前面接入安装目录内置插件的授权分支；其他已跟踪文件的补丁可直接应用，根 Cargo 文件无需改动。
