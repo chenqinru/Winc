@@ -1,0 +1,19 @@
+[package]
+name = "winc-svn"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+publish = false
+
+[workspace]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde_json = "1"
+roxmltree = "0.21"
+globset = "0.4"
+similar = "2.7"
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

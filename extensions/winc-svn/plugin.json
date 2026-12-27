@@ -1,0 +1,190 @@
+{
+  "manifestVersion": 1,
+  "type": "code",
+  "id": "winc.svn",
+  "name": "SVN",
+  "description": "%description%",
+  "version": "0.1.0",
+  "winc": ">=0.3.1030",
+  "permissions": [
+    {
+      "kind": "file",
+      "scope": "all"
+    },
+    {
+      "kind": "process",
+      "command": "${plugin:dir}/winc-svn"
+    },
+    "commands"
+  ],
+  "main": {
+    "command": "${plugin:dir}/winc-svn",
+    "documents": [
+      "*"
+    ]
+  },
+  "contributes": {
+    "settings": [
+      {
+        "key": "alwaysVisible",
+        "type": "boolean",
+        "title": "%alwaysVisible%",
+        "default": false
+      },
+      {
+        "key": "svnPath",
+        "type": "string",
+        "title": "%svnPath%",
+        "default": ""
+      },
+      {
+        "key": "ignoredRepositories",
+        "type": "string",
+        "title": "%ignoredRepositories%",
+        "default": ""
+      }
+    ],
+    "pages": [
+      {
+        "id": "changes",
+        "title": "SVN",
+        "where": "sidebar",
+        "icon": "icons/svn.svg"
+      },
+      {
+        "id": "output",
+        "title": "%output%",
+        "where": "dock",
+        "icon": "winc:terminal"
+      },
+      {
+        "id": "history",
+        "title": "%history%",
+        "where": "dock",
+        "icon": "winc:history"
+      }
+    ],
+    "menus": [
+      {
+        "command": "main:winc.svn.checkout",
+        "where": [
+          "project"
+        ],
+        "title": "%checkout%"
+      },
+      {
+        "command": "main:winc.svn.add-repo",
+        "where": [
+          "project"
+        ],
+        "title": "%addRepo%"
+      },
+      {
+        "command": "main:winc.svn.history",
+        "where": [
+          "project"
+        ],
+        "title": "%history%",
+        "when": {
+          "remote": false
+        }
+      },
+      {
+        "command": "main:winc.svn.file-history",
+        "where": [
+          "file"
+        ],
+        "title": "%fileHistory%",
+        "when": {
+          "remote": false
+        }
+      },
+      {
+        "command": "main:winc.svn.file-history",
+        "where": [
+          "editor"
+        ],
+        "title": "%fileHistory%",
+        "when": {
+          "remote": false
+        }
+      },
+      {
+        "command": "main:winc.svn.blame",
+        "where": [
+          "file",
+          "editor"
+        ],
+        "title": "%blame%",
+        "when": {
+          "remote": false
+        }
+      },
+      {
+        "command": "main:winc.svn.merge",
+        "where": [
+          "editor"
+        ],
+        "title": "%merge%",
+        "when": {
+          "remote": false
+        }
+      },
+      {
+        "command": "main:winc.svn.diff",
+        "where": [
+          "file"
+        ],
+        "title": "%baseDiff%",
+        "icon": "winc:diff",
+        "when": {
+          "remote": false
+        }
+      },
+      {
+        "command": "main:winc.svn.revert",
+        "where": [
+          "file"
+        ],
+        "title": "%revert%",
+        "icon": "winc:refresh",
+        "when": {
+          "remote": false
+        }
+      },
+      {
+        "command": "main:winc.svn.folder-update",
+        "where": [
+          "folder"
+        ],
+        "title": "%update%",
+        "icon": "winc:sync",
+        "when": {
+          "remote": false
+        }
+      },
+      {
+        "command": "main:winc.svn.folder-cleanup",
+        "where": [
+          "folder"
+        ],
+        "title": "%cleanup%",
+        "icon": "winc:clean",
+        "when": {
+          "remote": false
+        }
+      },
+      {
+        "command": "main:winc.svn.folder-history",
+        "where": [
+          "folder"
+        ],
+        "title": "%history%",
+        "icon": "winc:history",
+        "when": {
+          "remote": false
+        }
+      }
+    ]
+  }
+}

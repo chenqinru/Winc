@@ -1,0 +1,18 @@
+{
+  "description": "Manage Subversion working copies",
+  "alwaysVisible": "Always show the SVN sidebar",
+  "empty": "No SVN working copies",
+  "svnPath": "SVN executable path",
+  "ignoredRepositories": "Ignored SVN repository globs (one per line)",
+  "output": "SVN Output",
+  "checkout": "SVN Checkout",
+  "addRepo": "Add SVN working copy",
+  "history": "SVN Log",
+  "fileHistory": "SVN File History",
+  "blame": "Toggle SVN Blame",
+  "merge": "Resolve SVN Conflict",
+  "baseDiff": "SVN Compare with BASE",
+  "revert": "SVN Revert",
+  "update": "SVN Update",
+  "cleanup": "SVN Cleanup"
+}

@@ -1,0 +1,657 @@
+use super::{ui::icon_button, *};
+use std::time::SystemTime;
+
+#[derive(Default)]
+pub(super) struct BranchCache {
+    stamp: Option<SystemTime>,
+    info: Option<xml::Info>,
+}
+
+impl BranchCache {
+    pub fn refresh(&mut self, runner: &mut Runner, root: &Path) {
+        let stamp = ["wc.db", "wc.db-wal"]
+            .into_iter()
+            .filter_map(|file| {
+                std::fs::metadata(root.join(".svn").join(file))
+                    .ok()?
+                    .modified()
+                    .ok()
+            })
+            .max();
+        if self.info.is_some() && self.stamp == stamp {
+            return;
+        }
+        self.info = runner
+            .run(
+                Some(root),
+                &args(&["info", "--xml"], [svn::target(root)]),
+                &Auth::default(),
+            )
+            .text()
+            .ok()
+            .and_then(|text| xml::info(text).ok());
+        self.stamp = stamp;
+    }
+
+    pub fn label(&self) -> Option<String> {
+        self.info.as_ref().map(branch_label)
+    }
+}
+
+fn branch_label(info: &xml::Info) -> String {
+    let relative = svn::relative_url(&info.repository, &info.url).unwrap_or(&info.url);
+    if relative.is_empty() {
+        return "/".into();
+    }
+    let mut parts = relative.split('/');
+    while let Some(part) = parts.next() {
+        match part {
+            "trunk" => return "trunk".into(),
+            area @ ("branches" | "tags") => {
+                if let Some(name) = parts.next() {
+                    return format!("{area}/{}", svn::decode_url(name));
+                }
+            }
+            _ => {}
+        }
+    }
+    svn::decode_url(relative)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Operation {
+    Switch,
+    Copy,
+    Merge,
+}
+
+impl Operation {
+    pub fn title<W: Write + 'static>(self, app: &Workspace<W>) -> &'static str {
+        match self {
+            Self::Switch => app.tr("Switch branch / tag", "切换分支 / 标签"),
+            Self::Copy => app.tr("Create branch / tag", "创建分支 / 标签"),
+            Self::Merge => app.tr("Merge branch", "合并分支"),
+        }
+    }
+}
+
+pub(super) enum Pending {
+    Choose {
+        operation: Operation,
+        root: PathBuf,
+        info: xml::Info,
+        candidates: Vec<(String, String)>,
+    },
+    Preview {
+        plan: MergePlan,
+        summary: String,
+    },
+    SwitchAfterCopy {
+        root: PathBuf,
+        url: String,
+    },
+}
+
+pub(super) struct MergePlan {
+    root: PathBuf,
+    source: String,
+    changes: Option<String>,
+    target: xml::Info,
+}
+
+impl MergePlan {
+    fn command(&self, preview: bool) -> Vec<String> {
+        let mut options = vec!["merge", "--accept", "postpone"];
+        if preview {
+            options.push("--dry-run");
+        }
+        if let Some(changes) = &self.changes {
+            options.extend(["-c", changes]);
+        }
+        args(&options, [self.source.clone(), svn::target(&self.root)])
+    }
+}
+
+impl<W: Write + 'static> Workspace<W> {
+    pub(super) fn branch_action(
+        &mut self,
+        operation: Operation,
+        root: PathBuf,
+    ) -> Result<(), String> {
+        if !self.repositories.contains_key(&root) {
+            return Ok(());
+        }
+        self.pending_branch = None;
+        let started = Instant::now();
+        self.start_job(
+            operation.title(self),
+            move |worker| {
+                let result = worker
+                    .run(Some(&root), &args(&["info", "--xml"], [svn::target(&root)]))
+                    .and_then(|out| xml::info(out.text()?))
+                    .map(|info| {
+                        let candidates = if operation == Operation::Copy {
+                            Vec::new()
+                        } else {
+                            candidates(worker, &root, &info)
+                        };
+                        (info, candidates)
+                    });
+                (root, result, worker.cancelled())
+            },
+            move |app, (root, result, cancelled)| {
+                if cancelled {
+                    return Ok(());
+                }
+                let (info, candidates) = result?;
+                app.branch_pending(
+                    Pending::Choose {
+                        operation,
+                        root,
+                        info,
+                        candidates,
+                    },
+                    started,
+                )
+            },
+        )
+    }
+
+    fn branch_pending(&mut self, pending: Pending, started: Instant) -> Result<(), String> {
+        self.pending_branch = Some(pending);
+        self.render();
+        // The host's UI grant may expire during a network request.
+        if started.elapsed() < Duration::from_secs(4) {
+            self.resume_branch()?;
+        } else {
+            self.notice(
+                self.tr(
+                    "Continue the branch operation from the SVN sidebar",
+                    "请在 SVN 侧栏继续分支操作",
+                ),
+                false,
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn branch_bar(&self) -> Option<Value> {
+        let pending = self.pending_branch.as_ref()?;
+        let (status, label, icon) = match pending {
+            Pending::Choose { operation, .. } => (
+                operation.title(self),
+                self.tr("Choose…", "选择…"),
+                "winc:git-branch",
+            ),
+            Pending::Preview { summary, .. } => (
+                summary.as_str(),
+                self.tr("Review merge…", "确认合并…"),
+                "winc:diff",
+            ),
+            Pending::SwitchAfterCopy { .. } => (
+                self.tr("SVN copy completed", "SVN 创建完成"),
+                self.tr("Switch…", "立即切换…"),
+                "winc:sync",
+            ),
+        };
+        Some(json!({"type":"box","id":"svn-branch-step","children":[
+            {"type":"text","muted":true,"text":status},
+            {"type":"box","direction":"row","gap":4,"children":[
+                {"type":"button","id":"branch-continue","text":label,"icon":icon},
+                icon_button("branch-dismiss",self.tr("Dismiss","关闭"),"winc:stop",false)
+            ]}
+        ]}))
+    }
+
+    pub(super) fn resume_branch(&mut self) -> Result<(), String> {
+        let Some(pending) = self.pending_branch.take() else {
+            return Ok(());
+        };
+        let response = match &pending {
+            Pending::Choose {
+                operation,
+                candidates,
+                ..
+            } if *operation != Operation::Copy => self.client.pick(
+                operation.title(self),
+                std::iter::once(self.tr("Enter URL manually…", "手动输入 URL…"))
+                    .chain(candidates.iter().map(|(label, _)| label.as_str())),
+            ),
+            Pending::Choose { operation, .. } => self.client.pick(
+                operation.title(self),
+                [
+                    self.tr("Branch under branches/", "创建到 branches/"),
+                    self.tr("Tag under tags/", "创建到 tags/"),
+                    self.tr("Custom URL…", "自定义 URL…"),
+                ],
+            ),
+            Pending::Preview { summary, .. } => self.client.pick(
+                self.tr("Apply SVN merge?", "确认执行 SVN 合并？"),
+                [
+                    self.tr("Cancel", "取消").into(),
+                    format!("{} · {summary}", self.tr("Apply merge", "执行合并")),
+                    self.tr("View full SVN output", "查看完整 SVN 输出").into(),
+                ],
+            ),
+            Pending::SwitchAfterCopy { .. } => self.client.pick(
+                self.tr("SVN copy completed", "SVN 创建完成"),
+                [
+                    self.tr("Keep current working copy", "保持当前工作副本"),
+                    self.tr("Switch now", "立即切换"),
+                ],
+            ),
+        };
+        let index = match response {
+            Ok(value) => value,
+            Err(error) => {
+                self.pending_branch = Some(pending);
+                self.render();
+                return Err(error);
+            }
+        };
+        let Some(index) = index else {
+            self.render();
+            return Ok(());
+        };
+        let result = (|| match pending {
+            Pending::Choose {
+                operation: Operation::Copy,
+                root,
+                info,
+                ..
+            } => self.copy_branch(root, info, index),
+            Pending::Choose {
+                operation,
+                root,
+                info,
+                candidates,
+            } => {
+                let url = if index == 0 {
+                    self.prompt_url(&info.url)?
+                } else {
+                    candidates.get(index - 1).map(|(_, url)| url.clone())
+                };
+                if let Some(url) = url {
+                    match operation {
+                        Operation::Switch => self.switch_branch(root, url),
+                        Operation::Merge => self.preview_merge(root, info, url),
+                        Operation::Copy => unreachable!(),
+                    }
+                } else {
+                    Ok(())
+                }
+            }
+            Pending::Preview { plan, summary } if index == 2 => {
+                self.pending_branch = Some(Pending::Preview { plan, summary });
+                self.output_page = 0;
+                self.output_revision = None;
+                self.open_page("output")
+            }
+            Pending::Preview { plan, .. } if index == 1 => self.apply_merge(plan),
+            Pending::SwitchAfterCopy { root, url } if index == 1 => self.switch_branch(root, url),
+            _ => Ok(()),
+        })();
+        self.render();
+        result
+    }
+
+    fn prompt_url(&mut self, default: &str) -> Result<Option<String>, String> {
+        let value = self
+            .client
+            .input(self.tr("SVN URL", "SVN URL"), default, false)?;
+        value
+            .map(|text| {
+                let url = text.trim();
+                if valid_url(url) {
+                    Ok(url.into())
+                } else {
+                    Err(self
+                        .tr(
+                            "Enter an SVN URL without credentials",
+                            "请输入不含凭据的 SVN URL",
+                        )
+                        .into())
+                }
+            })
+            .transpose()
+    }
+
+    fn switch_branch(&mut self, root: PathBuf, url: String) -> Result<(), String> {
+        if !self.repositories.contains_key(&root) {
+            return Ok(());
+        }
+        // Include changes written since the repository row was drawn.
+        let status = self.runner.run(
+            Some(&root),
+            &args(
+                &["status", "--xml", "--ignore-externals"],
+                [svn::target(&root)],
+            ),
+            &Auth::default(),
+        );
+        let modified = xml::status(status.text()?)?
+            .iter()
+            .any(|change| change.item != "external")
+            || self
+                .documents
+                .values()
+                .any(|doc| doc.modified && doc.path.starts_with(&root));
+        if modified
+            && !self.confirmed(self.tr(
+                "Local changes exist. Switch the working copy anyway?",
+                "存在本地改动，确认切换工作副本？",
+            ))?
+        {
+            return Ok(());
+        }
+        let command = args(
+            &["switch", "--accept", "postpone"],
+            [svn::peg(&url), svn::target(&root)],
+        );
+        self.start_job(
+            self.tr("SVN switch", "SVN 切换分支"),
+            move |worker| {
+                let result = worker.run(Some(&root), &command);
+                (root, result, worker.cancelled())
+            },
+            |app, (root, result, cancelled)| {
+                if let Some(repo) = app.repositories.get_mut(&root) {
+                    repo.branch = BranchCache::default();
+                    if result.is_ok() {
+                        repo.incoming.clear();
+                    }
+                }
+                app.incoming_diff = None;
+                app.refresh(true);
+                if cancelled {
+                    return Ok(());
+                }
+                result?;
+                app.notice(app.tr("SVN switch completed", "SVN 切换完成"), false);
+                app.refresh_switched_history(&root)
+            },
+        )
+    }
+
+    fn copy_branch(&mut self, root: PathBuf, info: xml::Info, index: usize) -> Result<(), String> {
+        let url = if index < 2 {
+            let area = ["branches", "tags"][index];
+            let Some(label) = self.client.input(
+                self.tr("New branch or tag name", "新分支或标签名称"),
+                "",
+                false,
+            )?
+            else {
+                return Ok(());
+            };
+            let label = label.trim();
+            if label.is_empty()
+                || matches!(label, "." | "..")
+                || label.contains(['/', '\\'])
+                || label.chars().any(char::is_control)
+            {
+                return Err(self
+                    .tr(
+                        "Enter a single branch or tag name",
+                        "请输入单个分支或标签名称",
+                    )
+                    .into());
+            }
+            svn::url_path(&info.repository, &format!("/{area}/{label}"))
+        } else {
+            let Some(url) = self.prompt_url(&info.repository)? else {
+                return Ok(());
+            };
+            url
+        };
+        let Some(message) = self.client.input(
+            self.tr("SVN copy commit message", "创建分支的提交说明"),
+            "",
+            false,
+        )?
+        else {
+            return Ok(());
+        };
+        if message.trim().is_empty() {
+            return Err(self.tr("Enter a commit message", "请输入提交说明").into());
+        }
+        let command = args(
+            &["copy", "--parents", "--message", &message],
+            [format!("{}@HEAD", info.url), svn::peg(&url)],
+        );
+        let started = Instant::now();
+        self.start_job(
+            self.tr("SVN copy", "SVN 创建分支"),
+            move |worker| {
+                let result = worker.run(
+                    Some(&root),
+                    &args(&["info", "--xml", "-r", "HEAD"], [format!("{url}@HEAD")]),
+                );
+                let result = match result {
+                    Ok(_) => Err(
+                        "The destination already exists. Choose a new branch or tag URL.".into(),
+                    ),
+                    Err(error)
+                        if ["W170000", "E170000", "W160013", "E160013"]
+                            .iter()
+                            .any(|code| error.contains(code)) =>
+                    {
+                        worker.run(Some(&root), &command)
+                    }
+                    Err(error) => Err(error),
+                };
+                (root, url, result, worker.cancelled())
+            },
+            move |app, (root, url, result, cancelled)| {
+                if cancelled {
+                    return Ok(());
+                }
+                result?;
+                app.branch_pending(Pending::SwitchAfterCopy { root, url }, started)
+            },
+        )
+    }
+
+    fn preview_merge(
+        &mut self,
+        root: PathBuf,
+        target: xml::Info,
+        source: String,
+    ) -> Result<(), String> {
+        if target.url.trim_end_matches('/') == source.trim_end_matches('/') {
+            return Err(self
+                .tr("Choose a different source branch", "请选择其他源分支")
+                .into());
+        }
+        let mode = self.client.pick(
+            self.tr("SVN merge revisions", "SVN 合并修订"),
+            [
+                self.tr("All eligible revisions", "合并全部未合入修订"),
+                self.tr("Specify revisions (-c)…", "指定修订号 (-c)…"),
+            ],
+        )?;
+        let changes = match mode {
+            Some(0) => None,
+            Some(1) => {
+                let Some(text) = self.client.input(
+                    self.tr(
+                        "Revisions (e.g. 123,125 or 120-125)",
+                        "修订号（例如 123,125 或 120-125）",
+                    ),
+                    "",
+                    false,
+                )?
+                else {
+                    return Ok(());
+                };
+                Some(merge_revisions(&text).ok_or_else(|| {
+                    self.tr(
+                        "Enter positive revisions or ascending ranges",
+                        "请输入正修订号或升序范围",
+                    )
+                    .to_owned()
+                })?)
+            }
+            _ => return Ok(()),
+        };
+        let started = Instant::now();
+        self.start_job(
+            self.tr("Previewing SVN merge", "正在预览 SVN 合并"),
+            move |worker| {
+                let result = (|| {
+                    let head = format!("{source}@HEAD");
+                    let resolved =
+                        worker.run(Some(&root), &args(&["info", "--xml", "-r", "HEAD"], [head]))?;
+                    let resolved = xml::info(resolved.text()?)?;
+                    let plan = MergePlan {
+                        root,
+                        source: format!("{}@{}", resolved.url, resolved.revision),
+                        changes,
+                        target,
+                    };
+                    let preview = worker.run(Some(&plan.root), &plan.command(true))?;
+                    let (paths, conflicts) = preview_summary(preview.text()?);
+                    Ok::<_, String>((plan, paths, conflicts))
+                })();
+                (result, worker.cancelled())
+            },
+            move |app, (result, cancelled)| {
+                if cancelled {
+                    return Ok(());
+                }
+                let (plan, paths, conflicts) = result?;
+                let summary = if app.chinese {
+                    format!("预计影响 {paths} 项，{conflicts} 项冲突")
+                } else {
+                    let path_suffix = if paths == 1 { "path" } else { "paths" };
+                    let conflict_suffix = if conflicts == 1 {
+                        "conflict"
+                    } else {
+                        "conflicts"
+                    };
+                    format!("{paths} affected {path_suffix}, {conflicts} {conflict_suffix}")
+                };
+                app.branch_pending(Pending::Preview { plan, summary }, started)
+            },
+        )
+    }
+
+    fn apply_merge(&mut self, plan: MergePlan) -> Result<(), String> {
+        let root = plan.root.clone();
+        self.start_job(
+            self.tr("SVN merge", "SVN 合并"),
+            move |worker| {
+                let result = (|| {
+                    let command = args(&["info", "--xml"], [svn::target(&root)]);
+                    let current = worker.run(Some(&root), &command)?;
+                    if xml::info(current.text()?)? != plan.target {
+                        return Ok(false);
+                    }
+                    worker.run(Some(&root), &plan.command(false)).map(|_| true)
+                })();
+                (result, worker.cancelled())
+            },
+            |app, (result, cancelled)| {
+                app.refresh(false);
+                if cancelled {
+                    return Ok(());
+                }
+                if !result? {
+                    return Err(app.tr(
+                        "The working copy changed since the preview. Run the merge preview again.",
+                        "预览后工作副本发生了变化，请重新预览合并。",
+                    ).into());
+                }
+                app.notice(
+                    app.tr(
+                        "SVN merge completed. Review the working copy before committing.",
+                        "SVN 合并完成，请在提交前检查工作副本。",
+                    ),
+                    false,
+                );
+                Ok(())
+            },
+        )
+    }
+}
+
+fn candidates<W>(
+    worker: &mut jobs::Worker<W>,
+    root: &Path,
+    info: &xml::Info,
+) -> Vec<(String, String)> {
+    let list = |worker: &mut jobs::Worker<W>, url: &str| {
+        worker
+            .run(Some(root), &args(&["ls", "--xml"], [format!("{url}@HEAD")]))
+            .and_then(|out| xml::directories(out.text()?))
+            .unwrap_or_default()
+    };
+    let base = &info.repository;
+    let entries = list(worker, base);
+    let mut choices = BTreeMap::new();
+    if entries.iter().any(|name| name == "trunk") {
+        choices.insert("trunk".to_owned(), svn::url_path(base, "/trunk"));
+    }
+    for area in ["branches", "tags"] {
+        if entries.iter().any(|name| name == area) {
+            let parent = svn::url_path(base, &format!("/{area}"));
+            for entry in list(worker, &parent) {
+                choices.insert(
+                    format!("{area}/{entry}"),
+                    svn::url_path(&parent, &format!("/{entry}")),
+                );
+            }
+        }
+    }
+    // The host accepts at most 1000 pick rows, including the manual URL option.
+    choices
+        .into_iter()
+        .filter(|(_, url)| url != &info.url)
+        .take(999)
+        .collect()
+}
+
+fn valid_url(url: &str) -> bool {
+    url.split_once("://").is_some_and(|(scheme, tail)| {
+        let authority = tail.split('/').next().unwrap_or_default();
+        matches!(scheme, "http" | "https" | "svn" | "file")
+            && !tail.is_empty()
+            && (scheme == "file" || !authority.is_empty())
+            && !authority.contains('@')
+            && !url.chars().any(char::is_control)
+    })
+}
+
+fn merge_revisions(text: &str) -> Option<String> {
+    let number = |part: &str| part.trim().parse::<u64>().ok().filter(|&n| n > 0);
+    text.split(',')
+        .map(|part| {
+            if let Some((from, to)) = part.trim().split_once('-') {
+                let (from, to) = (number(from)?, number(to)?);
+                (from <= to).then(|| format!("{from}-{to}"))
+            } else {
+                number(part).map(|n| n.to_string())
+            }
+        })
+        .collect::<Option<Vec<_>>>()
+        .map(|items| items.join(","))
+}
+
+fn preview_summary(output: &str) -> (usize, usize) {
+    let mut paths = BTreeMap::new();
+    for line in output.lines() {
+        if let Some((flags, path)) = line.get(..4).zip(line.get(5..))
+            && !path.trim().is_empty()
+            && flags
+                .bytes()
+                .all(|ch| matches!(ch, b' ' | b'A' | b'D' | b'U' | b'G' | b'C' | b'R' | b'E'))
+            && !flags.trim().is_empty()
+        {
+            *paths.entry(path.trim()).or_insert(false) |= flags.contains('C');
+        }
+    }
+    (
+        paths.len(),
+        paths.values().filter(|&&conflict| conflict).count(),
+    )
+}

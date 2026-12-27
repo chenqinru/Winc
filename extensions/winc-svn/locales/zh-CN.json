@@ -1,0 +1,18 @@
+{
+  "description": "管理 Subversion 工作副本",
+  "alwaysVisible": "始终显示 SVN 侧栏",
+  "empty": "没有 SVN 工作副本",
+  "svnPath": "SVN 程序路径",
+  "ignoredRepositories": "忽略的 SVN 仓库模式（每行一个）",
+  "output": "SVN 输出",
+  "checkout": "SVN 检出",
+  "addRepo": "添加 SVN 工作副本",
+  "history": "SVN 日志",
+  "fileHistory": "SVN 文件历史",
+  "blame": "切换 SVN 逐行追溯",
+  "merge": "解决 SVN 冲突",
+  "baseDiff": "SVN 与 BASE 对比",
+  "revert": "SVN 还原",
+  "update": "SVN 更新",
+  "cleanup": "SVN 清理"
+}

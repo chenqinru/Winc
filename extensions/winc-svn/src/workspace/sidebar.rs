@@ -1,0 +1,1114 @@
+use super::{
+    branches::Operation,
+    ui::{icon_button, name, short_repo_names},
+    *,
+};
+use std::hash::{DefaultHasher, Hash, Hasher};
+
+#[derive(Clone)]
+pub enum Row {
+    Repo(PathBuf),
+    File(PathBuf),
+    Group(PathBuf, Group),
+    Incoming(PathBuf, PathBuf, xml::Incoming),
+}
+
+fn item(id: &str, title: &str) -> Value {
+    json!({"id":id,"title":title})
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Group {
+    Conflict,
+    Modified,
+    Changelist(String),
+    Unversioned,
+}
+
+impl Group {
+    fn of(change: &Change) -> Self {
+        if change.conflict() {
+            Self::Conflict
+        } else if change.item == "unversioned" {
+            Self::Unversioned
+        } else if let Some(list) = &change.changelist {
+            Self::Changelist(list.clone())
+        } else {
+            Self::Modified
+        }
+    }
+
+    fn title<'a, W: Write + 'static>(&'a self, workspace: &Workspace<W>) -> &'a str {
+        match self {
+            Self::Conflict => workspace.tr("Conflicts", "冲突"),
+            Self::Modified => workspace.tr("Changes", "已修改"),
+            Self::Changelist(name) => name,
+            Self::Unversioned => workspace.tr("Unversioned", "未受控"),
+        }
+    }
+}
+
+fn row_id(kind: &str, key: impl Hash) -> String {
+    let mut hash = DefaultHasher::new();
+    key.hash(&mut hash);
+    format!("{kind}-{:016x}", hash.finish())
+}
+
+impl<W: Write + 'static> Workspace<W> {
+    pub(super) fn roots(&self) -> Vec<PathBuf> {
+        self.pick
+            .iter()
+            .cloned()
+            .chain(
+                self.repositories
+                    .keys()
+                    .filter(|_| self.pick.is_none())
+                    .cloned(),
+            )
+            .collect()
+    }
+
+    pub(super) fn render(&mut self) {
+        self.render_history();
+        self.render_output();
+        self.render_changes();
+    }
+
+    pub(super) fn render_output(&mut self) {
+        if !self.open.contains("output")
+            || self.output_revision == Some(self.runner.output_revision)
+        {
+            return;
+        }
+        self.output_revision = Some(self.runner.output_revision);
+        let total = self.runner.records.len();
+        let pages: Vec<_> = self
+            .runner
+            .records
+            .iter()
+            .rev()
+            .flat_map(|record| {
+                // Large merge previews use several bounded pages so Winc can keep
+                // every line within its page text budget.
+                let mut remaining = record.as_str();
+                std::iter::from_fn(move || {
+                    if remaining.is_empty() {
+                        return None;
+                    }
+                    let end = remaining.floor_char_boundary(52_000);
+                    let end = if end < remaining.len() {
+                        remaining[..end]
+                            .rfind('\n')
+                            .filter(|&at| at > 2000)
+                            .map_or(end, |at| at + 1)
+                    } else {
+                        end
+                    };
+                    let (chunk, rest) = remaining.split_at(end);
+                    remaining = rest;
+                    Some(chunk)
+                })
+            })
+            .fold(Vec::<Vec<&str>>::new(), |mut pages, entry| {
+                if pages.last().is_none_or(|page| {
+                    page.len() >= 30
+                        || page.iter().map(|line| line.len()).sum::<usize>() + entry.len() > 60_000
+                }) {
+                    pages.push(Vec::new());
+                }
+                pages.last_mut().unwrap().push(entry);
+                pages
+            });
+        self.output_page = self.output_page.min(pages.len().saturating_sub(1));
+        let count = if self.chinese {
+            format!("{total} 条记录")
+        } else {
+            format!("{total} entries")
+        };
+        let mut tools = vec![
+            icon_button(
+                "clear-output",
+                self.tr("Clear output", "清空输出"),
+                "winc:clean",
+                total == 0,
+            ),
+            icon_button(
+                "history",
+                self.tr("Open log", "打开日志"),
+                "winc:history",
+                self.repositories.is_empty(),
+            ),
+        ];
+        if pages.len() > 1 {
+            tools.extend([
+                icon_button(
+                    "output-newer",
+                    self.tr("Newer output", "较新输出"),
+                    "winc:upload",
+                    self.output_page == 0,
+                ),
+                icon_button(
+                    "output-older",
+                    self.tr("Older output", "较早输出"),
+                    "winc:download",
+                    self.output_page + 1 >= pages.len(),
+                ),
+            ]);
+        }
+        tools.push(json!({"type":"text","text":count,"muted":true}));
+        let mut nodes = vec![json!({"type":"box","direction":"row","gap":4,"children":tools})];
+        if let Some(page) = pages.get(self.output_page) {
+            nodes.extend(page.iter().map(|line| {
+                if line.len() > 2000 {
+                    json!({"type":"text","mono":true,"text":line})
+                } else {
+                    json!({"type":"code","text":line})
+                }
+            }));
+        } else {
+            nodes.push(json!({"type":"text","muted":true,"text":self.tr(
+                "SVN command output will appear here.", "执行 SVN 命令后，输出会显示在这里。"
+            )}));
+        }
+        self.client
+            .notify("winc/render", json!({"page":"output","nodes":nodes}));
+    }
+
+    fn render_changes(&mut self) {
+        if !self.open.contains("changes") {
+            return;
+        }
+        let names = short_repo_names(self.repositories.keys().map(PathBuf::as_path));
+        let mut actions = BTreeMap::new();
+        let mut rows = Vec::new();
+        for root in self
+            .repositories
+            .keys()
+            .filter(|root| self.pick.as_ref().is_none_or(|selected| selected == *root))
+        {
+            let repo = &self.repositories[root];
+            let id = row_id("repo", root);
+            actions.insert(id.clone(), Row::Repo(root.clone()));
+            let mut groups = BTreeMap::<Group, Vec<Value>>::new();
+            let mut count = 0;
+            let mut checked = true;
+            for change in repo.changes.values() {
+                if self.owner(&change.path) != Some(root.as_path()) {
+                    continue;
+                }
+                let key = row_id("file", &change.path);
+                actions.insert(key.clone(), Row::File(change.path.clone()));
+                let group = Group::of(change);
+                let mut menu = vec![item("open-file", self.tr("Open file", "打开文件"))];
+                if change.item == "unversioned" {
+                    menu.push(item("add", self.tr("Add to SVN", "加入版本控制")));
+                    menu.push(item(
+                        "ignore",
+                        self.tr("Add to svn:ignore", "添加到 svn:ignore"),
+                    ));
+                } else if change.conflict() {
+                    menu.extend([
+                        item("merge", self.tr("Open conflict", "打开冲突")),
+                        item("resolve-local", self.tr("Use local", "采用本地")),
+                        item("resolve-remote", self.tr("Use incoming", "采用远端")),
+                        item("resolve-working", self.tr("Mark resolved", "标记已解决")),
+                        item("revert", self.tr("Revert", "还原")),
+                    ]);
+                } else {
+                    menu.extend([
+                        item("diff", self.tr("Compare with BASE", "与 BASE 对比")),
+                        item("revert", self.tr("Revert", "还原")),
+                        item(
+                            "changelist",
+                            self.tr("Move to Changelist", "移入 Changelist"),
+                        ),
+                        item("delete", self.tr("Schedule deletion", "标记删除")),
+                    ]);
+                    if change.changelist.is_some() {
+                        menu.push(item(
+                            "unchangelist",
+                            self.tr("Remove from Changelist", "移出 Changelist"),
+                        ));
+                    }
+                }
+                if change.item != "unversioned" {
+                    menu.push(item("file-history", self.tr("File history", "文件历史")));
+                }
+                let mut row = json!({
+                    "id":key,"text":name(&change.path),"mark":change.mark(),"file":name(&change.path),
+                    "detail":change.path.parent().and_then(|path| path.strip_prefix(root).ok()),
+                    "tooltip":change.path,"menu":menu
+                });
+                let chosen = self.selected.contains(&change.path);
+                if change.selectable() || change.conflict() && chosen {
+                    row["checked"] = chosen.into();
+                    checked &= chosen;
+                    count += 1;
+                }
+                groups.entry(group).or_default().push(row);
+            }
+            let mut children: Vec<_> = groups
+                .into_iter()
+                .map(|(group, items)| {
+                    let key = row_id("group", (root, &group));
+                    let mut eligible = items
+                        .iter()
+                        .filter_map(|item| item["checked"].as_bool())
+                        .peekable();
+                    let has_eligible = eligible.peek().is_some();
+                    let selected = has_eligible && eligible.all(|checked| checked);
+                    let mut row = json!({"id":key,"text":group.title(self),"count":items.len(),
+                    "expanded":true,"items":items});
+                    row["checked"] = selected.into();
+                    if !has_eligible {
+                        row["tooltip"] = self
+                            .tr(
+                                "No files in this group can be committed yet",
+                                "此分组内暂无可提交文件",
+                            )
+                            .into();
+                    }
+                    let menu = match &group {
+                        Group::Unversioned => Some(item(
+                            "add-group",
+                            self.tr("Add all to SVN", "全部加入版本控制"),
+                        )),
+                        Group::Modified | Group::Changelist(_) => Some(item(
+                            "revert-group",
+                            self.tr("Revert all changes in this group", "还原此分组全部改动"),
+                        )),
+                        _ => None,
+                    };
+                    if let Some(menu) = menu {
+                        row["menu"] = json!([menu]);
+                    }
+                    actions.insert(key, Row::Group(root.clone(), group));
+                    row
+                })
+                .collect();
+            if !repo.incoming.is_empty() {
+                let items: Vec<_> = repo.incoming.iter().map(|(path,kind)| {
+                    let key = row_id("incoming", (root,path));
+                    actions.insert(key.clone(), Row::Incoming(root.clone(),path.clone(),*kind));
+                    json!({"id":key,"text":name(path),"file":name(path),"mark":kind.mark(),
+                        "detail":path.parent().and_then(|parent|parent.strip_prefix(root).ok()),"tooltip":path})
+                }).collect();
+                children.push(json!({"id":row_id("incoming-group", root),"text":self.tr("Incoming","远端待更新"),
+                    "count":items.len(),"expanded":true,"items":items}));
+            }
+            let mut menu = vec![
+                item("update", self.tr("Update working copy", "更新工作副本")),
+                item("branch-switch", Operation::Switch.title(self)),
+                item("branch-copy", Operation::Copy.title(self)),
+                item("branch-merge", Operation::Merge.title(self)),
+                item("check-incoming", self.tr("Check incoming", "检查远端更新")),
+                item("cleanup", self.tr("Cleanup", "清理")),
+                item(
+                    "revert-repo",
+                    self.tr("Revert all local changes…", "还原全部本地改动…"),
+                ),
+                item("edit-ignore", self.tr("Edit svn:ignore", "编辑 svn:ignore")),
+                item("remove-repo", self.tr("Remove from list", "从列表移除")),
+            ];
+            if repo
+                .error
+                .as_deref()
+                .is_some_and(|error| classify(error) == Failure::Upgrade)
+                || root.join(".svn/entries").is_file() && !discovery::is_root(root)
+            {
+                menu.push(item(
+                    "upgrade",
+                    self.tr("Upgrade working copy", "升级工作副本"),
+                ));
+            }
+            let detail = if let Some(error) = &repo.error {
+                match classify(error) {
+                    Failure::Authentication => self.tr("Authentication required", "需要认证"),
+                    Failure::Upgrade => self.tr("Upgrade required", "需要升级"),
+                    _ => error.lines().next().unwrap_or_default(),
+                }
+            } else if repo.external {
+                self.tr("External", "外链")
+            } else {
+                ""
+            };
+            let detail = repo
+                .branch
+                .label()
+                .into_iter()
+                .chain((!repo.incoming.is_empty()).then(|| format!("↓ {}", repo.incoming.len())))
+                .chain((!detail.is_empty()).then(|| detail.to_owned()))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            let mut row = json!({
+                "id":id,"text":names[root.as_path()],"detail":detail,"tooltip":repo.error.as_ref().cloned()
+                    .unwrap_or_else(||root.to_string_lossy().into_owned()),
+                "icon":"winc:folder","count":repo.changes.len(),"expanded":true,"items":children,"menu":menu
+            });
+            if count > 0 {
+                row["checked"] = checked.into();
+            }
+            rows.push(row);
+        }
+        self.actions = actions;
+        let no_repositories = self.repositories.is_empty();
+        let empty = rows
+            .iter()
+            .all(|row| row["items"].as_array().is_none_or(Vec::is_empty));
+        let mut content = Vec::new();
+        if empty {
+            let text = if no_repositories {
+                self.tr("No SVN working copies", "没有 SVN 工作副本")
+            } else {
+                self.tr("No local changes", "没有本地改动")
+            };
+            content.push(json!({"type":"text","text":text,"muted":true}));
+        }
+        if !rows.is_empty() {
+            content.push(json!({"type":"tree","id":"changes-tree","items":rows}));
+        }
+        let mut nodes = vec![
+            json!({"type":"box","direction":"row","gap":4,"children":[
+                self.repository_select("repository", self.pick.as_deref()),
+                icon_button("update",self.tr("Update","更新"),"winc:sync",no_repositories),
+                icon_button("history",self.tr("Open log","打开日志"),"winc:history",no_repositories),
+                icon_button("refresh",self.tr("Refresh","刷新"),"winc:refresh",false),
+                icon_button("manage",self.tr("More","更多"),"winc:list",false)
+            ]}),
+            json!({"type":"box","id":"changes-scroll","grow":true,"children":content}),
+        ];
+        nodes.splice(..0, self.task_bar());
+        nodes.splice(0..0, self.branch_bar());
+        if !no_repositories {
+            nodes.extend([
+                json!({"type":"separator"}),
+                json!({"type":"input","id":"message","multiline":true,"value":self.message,
+                    "placeholder":self.tr("Commit message","提交说明")}),
+                json!({"type":"box","direction":"row","gap":4,"children":[
+                    {"type":"button","id":"commit","text":format!("{} ({})",self.tr("Commit","提交"),self.selected.len()),
+                        "primary":true,"icon":"winc:git-commit","disabled":self.selected.is_empty()},
+                    icon_button("messages",self.tr("Recent messages","历史说明"),"winc:clock",self.preferences.messages.is_empty())
+                ]}),
+            ]);
+        }
+        self.client
+            .notify("winc/render", json!({"page":"changes","nodes":nodes}));
+    }
+
+    fn change_at(&self, path: &Path) -> Option<&Change> {
+        self.repositories.get(self.owner(path)?)?.changes.get(path)
+    }
+
+    fn set_checked(&mut self, row: &Row, checked: bool) {
+        let paths: Vec<_> = match row {
+            Row::Incoming(..) => return,
+            Row::File(path) => self
+                .change_at(path)
+                .filter(|change| change.selectable() || !checked && change.conflict())
+                .map(|change| change.path.clone())
+                .into_iter()
+                .collect(),
+            Row::Repo(root) | Row::Group(root, _) => self
+                .repositories
+                .get(root)
+                .into_iter()
+                .flat_map(|repo| repo.changes.values())
+                .filter(|change| {
+                    (change.selectable() || !checked && change.conflict())
+                        && self.owner(&change.path) == Some(root.as_path())
+                })
+                .filter(|change| match row {
+                    Row::Group(_, group) => Group::of(change) == *group,
+                    _ => true,
+                })
+                .map(|change| change.path.clone())
+                .collect(),
+        };
+        for path in paths {
+            if checked {
+                self.selected.insert(path);
+            } else {
+                self.selected.remove(&path);
+            }
+        }
+    }
+
+    pub(super) fn change(&mut self, params: &Value) {
+        if params["id"] == "repository" && params["property"] == "value" {
+            self.pick = self.repository_at(&params["value"]);
+        } else if params["id"] == "changes-tree" && params["property"] == "checked" {
+            let Some((row, checked)) = params["item"]
+                .as_str()
+                .and_then(|id| self.actions.get(id))
+                .cloned()
+                .zip(params["value"].as_bool())
+            else {
+                return;
+            };
+            self.set_checked(&row, checked);
+        } else {
+            return;
+        }
+        self.render_changes();
+    }
+
+    pub(super) fn manage(&mut self) -> Result<(), String> {
+        let choices = [
+            self.tr("Checkout", "检出"),
+            self.tr("Add working copy…", "添加工作副本…"),
+            self.tr("Manage an external…", "独立管理外链…"),
+            self.tr("Restore removed working copies", "恢复已移除的工作副本"),
+            self.tr("Cleanup visible repositories", "清理当前仓库"),
+            self.tr("SVN log", "SVN 日志"),
+            self.tr("SVN output", "SVN 输出"),
+            self.tr("Remove a working copy from the list", "从列表移除工作副本"),
+            self.tr("Check incoming", "检查远端更新"),
+            self.tr("Edit svn:ignore", "编辑 svn:ignore"),
+            Operation::Switch.title(self),
+            Operation::Copy.title(self),
+            Operation::Merge.title(self),
+            self.tr("Continue branch operation…", "继续分支操作…"),
+        ];
+        match self
+            .client
+            .pick(self.tr("SVN working copies", "SVN 工作副本"), choices)?
+        {
+            Some(0) => self.checkout(),
+            Some(1) => self.add_repo(),
+            Some(2) => {
+                let external: Vec<_> = self
+                    .externals
+                    .iter()
+                    .filter(|path| {
+                        discovery::is_root(path) && !self.preferences.manual.contains(*path)
+                    })
+                    .cloned()
+                    .collect();
+                if !external.is_empty()
+                    && let Some(index) = self.client.pick(
+                        self.tr("SVN externals", "SVN 外链"),
+                        external.iter().map(|path| path.to_string_lossy()),
+                    )?
+                    && let Some(path) = external.get(index)
+                {
+                    self.preferences.manual.insert(path.clone());
+                    self.preferences.hidden.remove(path);
+                    self.save_preferences()?;
+                    self.refresh(true);
+                }
+                Ok(())
+            }
+            Some(3) => {
+                self.preferences.hidden.clear();
+                self.save_preferences()?;
+                self.refresh(true);
+                Ok(())
+            }
+            Some(4) => self.batch("cleanup", self.roots()),
+            Some(5) => self.open_repository_history(),
+            Some(6) => self.open_page("output"),
+            Some(7) => {
+                if let Some(root) =
+                    self.pick_working_copy(self.tr("Remove working copy", "移除工作副本"))?
+                {
+                    self.remove_repo(&root)?;
+                }
+                Ok(())
+            }
+            Some(8) => self.check_incoming(self.roots()),
+            Some(9) => {
+                if let Some(root) =
+                    self.pick_working_copy(self.tr("Edit svn:ignore", "编辑 svn:ignore"))?
+                {
+                    self.edit_ignore(&root)?;
+                }
+                Ok(())
+            }
+            Some(index @ (10..=12)) => {
+                let operation = [Operation::Switch, Operation::Copy, Operation::Merge][index - 10];
+                if let Some(root) = self.pick_working_copy(operation.title(self))? {
+                    self.branch_action(operation, root)?;
+                }
+                Ok(())
+            }
+            Some(13) => self.resume_branch(),
+            _ => Ok(()),
+        }
+    }
+
+    fn pick_working_copy(&mut self, title: &str) -> Result<Option<PathBuf>, String> {
+        let roots = self.roots();
+        match roots.as_slice() {
+            [] => Ok(None),
+            [root] => Ok(Some(root.clone())),
+            _ => {
+                let names = short_repo_names(roots.iter().map(PathBuf::as_path));
+                Ok(self
+                    .client
+                    .pick(title, names.values())?
+                    .and_then(|at| roots.get(at).cloned()))
+            }
+        }
+    }
+
+    fn add_repo(&mut self) -> Result<(), String> {
+        let title = self.tr(
+            "Absolute path of the SVN working copy",
+            "SVN 工作副本绝对路径",
+        );
+        let default = self
+            .root
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or("")
+            .to_owned();
+        let Some(text) = self.client.input(title, &default, false)? else {
+            return Ok(());
+        };
+        let path = PathBuf::from(text.trim());
+        let root = path
+            .ancestors()
+            .find(|root| root.is_absolute() && discovery::is_candidate(root))
+            .map(svn::normalize)
+            .ok_or_else(|| {
+                self.tr(
+                    "No SVN working copy at this path",
+                    "该路径下没有 SVN 工作副本",
+                )
+                .to_owned()
+            })?;
+        self.preferences.hidden.remove(&root);
+        self.preferences.manual.insert(root);
+        self.save_preferences()?;
+        self.refresh(true);
+        Ok(())
+    }
+
+    fn checkout(&mut self) -> Result<(), String> {
+        let Some(url) =
+            self.client
+                .input(self.tr("SVN repository URL", "SVN 仓库 URL"), "", false)?
+        else {
+            return Ok(());
+        };
+        let url = url.trim();
+        if !["https://", "http://", "svn://", "file://"]
+            .iter()
+            .any(|prefix| url.starts_with(prefix))
+            || url.split_once("://").is_some_and(|(_, rest)| {
+                rest.split('/')
+                    .next()
+                    .is_some_and(|authority| authority.contains('@'))
+            })
+        {
+            return Err(self
+                .tr(
+                    "Enter an SVN URL without credentials",
+                    "请输入不含凭据的 SVN URL",
+                )
+                .into());
+        }
+        let default = self
+            .root
+            .as_deref()
+            .and_then(Path::to_str)
+            .unwrap_or("")
+            .to_owned();
+        let Some(destination) = self.client.input(
+            self.tr("Absolute checkout destination", "检出目录绝对路径"),
+            &default,
+            false,
+        )?
+        else {
+            return Ok(());
+        };
+        let destination = PathBuf::from(destination.trim());
+        if !destination.is_absolute()
+            || discovery::is_candidate(&destination)
+            || destination.exists()
+                && !std::fs::read_dir(&destination)
+                    .is_ok_and(|mut entries| entries.next().is_none())
+        {
+            return Err(self
+                .tr("Choose a new or empty directory", "请选择新目录或空目录")
+                .into());
+        }
+        let command = args(
+            &["checkout"],
+            [svn::peg(url), destination.to_string_lossy().into_owned()],
+        );
+        self.start_job(
+            self.tr("SVN checkout", "SVN 检出"),
+            move |worker| {
+                let result = worker.run(None, &command);
+                (result, destination, worker.cancelled())
+            },
+            |app, (result, destination, cancelled)| {
+                if result.is_ok() || discovery::is_root(&destination) {
+                    app.preferences.manual.insert(svn::normalize(&destination));
+                    app.save_preferences()?;
+                    app.refresh(true);
+                }
+                if cancelled {
+                    Ok(())
+                } else {
+                    result.map(|_| ())
+                }
+            },
+        )
+    }
+
+    fn remove_repo(&mut self, root: &Path) -> Result<(), String> {
+        self.preferences.manual.remove(root);
+        self.preferences.hidden.insert(root.to_path_buf());
+        self.save_preferences()?;
+        self.refresh(true);
+        Ok(())
+    }
+
+    fn open_file(&mut self, path: &Path) {
+        self.client.notify("winc/openFile", json!({"path":path}));
+    }
+
+    fn click_file(&mut self, path: &Path) -> Result<(), String> {
+        let Some(change) = self.change_at(path) else {
+            return Ok(());
+        };
+        if change.conflict() {
+            self.open_conflict(path)
+        } else if change.item == "unversioned" {
+            self.open_file(path);
+            Ok(())
+        } else {
+            self.diff(path)
+        }
+    }
+
+    fn folder_command(&mut self, action: &str, folder: &Path) -> Result<(), String> {
+        let folder = svn::normalize(folder);
+        let Some(root) = self.owner(&folder).map(Path::to_path_buf) else {
+            return Err(self
+                .tr(
+                    "This folder is outside a managed SVN working copy",
+                    "该目录不在已管理的 SVN 工作副本中",
+                )
+                .into());
+        };
+        if action == "folder-history" {
+            return self.open_path_history(folder);
+        }
+        let command = action.strip_prefix("folder-").unwrap_or(action);
+        if folder == root {
+            return self.batch(command, vec![root]);
+        }
+        self.batch_on(command, vec![(root, folder)])
+    }
+
+    pub(super) fn action(&mut self, params: &Value) -> Result<(), String> {
+        let action = params["action"]
+            .as_str()
+            .or_else(|| params["id"].as_str())
+            .unwrap_or_default();
+        let row = params["item"]
+            .as_str()
+            .and_then(|id| self.actions.get(id))
+            .cloned();
+        if action == "cancel-task" {
+            self.cancel_job();
+            return Ok(());
+        }
+        if self.job.is_some() {
+            if action == "open-file"
+                && let Some(Row::File(path)) = row
+            {
+                self.open_file(&path);
+                return Ok(());
+            }
+            if params["page"] == "history"
+                && params["id"] == "log-entries"
+                && action == "log-entries"
+            {
+                return self.history_action(params, action);
+            }
+            return self.require_idle();
+        }
+        if params["page"] == "history" {
+            return self.history_action(params, action);
+        }
+        let file = match &row {
+            Some(Row::File(path)) => Some(path.clone()),
+            _ => path(&params["context"]).map(|path| {
+                if params["context"]["target"] == "folder" {
+                    return path;
+                }
+                // Normalize the containing directory, keeping a versioned symlink as the target.
+                path.parent().zip(path.file_name()).map_or_else(
+                    || path.clone(),
+                    |(parent, name)| svn::normalize(parent).join(name),
+                )
+            }),
+        };
+        match (action, row) {
+            ("branch-switch", Some(Row::Repo(root))) => self.branch_action(Operation::Switch, root),
+            ("branch-copy", Some(Row::Repo(root))) => self.branch_action(Operation::Copy, root),
+            ("branch-merge", Some(Row::Repo(root))) => self.branch_action(Operation::Merge, root),
+            ("branch-continue", _) => self.resume_branch(),
+            ("branch-dismiss", _) => {
+                self.pending_branch = None;
+                self.render();
+                Ok(())
+            }
+            ("output-newer" | "output-older", _) => {
+                if action == "output-newer" {
+                    self.output_page = self.output_page.saturating_sub(1);
+                } else {
+                    self.output_page += 1;
+                }
+                self.output_revision = None;
+                self.render_output();
+                Ok(())
+            }
+            ("history", _) => self.open_repository_history(),
+            ("file-history", _) => file.map_or(Ok(()), |path| self.open_path_history(path)),
+            ("folder-update" | "folder-cleanup" | "folder-history", _) => {
+                file.map_or(Ok(()), |path| self.folder_command(action, &path))
+            }
+            ("clear-output", _) => {
+                self.runner.clear_output();
+                self.render_output();
+                Ok(())
+            }
+            ("blame", _) => file.map_or(Ok(()), |path| self.blame_file(&path)),
+            ("merge", _) => file.map_or(Ok(()), |path| self.open_conflict(&path)),
+            ("resolve-local", Some(Row::File(path))) => self.resolve(&path, 1),
+            ("resolve-remote", Some(Row::File(path))) => self.resolve(&path, 2),
+            ("resolve-working", Some(Row::File(path))) => self.resolve(&path, 3),
+            ("refresh", _) => {
+                self.runner.version = None;
+                self.refresh(true);
+                Ok(())
+            }
+            ("manage", _) => self.manage(),
+            ("checkout", _) => self.checkout(),
+            ("add-repo", _) => self.add_repo(),
+            ("check-incoming", Some(Row::Repo(root))) => self.check_incoming(vec![root]),
+            ("check-incoming", _) => self.check_incoming(self.roots()),
+            ("changes-tree", Some(Row::Incoming(root, path, kind))) => {
+                self.show_incoming_diff(root, path, kind)
+            }
+            ("update", Some(Row::Repo(root))) => self.batch("update", vec![root]),
+            ("update", _) => self.batch("update", self.roots()),
+            ("cleanup" | "upgrade", Some(Row::Repo(root))) => self.batch(action, vec![root]),
+            ("remove-repo", Some(Row::Repo(root))) => self.remove_repo(&root),
+            ("revert-repo", Some(Row::Repo(root))) => self.revert_all(root),
+            ("edit-ignore", Some(Row::Repo(root))) => self.edit_ignore(&root),
+            ("add-group" | "revert-group", Some(Row::Group(root, group))) => {
+                self.group_action(action, &root, &group)
+            }
+            ("commit", _) => self.commit(),
+            ("messages", _) => {
+                if !self.preferences.messages.is_empty()
+                    && let Some(index) = self.client.pick(
+                        self.tr("Recent commit messages", "历史提交说明"),
+                        &self.preferences.messages,
+                    )?
+                    && let Some(message) = self.preferences.messages.get(index)
+                {
+                    self.message.clone_from(message);
+                    self.client.notify(
+                        "winc/setInput",
+                        json!({"page":"changes","id":"message","value":self.message}),
+                    );
+                }
+                Ok(())
+            }
+            ("changes-tree", Some(Row::File(path))) => self.click_file(&path),
+            ("open-file", Some(Row::File(path))) => {
+                self.open_file(&path);
+                Ok(())
+            }
+            ("diff", _) => file.map_or(Ok(()), |path| self.diff(&path)),
+            ("revert", None) if params["context"]["target"] == "file" => {
+                file.map_or(Ok(()), |path| self.file_action("revert", &path))
+            }
+            (action, Some(Row::File(path))) => self.file_action(action, &path),
+            _ => Ok(()),
+        }
+    }
+
+    pub(super) fn confirmed(&mut self, title: &str) -> Result<bool, String> {
+        Ok(self.client.pick(
+            title,
+            [self.tr("Cancel", "取消"), self.tr("Continue", "继续")],
+        )? == Some(1))
+    }
+
+    fn revert_all(&mut self, root: PathBuf) -> Result<(), String> {
+        let title = format!(
+            "{} · {}",
+            self.tr(
+                "Discard all local changes in this working copy?",
+                "确认还原此工作副本的全部本地改动？"
+            ),
+            root.display()
+        );
+        if !self.confirmed(&title)? {
+            return Ok(());
+        }
+        let command = args(&["revert", "-R"], [svn::target(&root)]);
+        self.run_group_command(self.tr("SVN revert", "SVN 还原"), root, command)
+    }
+
+    fn group_action(&mut self, action: &str, root: &Path, group: &Group) -> Result<(), String> {
+        let targets: Vec<_> = self.repositories[root]
+            .changes
+            .values()
+            .filter(|change| self.owner(&change.path) == Some(root) && Group::of(change) == *group)
+            .map(|change| svn::target(&change.path))
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let (label, command) = if action == "add-group" && *group == Group::Unversioned {
+            (
+                self.tr("SVN add", "SVN 添加"),
+                args(&["add", "--parents"], targets),
+            )
+        } else if action == "revert-group"
+            && matches!(group, Group::Modified | Group::Changelist(_))
+        {
+            let title = format!(
+                "{} · {} ({})",
+                self.tr(
+                    "Discard all changes in this group?",
+                    "确认还原此分组的全部改动？"
+                ),
+                group.title(self),
+                targets.len()
+            );
+            if !self.confirmed(&title)? {
+                return Ok(());
+            }
+            (
+                self.tr("SVN revert", "SVN 还原"),
+                args(&["revert"], targets),
+            )
+        } else {
+            return Ok(());
+        };
+        self.run_group_command(label, root.to_path_buf(), command)
+    }
+
+    fn run_group_command(
+        &mut self,
+        label: &str,
+        root: PathBuf,
+        command: Vec<String>,
+    ) -> Result<(), String> {
+        self.start_job(
+            label,
+            move |worker| {
+                let result = worker.run(Some(&root), &command);
+                if worker.cancelled() {
+                    Ok(())
+                } else {
+                    result.map(|_| ())
+                }
+            },
+            |app, result| {
+                app.refresh(false);
+                result
+            },
+        )
+    }
+
+    fn batch(&mut self, command: &str, roots: Vec<PathBuf>) -> Result<(), String> {
+        self.batch_on(
+            command,
+            roots.into_iter().map(|root| (root.clone(), root)).collect(),
+        )
+    }
+
+    fn batch_on(&mut self, command: &str, targets: Vec<(PathBuf, PathBuf)>) -> Result<(), String> {
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let operation = command.to_owned();
+        let total = targets.len();
+        let commands: Vec<_> = targets
+            .into_iter()
+            .map(|(root, path)| {
+                let mut options = vec![command];
+                if command == "update"
+                    && self.repositories.iter().any(|(other, repo)| {
+                        repo.external && other != &root && other.starts_with(&path)
+                    })
+                {
+                    options.push("--ignore-externals");
+                }
+                let command = args(&options, [svn::target(&path)]);
+                (root, path, command)
+            })
+            .collect();
+        let label = match command {
+            "update" => self.tr("SVN update", "SVN 更新"),
+            "cleanup" => self.tr("SVN cleanup", "SVN 清理"),
+            _ => self.tr("SVN upgrade", "SVN 升级"),
+        };
+        self.start_job(
+            label,
+            move |worker| {
+                let (mut successes, mut failures) = (Vec::new(), Vec::new());
+                for (root, path, command) in commands {
+                    if worker.cancelled() {
+                        break;
+                    }
+                    match worker.run(Some(&root), &command) {
+                        Ok(_) => successes.push((root, path)),
+                        Err(error) if !worker.cancelled() => failures.push((path, error)),
+                        Err(_) => break,
+                    }
+                }
+                (successes, failures, worker.cancelled())
+            },
+            move |app, (successes, failures, cancelled)| {
+                if operation == "update" {
+                    app.incoming_diff = None;
+                    for (root, path) in &successes {
+                        if let Some(repo) = app.repositories.get_mut(root) {
+                            repo.incoming.retain(|file, _| !file.starts_with(path));
+                        }
+                    }
+                }
+                app.refresh(true);
+                app.batch_summary(&operation, total, successes.len(), failures, cancelled)
+            },
+        )
+    }
+
+    pub(super) fn batch_summary(
+        &mut self,
+        operation: &str,
+        total: usize,
+        succeeded: usize,
+        failures: Vec<(PathBuf, String)>,
+        cancelled: bool,
+    ) -> Result<(), String> {
+        if failures.is_empty() {
+            if !cancelled || succeeded > 0 {
+                self.notice(&format!("SVN {operation} · {succeeded}/{total}"), false);
+            }
+            return Ok(());
+        }
+        let summary = format!(
+            "SVN {operation} · {succeeded}/{total} {}",
+            self.tr("succeeded", "成功")
+        );
+        let details: Vec<_> = failures
+            .iter()
+            .map(|(path, error)| format!("{}: {}", path.display(), error.trim()))
+            .collect();
+        self.runner
+            .record(format!("{summary}\n{}", details.join("\n")));
+        self.render_output();
+        let names = short_repo_names(failures.iter().map(|(path, _)| path.as_path()));
+        let list = failures
+            .iter()
+            .map(|(path, _)| names[path.as_path()].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let list: String = if list.chars().count() > 360 {
+            format!("{}…", list.chars().take(359).collect::<String>())
+        } else {
+            list
+        };
+        Err(format!(
+            "{summary} · {} ({}): {list} · {}",
+            self.tr("failed", "失败"),
+            failures.len(),
+            self.tr("See SVN Output", "详见 SVN 输出")
+        ))
+    }
+
+    fn file_action(&mut self, action: &str, path: &Path) -> Result<(), String> {
+        let Some(root) = self.owner(path).map(Path::to_path_buf) else {
+            return Ok(());
+        };
+        let changelist = self
+            .change_at(path)
+            .and_then(|change| change.changelist.clone());
+        let target = svn::target(path);
+        let operands = [target];
+        let command = match action {
+            "add" => args(&["add", "--parents"], operands),
+            "delete" | "revert" => {
+                if path == root {
+                    return Err(self
+                        .tr("Choose a file or subdirectory", "请选择文件或子目录")
+                        .into());
+                }
+                let title = format!(
+                    "{} · {}",
+                    if action == "delete" {
+                        self.tr("Schedule deletion", "标记删除")
+                    } else {
+                        self.tr("Revert working changes", "还原本地改动")
+                    },
+                    path.display()
+                );
+                if !self.confirmed(&title)? {
+                    return Ok(());
+                }
+                args(&[action], operands)
+            }
+            "changelist" => {
+                let Some(list) = self.client.input(
+                    self.tr("SVN Changelist", "SVN Changelist"),
+                    changelist.as_deref().unwrap_or(""),
+                    false,
+                )?
+                else {
+                    return Ok(());
+                };
+                if list.trim().is_empty() || list.starts_with('-') {
+                    return Ok(());
+                }
+                args(&["changelist", &list], operands)
+            }
+            "unchangelist" => args(&["changelist", "--remove"], operands),
+            "ignore" => return self.ignore_path(&root, path),
+            _ => return Ok(()),
+        };
+        let result = self.run(Some(&root), &command);
+        self.refresh(false);
+        result.map(|_| ())
+    }
+
+    fn diff(&mut self, path: &Path) -> Result<(), String> {
+        let Some(root) = self.owner(path).map(Path::to_path_buf) else {
+            return Ok(());
+        };
+        let change = self.repositories[&root].changes.get(path);
+        let added = change.is_some_and(|change| change.item == "added" && !change.copied);
+        let text = if added {
+            String::new()
+        } else {
+            self.run(
+                Some(&root),
+                &args(&["cat", "-r", "BASE"], [svn::target(path)]),
+            )?
+            .text()?
+            .to_owned()
+        };
+        let right = if path.is_file() {
+            json!({"path":path,"title":self.tr("Working copy","工作副本")})
+        } else {
+            json!({"text":"","title":self.tr("Working copy","工作副本")})
+        };
+        self.client.call(
+            "winc/showDiff",
+            json!({"title":name(path),"left":{"text":text,"title":"BASE"},"right":right}),
+        )?;
+        Ok(())
+    }
+}

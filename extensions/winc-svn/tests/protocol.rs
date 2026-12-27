@@ -1,0 +1,2102 @@
+#[allow(dead_code)]
+#[path = "../src/protocol.rs"]
+mod protocol;
+
+use serde_json::{Value, json};
+use std::{
+    fs,
+    io::BufReader,
+    process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+fn find_node<'a>(nodes: &'a Value, id: &str) -> Option<&'a Value> {
+    nodes.as_array()?.iter().find_map(|node| {
+        if node["id"] == id {
+            Some(node)
+        } else {
+            find_node(&node["children"], id)
+        }
+    })
+}
+
+fn page_node<'a>(frame: &'a Value, id: &str) -> &'a Value {
+    find_node(&frame["params"]["nodes"], id).unwrap_or_else(|| panic!("missing {id}: {frame}"))
+}
+
+#[test]
+fn sidebar_follows_working_copy_metadata() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("winc-svn-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&root).unwrap();
+    let mut plugin = Command::new(env!("CARGO_BIN_EXE_winc-svn"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = plugin.stdin.take().unwrap();
+    let mut output = BufReader::new(plugin.stdout.take().unwrap());
+    let visible = |message: Value, expected: bool| {
+        assert_eq!(message["method"], "winc/setPageVisible");
+        assert_eq!(message["params"]["visible"], expected);
+    };
+    protocol::notify(
+        &mut input,
+        "winc/initialize",
+        json!({"workspace":{"path":root}}),
+    )
+    .unwrap();
+    let watch = protocol::read(&mut output).unwrap().unwrap();
+    assert_eq!(watch["method"], "winc/watchFiles");
+    protocol::request(&mut input, 99, "test/unused", json!({})).unwrap();
+    visible(protocol::read(&mut output).unwrap().unwrap(), false);
+    fs::create_dir(root.join(".svn")).unwrap();
+    fs::write(root.join(".svn/wc.db"), []).unwrap();
+    protocol::notify(
+        &mut input,
+        "winc/filesChanged",
+        json!({"files":[{"path":root.join(".svn/wc.db") }]}),
+    )
+    .unwrap();
+    loop {
+        let message = protocol::read(&mut output).unwrap().unwrap();
+        if message["method"] == "winc/setPageVisible" {
+            visible(message, true);
+            break;
+        }
+    }
+    protocol::notify(&mut input, "winc/pageOpened", json!({"page":"changes"})).unwrap();
+    loop {
+        let message = protocol::read(&mut output).unwrap().unwrap();
+        if message["method"] == "winc/render" {
+            break;
+        }
+    }
+    protocol::notify(&mut input, "winc/exit", json!({})).unwrap();
+    assert!(plugin.wait().unwrap().success());
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn svn(root: &std::path::Path, program: &str, args: &[&str]) -> String {
+    let mut command = Command::new(program);
+    if cfg!(target_os = "linux") {
+        command.env("LC_ALL", "C.UTF-8");
+    }
+    let output = command.current_dir(root).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{program} {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[test]
+fn real_svn_working_copies_commit_selected_changes() {
+    if ["svn", "svnadmin"]
+        .iter()
+        .any(|name| Command::new(name).arg("--version").output().is_err())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
+    let workspace = dir.join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    for name in ["alpha", "beta"] {
+        let repository = format!("repo-{name}");
+        svn(&dir, "svnadmin", &["create", &repository]);
+        let url = format!(
+            "file://{}",
+            dir.join(repository).to_string_lossy().replace('\\', "/")
+        );
+        let url = if cfg!(windows) {
+            url.replacen("file://", "file:///", 1)
+        } else {
+            url
+        };
+        svn(&workspace, "svn", &["checkout", &url, name]);
+        let copy = workspace.join(name);
+        fs::write(copy.join("测试.txt"), "base\n").unwrap();
+        svn(&copy, "svn", &["add", "测试.txt"]);
+        svn(&copy, "svn", &["commit", "-m", "seed"]);
+        svn(&copy, "svn", &["changelist", "demo", "测试.txt"]);
+        fs::write(copy.join("测试.txt"), "updated\n").unwrap();
+    }
+    fs::create_dir_all(workspace.join("gamma/.git")).unwrap();
+
+    let mut plugin = Command::new(env!("CARGO_BIN_EXE_winc-svn"))
+        .env("WINC_SVN_STATE_DIR", dir.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = plugin.stdin.take().unwrap();
+    let mut output = BufReader::new(plugin.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(Some(message)) = protocol::read(&mut output) {
+            if tx.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    let read = |predicate: &dyn Fn(&Value) -> bool| loop {
+        let message = rx.recv_timeout(std::time::Duration::from_secs(8)).unwrap();
+        if predicate(&message) {
+            break message;
+        }
+    };
+    protocol::notify(
+        &mut input,
+        "winc/initialize",
+        json!({"workspace":{"path":workspace}}),
+    )
+    .unwrap();
+    protocol::notify(&mut input, "winc/pageOpened", json!({"page":"changes"})).unwrap();
+    let render = read(&|v| v["method"] == "winc/render");
+    let tree = page_node(&render, "changes-tree");
+    let repos = tree["items"].as_array().unwrap();
+    assert_eq!(repos.len(), 2);
+    for repo in repos {
+        assert_eq!(repo["items"][0]["text"], "demo");
+        let file = &repo["items"][0]["items"][0];
+        assert_eq!(file["text"], "测试.txt");
+        protocol::notify(&mut input,"winc/change",json!({
+            "page":"changes","id":"changes-tree","item":file["id"],"property":"checked","value":true
+        })).unwrap();
+    }
+    protocol::notify(
+        &mut input,
+        "winc/input",
+        json!({"page":"changes","id":"message","value":"两仓库提交"}),
+    )
+    .unwrap();
+    protocol::notify(
+        &mut input,
+        "winc/click",
+        json!({"page":"changes","id":"commit"}),
+    )
+    .unwrap();
+    let pick = read(&|v| v["method"] == "winc/showPick");
+    protocol::write(
+        &mut input,
+        &json!({"jsonrpc":"2.0","id":pick["id"],"result":{"index":1}}),
+    )
+    .unwrap();
+    let outcome = read(&|v| v["method"] == "winc/notify");
+    assert_eq!(
+        outcome["params"]["message"], "SVN commit · 2/2",
+        "{outcome}"
+    );
+    for name in ["alpha", "beta"] {
+        let copy = workspace.join(name);
+        assert!(svn(&copy, "svn", &["status"]).trim().is_empty());
+        assert!(svn(&copy, "svn", &["log", "-l", "1", "测试.txt"]).contains("两仓库提交"));
+    }
+    protocol::notify(&mut input, "winc/exit", json!({})).unwrap();
+    assert!(plugin.wait().unwrap().success());
+}
+
+#[test]
+fn real_svn_text_conflict_uses_native_merge_protocol_and_blame() {
+    if ["svn", "svnadmin"]
+        .iter()
+        .any(|name| Command::new(name).arg("--version").output().is_err())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
+    svn(&dir, "svnadmin", &["create", "repo"]);
+    let url = format!(
+        "file://{}",
+        dir.join("repo").to_string_lossy().replace('\\', "/")
+    );
+    let url = if cfg!(windows) {
+        url.replacen("file://", "file:///", 1)
+    } else {
+        url
+    };
+    svn(&dir, "svn", &["checkout", &url, "a"]);
+    let a = dir.join("a");
+    let b = dir.join("b");
+    fs::write(a.join("file.txt"), "base\n").unwrap();
+    svn(&a, "svn", &["add", "file.txt"]);
+    svn(&a, "svn", &["commit", "-m", "seed"]);
+    svn(&dir, "svn", &["checkout", &url, "b"]);
+    fs::write(a.join("file.txt"), "incoming\n").unwrap();
+    svn(&a, "svn", &["commit", "-m", "remote change"]);
+    let file = b.join("file.txt");
+    fs::write(&file, "local\n").unwrap();
+    svn(&b, "svn", &["update", "--non-interactive"]);
+    assert!(svn(&b, "svn", &["status"]).starts_with('C'));
+
+    let mut plugin = Command::new(env!("CARGO_BIN_EXE_winc-svn"))
+        .env("WINC_SVN_STATE_DIR", dir.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = plugin.stdin.take().unwrap();
+    let mut output = BufReader::new(plugin.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(Some(message)) = protocol::read(&mut output) {
+            if tx.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    let read = |method: &str| loop {
+        let message = rx.recv_timeout(std::time::Duration::from_secs(12)).unwrap();
+        assert!(
+            message["method"] != "winc/notify" || message["params"]["level"] != "error",
+            "{message}"
+        );
+        if message["method"] == method {
+            break message;
+        }
+    };
+    protocol::notify(
+        &mut input,
+        "winc/initialize",
+        json!({"workspace":{"path":b}}),
+    )
+    .unwrap();
+    let status = read("winc/setStatus");
+    protocol::notify(&mut input, "winc/pageOpened", json!({"page":"changes"})).unwrap();
+    let render = read("winc/render");
+    let repo = &page_node(&render, "changes-tree")["items"][0];
+    // SVN may report its merge marker files as unversioned alongside the conflict.
+    let count = repo["count"].as_u64().unwrap();
+    let changes = if count == 1 {
+        "1 change".into()
+    } else {
+        format!("{count} changes")
+    };
+    assert_eq!(status["params"]["text"], format!("SVN · b · / ({changes})"));
+    let conflict = &repo["items"][0];
+    assert_eq!(conflict["text"], "Conflicts");
+    assert_eq!(conflict["checked"], false);
+    let file_id = &conflict["items"][0]["id"];
+    protocol::notify(
+        &mut input,
+        "winc/click",
+        json!({"page":"changes","id":"changes-tree","item":file_id}),
+    )
+    .unwrap();
+    let merge = read("winc/openMerge");
+    for key in ["ours", "theirs", "base"] {
+        assert!(
+            std::path::Path::new(merge["params"][key].as_str().unwrap()).is_file(),
+            "{merge}"
+        );
+    }
+    protocol::write(
+        &mut input,
+        &json!({"jsonrpc":"2.0","id":merge["id"],"result":{"document":7}}),
+    )
+    .unwrap();
+    fs::write(&file, "incoming\n").unwrap();
+    protocol::notify(
+        &mut input,
+        "winc/mergeResolved",
+        json!({"document":7,"path":file}),
+    )
+    .unwrap();
+    read("winc/setFileMarks");
+    assert!(svn(&b, "svn", &["status"]).trim().is_empty());
+
+    protocol::notify(
+        &mut input,
+        "winc/documentOpened",
+        json!({"document":7,"revision":1,"path":file,"text":"incoming\n"}),
+    )
+    .unwrap();
+    protocol::notify(
+        &mut input,
+        "winc/action",
+        json!({"action":"blame","context":{"path":file}}),
+    )
+    .unwrap();
+    let blame = read("winc/setDecorations");
+    assert_eq!(blame["params"]["items"][0]["id"], "svn-r2");
+    protocol::notify(
+        &mut input,
+        "winc/decorationClicked",
+        json!({"document":7,"id":"svn-r2","item":"log"}),
+    )
+    .unwrap();
+    let page = read("winc/runCommand");
+    protocol::write(
+        &mut input,
+        &json!({"jsonrpc":"2.0","id":page["id"],"result":{"ran":true}}),
+    )
+    .unwrap();
+    protocol::notify(&mut input, "winc/pageOpened", json!({"page":"history"})).unwrap();
+    let log = loop {
+        let message = read("winc/render");
+        if message["params"]["page"] == "history"
+            && find_node(&message["params"]["nodes"], "log-entries").is_some()
+        {
+            break message;
+        }
+    };
+    assert!(
+        log["params"]["nodes"].to_string().contains("remote change"),
+        "{log}"
+    );
+    protocol::notify(&mut input, "winc/exit", json!({})).unwrap();
+    assert!(plugin.wait().unwrap().success());
+}
+
+#[test]
+fn svnserve_authentication_retries_without_logging_the_password() {
+    use std::{
+        net::{TcpListener, TcpStream},
+        time::{Duration, Instant},
+    };
+
+    if ["svn", "svnadmin", "svnserve"]
+        .iter()
+        .any(|name| Command::new(name).arg("--version").output().is_err())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
+    svn(&dir, "svnadmin", &["create", "repo"]);
+    fs::write(dir.join("repo/conf/svnserve.conf"),"[general]\nanon-access = none\nauth-access = write\npassword-db = passwd\nrealm = Winc integration fixture\n").unwrap();
+    let password = "only-a-test-password-8421";
+    fs::write(
+        dir.join("repo/conf/passwd"),
+        format!("[users]\nfixture = {password}\n"),
+    )
+    .unwrap();
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = socket.local_addr().unwrap();
+    let port = address.port().to_string();
+    drop(socket);
+    struct Server(std::process::Child);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let server = Command::new("svnserve")
+        .current_dir(&dir)
+        .args([
+            "-d",
+            "--foreground",
+            "--listen-host",
+            "127.0.0.1",
+            "--listen-port",
+            &port,
+            "--root",
+            ".",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _server = Server(server);
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while TcpStream::connect(address).is_err() {
+        assert!(Instant::now() < deadline, "svnserve did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let copy = dir.join("authenticated");
+    let svn_path = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|path| path.join(if cfg!(windows) { "svn.exe" } else { "svn" }))
+        .find(|path| path.is_file())
+        .unwrap();
+    let mut plugin = Command::new(env!("CARGO_BIN_EXE_winc-svn"))
+        .env("WINC_SVN_STATE_DIR", dir.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = plugin.stdin.take().unwrap();
+    let mut output = BufReader::new(plugin.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(Some(message)) = protocol::read(&mut output) {
+            if tx.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    let read = |method: &str| loop {
+        let message = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(
+            !message.to_string().contains(password),
+            "password appeared in a plugin message"
+        );
+        assert!(
+            message["method"] != "winc/notify" || message["params"]["level"] != "error",
+            "{message}"
+        );
+        if message["method"] == method {
+            break message;
+        }
+    };
+    let answer = |input: &mut std::process::ChildStdin, ask: &Value, result: Value| {
+        protocol::write(
+            input,
+            &json!({"jsonrpc":"2.0","id":ask["id"],"result":result}),
+        )
+        .unwrap();
+    };
+    protocol::notify(
+        &mut input,
+        "winc/initialize",
+        json!({"settings":{"svnPath":svn_path}}),
+    )
+    .unwrap();
+    protocol::notify(&mut input, "winc/action", json!({"action":"checkout"})).unwrap();
+    let ask = read("winc/showInput");
+    answer(
+        &mut input,
+        &ask,
+        json!({"value":format!("svn://{address}/repo")}),
+    );
+    let ask = read("winc/showInput");
+    answer(&mut input, &ask, json!({"value":copy}));
+    let ask = read("winc/showInput");
+    assert_eq!(ask["params"]["title"], "SVN username");
+    answer(&mut input, &ask, json!({"value":"fixture"}));
+    let ask = read("winc/showInput");
+    assert_eq!(ask["params"]["password"], true);
+    answer(&mut input, &ask, json!({"value":password}));
+    let ask = read("winc/showPick");
+    answer(&mut input, &ask, json!({"index":0}));
+    // An initial empty-workspace status is in flight before checkout finishes.
+    loop {
+        let message = read("winc/setPageVisible");
+        if message["params"]["visible"] == true {
+            break;
+        }
+    }
+    assert!(copy.join(".svn/wc.db").is_file());
+    protocol::notify(&mut input, "winc/pageOpened", json!({"page":"output"})).unwrap();
+    let output = read("winc/render");
+    assert!(
+        output["params"]["nodes"]
+            .to_string()
+            .contains("svn checkout"),
+        "{output}"
+    );
+    protocol::notify(&mut input, "winc/exit", json!({})).unwrap();
+    assert!(plugin.wait().unwrap().success());
+}
+
+#[test]
+fn svn_externals_git_marks_and_non_text_conflicts() {
+    if ["svn", "svnadmin"]
+        .iter()
+        .any(|name| Command::new(name).arg("--version").output().is_err())
+    {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().to_path_buf();
+    svn(&dir, "svnadmin", &["create", "repo"]);
+    let url = format!(
+        "file://{}",
+        dir.join("repo").to_string_lossy().replace('\\', "/")
+    );
+    let url = if cfg!(windows) {
+        url.replacen("file://", "file:///", 1)
+    } else {
+        url
+    };
+    svn(
+        &dir,
+        "svn",
+        &[
+            "mkdir",
+            &format!("{url}/trunk"),
+            &format!("{url}/vendor"),
+            "-m",
+            "layout",
+        ],
+    );
+    svn(
+        &dir,
+        "svn",
+        &["checkout", &format!("{url}/trunk"), "upstream"],
+    );
+    let upstream = dir.join("upstream");
+    fs::write(upstream.join("binary.dat"), [0, 1]).unwrap();
+    fs::write(upstream.join("tree.txt"), "base\n").unwrap();
+    svn(&upstream, "svn", &["add", "binary.dat", "tree.txt"]);
+    svn(
+        &upstream,
+        "svn",
+        &[
+            "propset",
+            "svn:mime-type",
+            "application/octet-stream",
+            "binary.dat",
+        ],
+    );
+    svn(
+        &upstream,
+        "svn",
+        &["propset", "svn:externals", "^/vendor external", "."],
+    );
+    svn(&upstream, "svn", &["commit", "-m", "seed"]);
+
+    let workspace = dir.join("work");
+    fs::create_dir(&workspace).unwrap();
+    svn(
+        &workspace,
+        "svn",
+        &["checkout", &format!("{url}/trunk"), "copy"],
+    );
+    let root = workspace.join("copy");
+    let external = root.join("external");
+    assert!(external.join(".svn/wc.db").is_file());
+    let binary = root.join("binary.dat");
+    let tree = root.join("tree.txt");
+    fs::write(upstream.join("binary.dat"), [0, 2]).unwrap();
+    svn(&upstream, "svn", &["delete", "tree.txt"]);
+    svn(&upstream, "svn", &["commit", "-m", "incoming"]);
+    fs::write(&binary, [0, 3]).unwrap();
+    fs::write(&tree, "local edit\n").unwrap();
+    fs::write(external.join("untracked.txt"), "external\n").unwrap();
+    svn(&root, "svn", &["update", "--non-interactive"]);
+    assert!(svn(&root, "svn", &["status"]).contains("Tree conflicts: 1"));
+    let git = workspace.join("git");
+    fs::create_dir_all(git.join(".git")).unwrap();
+    fs::write(git.join("git-only.txt"), "outside SVN\n").unwrap();
+
+    let mut plugin = Command::new(env!("CARGO_BIN_EXE_winc-svn"))
+        .env("WINC_SVN_STATE_DIR", dir.join("state"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = plugin.stdin.take().unwrap();
+    let mut output = BufReader::new(plugin.stdout.take().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(Some(message)) = protocol::read(&mut output) {
+            if tx.send(message).is_err() {
+                break;
+            }
+        }
+    });
+    let read = |method: &str| loop {
+        let message = rx.recv_timeout(std::time::Duration::from_secs(12)).unwrap();
+        assert!(
+            message["method"] != "winc/notify" || message["params"]["level"] != "error",
+            "{message}"
+        );
+        if message["method"] == method {
+            break message;
+        }
+    };
+    let answer = |input: &mut std::process::ChildStdin, ask: &Value, result: usize| {
+        protocol::write(
+            input,
+            &json!({"jsonrpc":"2.0","id":ask["id"],"result":{"index":result}}),
+        )
+        .unwrap();
+    };
+    protocol::notify(
+        &mut input,
+        "winc/initialize",
+        json!({"workspace":{"path":workspace}}),
+    )
+    .unwrap();
+    let marks = read("winc/setFileMarks").to_string();
+    assert!(
+        marks.contains("binary.dat")
+            && !marks.contains("git-only")
+            && !marks.contains("untracked.txt"),
+        "{marks}"
+    );
+    protocol::notify(&mut input, "winc/pageOpened", json!({"page":"changes"})).unwrap();
+    let render = read("winc/render");
+    let tree_rows = page_node(&render, "changes-tree");
+    assert_eq!(
+        tree_rows["items"].as_array().unwrap().len(),
+        1,
+        "{tree_rows}"
+    );
+    protocol::notify(
+        &mut input,
+        "winc/action",
+        json!({"action":"merge","context":{"path":binary}}),
+    )
+    .unwrap();
+    answer(&mut input, &read("winc/showPick"), 2);
+    answer(&mut input, &read("winc/showPick"), 1);
+    read("winc/setFileMarks");
+    assert_eq!(fs::read(&binary).unwrap(), [0, 2]);
+    protocol::notify(
+        &mut input,
+        "winc/action",
+        json!({"action":"merge","context":{"path":tree}}),
+    )
+    .unwrap();
+    answer(&mut input, &read("winc/showPick"), 2);
+    answer(&mut input, &read("winc/showPick"), 1);
+    read("winc/setFileMarks");
+    assert!(!tree.exists());
+    let status = svn(&root, "svn", &["status", "--ignore-externals"]);
+    assert!(
+        !status.contains("Tree conflicts") && !status.contains("binary.dat"),
+        "{status}"
+    );
+    protocol::notify(&mut input, "winc/exit", json!({})).unwrap();
+    assert!(plugin.wait().unwrap().success());
+}
+
+struct Plugin {
+    child: std::process::Child,
+    input: std::process::ChildStdin,
+    messages: std::sync::mpsc::Receiver<Value>,
+}
+
+impl Plugin {
+    fn start(workspace: &std::path::Path, state: &std::path::Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_winc-svn"))
+            .env("WINC_SVN_STATE_DIR", state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let input = child.stdin.take().unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let (sender, messages) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            while let Ok(Some(message)) = protocol::read(&mut output) {
+                if sender.send(message).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut plugin = Self {
+            child,
+            input,
+            messages,
+        };
+        plugin.notify(
+            "winc/initialize",
+            json!({"workspace":{"path":workspace},"locale":"en-US"}),
+        );
+        plugin
+    }
+
+    fn notify(&mut self, method: &str, params: Value) {
+        protocol::notify(&mut self.input, method, params).unwrap();
+    }
+
+    fn click(&mut self, page: &str, id: &str) {
+        self.notify("winc/click", json!({"page":page,"id":id}));
+    }
+
+    fn until(&self, mut accepts: impl FnMut(&Value) -> bool) -> Value {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        loop {
+            let frame = self
+                .messages
+                .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                .expect("timed out waiting for SVN protocol");
+            if accepts(&frame) {
+                return frame;
+            }
+        }
+    }
+
+    fn next(&self, method: &str) -> Value {
+        self.until(|frame| frame["method"] == method)
+    }
+
+    fn render(&self, page: &str) -> Value {
+        self.until(|frame| frame["method"] == "winc/render" && frame["params"]["page"] == page)
+    }
+
+    fn settled(&self, page: &str) -> Value {
+        self.until(|frame| {
+            frame["method"] == "winc/render"
+                && frame["params"]["page"] == page
+                && find_node(&frame["params"]["nodes"], "svn-task").is_none()
+        })
+    }
+
+    fn open_changes(&mut self) -> Value {
+        self.notify("winc/pageOpened", json!({"page":"changes"}));
+        self.settled("changes")
+    }
+
+    fn row_action(&mut self, row: &Value, action: &str) {
+        self.notify(
+            "winc/treeAction",
+            json!({"page":"changes","id":"changes-tree",
+            "item":row["id"],"action":action}),
+        );
+    }
+
+    fn checked(&mut self, row: &Value, checked: bool) {
+        self.notify(
+            "winc/change",
+            json!({"page":"changes","id":"changes-tree",
+            "item":row["id"],"property":"checked","value":checked}),
+        );
+    }
+
+    fn answer(&mut self, frame: &Value, result: Value) {
+        protocol::write(
+            &mut self.input,
+            &json!({"jsonrpc":"2.0","id":frame["id"],"result":result}),
+        )
+        .unwrap();
+    }
+
+    fn finish(mut self) {
+        self.notify("winc/exit", json!({}));
+        assert!(self.child.wait().unwrap().success());
+    }
+}
+
+impl Drop for Plugin {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+fn available() -> bool {
+    ["svn", "svnadmin"].iter().all(|name| {
+        Command::new(name)
+            .arg("--version")
+            .output()
+            .is_ok_and(|result| result.status.success())
+    })
+}
+
+fn repo_url(repo: &std::path::Path) -> String {
+    let path = repo.to_string_lossy().replace('\\', "/");
+    if cfg!(windows) {
+        format!("file:///{path}")
+    } else {
+        format!("file://{path}")
+    }
+}
+
+fn create_copy(dir: &std::path::Path, repo: &str, copy: &std::path::Path) {
+    svn(dir, "svnadmin", &["create", repo]);
+    fs::create_dir_all(copy.parent().unwrap()).unwrap();
+    svn(
+        dir,
+        "svn",
+        &[
+            "checkout",
+            &repo_url(&dir.join(repo)),
+            copy.to_str().unwrap(),
+        ],
+    );
+}
+
+#[test]
+fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let left = workspace.join("left/copy");
+    let right = workspace.join("right/copy");
+    create_copy(temp.path(), "left-repo", &left);
+    create_copy(temp.path(), "right-repo", &right);
+    fs::write(workspace.join(".git"), "gitdir: fixture").unwrap();
+    for name in ["one.txt", "two.txt", "keep.txt"] {
+        fs::write(left.join(name), "base\n").unwrap();
+    }
+    svn(&left, "svn", &["add", "one.txt", "two.txt", "keep.txt"]);
+    svn(&left, "svn", &["commit", "-m", "seed tracked files"]);
+    svn(&left, "svn", &["changelist", "demo", "one.txt", "two.txt"]);
+    svn(&left, "svn", &["changelist", "keep", "keep.txt"]);
+    for name in ["one.txt", "two.txt", "keep.txt", "new.txt"] {
+        fs::write(left.join(name), "updated\n").unwrap();
+    }
+
+    let mut plugin = Plugin::start(&workspace, &temp.path().join("state"));
+    let file_marks = plugin.next("winc/setFileMarks");
+    assert!(
+        file_marks["params"]["marks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mark| mark["kind"] == "modified"
+                && mark["path"].as_str().unwrap().ends_with("one.txt"))
+    );
+    let status = plugin.next("winc/setStatus");
+    assert_eq!(status["params"]["text"], "SVN · 2 repositories (4 changes)");
+    plugin.notify(
+        "winc/documentOpened",
+        json!({"document":31,"revision":1,"path":left.join("one.txt"),"text":"updated\n"}),
+    );
+    let line_marks = plugin.next("winc/setLineMarks");
+    assert_eq!(line_marks["params"]["document"], 31);
+    assert_eq!(line_marks["params"]["marks"][0]["kind"], "modified");
+
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"changes","width":288,"height":500}),
+    );
+    let render = plugin.render("changes");
+    assert_eq!(page_node(&render, "changes-scroll")["grow"], true);
+    assert_eq!(page_node(&render, "repository")["compact"], true);
+    assert_eq!(page_node(&render, "repository")["icon"], "winc:folder");
+    for (id, icon) in [
+        ("update", "winc:sync"),
+        ("history", "winc:history"),
+        ("refresh", "winc:refresh"),
+        ("manage", "winc:list"),
+    ] {
+        let button = page_node(&render, id);
+        assert_eq!(button["icon"], icon);
+        assert_eq!(button["compact"], true);
+        assert!(button["tooltip"].is_string());
+    }
+    let labels = page_node(&render, "repository")["options"]
+        .as_array()
+        .unwrap();
+    let left_name: std::path::PathBuf = ["left", "copy"].into_iter().collect();
+    let right_name: std::path::PathBuf = ["right", "copy"].into_iter().collect();
+    assert_eq!(
+        labels,
+        &[
+            json!("All repositories"),
+            json!(left_name),
+            json!(right_name)
+        ]
+    );
+    assert_eq!(page_node(&render, "message")["multiline"], true);
+    assert_eq!(page_node(&render, "commit")["icon"], "winc:git-commit");
+    assert_eq!(page_node(&render, "messages")["icon"], "winc:clock");
+    assert!(
+        render["params"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| node["type"] == "separator")
+    );
+
+    let rows = &page_node(&render, "changes-tree")["items"][0]["items"];
+    let group = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["text"] == "demo")
+        .unwrap();
+    let keep = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["text"] == "keep")
+        .unwrap();
+    let untracked = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["text"] == "Unversioned")
+        .unwrap();
+    let tracked_id = group["items"][0]["id"].clone();
+    let new_id = untracked["items"][0]["id"].clone();
+    let group_id = group["id"].as_str().unwrap();
+    let keep_id = keep["id"].as_str().unwrap();
+    for checked in [true, false] {
+        plugin.notify("winc/change",json!({"page":"changes","id":"changes-tree","item":group_id,"property":"checked","value":checked}));
+        let render = plugin.render("changes");
+        let groups = page_node(&render, "changes-tree")["items"][0]["items"]
+            .as_array()
+            .unwrap();
+        let changed = groups.iter().find(|row| row["id"] == group_id).unwrap();
+        let unaffected = groups.iter().find(|row| row["id"] == keep_id).unwrap();
+        assert_eq!(changed["checked"], checked);
+        assert!(
+            changed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|row| row["checked"] == checked)
+        );
+        assert_eq!(unaffected["checked"], false);
+        assert_eq!(
+            page_node(&render, "commit")["text"],
+            if checked { "Commit (2)" } else { "Commit (0)" }
+        );
+    }
+
+    plugin.notify(
+        "winc/click",
+        json!({"page":"changes","id":"changes-tree","item":tracked_id}),
+    );
+    let diff = plugin.next("winc/showDiff");
+    assert_eq!(diff["params"]["left"]["title"], "BASE");
+    assert_eq!(diff["params"]["left"]["text"], "base\n");
+    plugin.answer(&diff, json!({}));
+    plugin.notify(
+        "winc/treeAction",
+        json!({"page":"changes","id":"changes-tree","action":"open-file","item":tracked_id}),
+    );
+    assert!(
+        plugin.next("winc/openFile")["params"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("one.txt")
+    );
+    plugin.notify(
+        "winc/click",
+        json!({"page":"changes","id":"changes-tree","item":new_id}),
+    );
+    assert!(
+        plugin.next("winc/openFile")["params"]["path"]
+            .as_str()
+            .unwrap()
+            .ends_with("new.txt")
+    );
+
+    plugin.notify(
+        "winc/action",
+        json!({"action":"diff","context":{"target":"file","path":left.join("one.txt")}}),
+    );
+    let diff = plugin.next("winc/showDiff");
+    assert_eq!(diff["params"]["left"]["text"], "base\n");
+    plugin.answer(&diff, json!({}));
+    plugin.notify(
+        "winc/action",
+        json!({"action":"revert","context":{"target":"file","path":left.join("one.txt")}}),
+    );
+    let confirm = plugin.next("winc/showPick");
+    plugin.answer(&confirm, json!({"index":1}));
+    plugin.render("changes");
+    assert_eq!(fs::read_to_string(left.join("one.txt")).unwrap(), "base\n");
+
+    plugin.notify(
+        "winc/action",
+        json!({"action":"folder-history","context":{"target":"folder","path":left}}),
+    );
+    let open = plugin.next("winc/runCommand");
+    assert_eq!(open["params"]["command"], "page:winc.svn.history");
+    plugin.answer(&open, json!({"ran":true}));
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":560,"height":300}),
+    );
+    let log = plugin.settled("history");
+    let columns = page_node(&log, "log-columns");
+    assert_eq!(columns["children"][0]["maxHeight"], 224);
+    let entries = page_node(&log, "log-entries");
+    assert_eq!(entries["items"].as_array().unwrap().len(), 1);
+    assert!(
+        entries["items"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("seed tracked files")
+    );
+    assert!(
+        entries["items"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .ends_with(left_name.to_str().unwrap())
+    );
+    plugin.notify("winc/change",json!({"page":"history","id":"log-entries","property":"selected","value":entries["items"][0]["id"]}));
+    let selected = plugin.render("history");
+    assert_eq!(page_node(&selected, "log-entries")["selected"], "rev:0");
+    assert_eq!(page_node(&selected, "log-detail")["style"], "card");
+    assert_eq!(
+        page_node(&selected, "log-changes")["items"][0]["mark"],
+        "added"
+    );
+    plugin.notify(
+        "winc/pageResized",
+        json!({"page":"history","width":559,"height":300}),
+    );
+    let stacked = plugin.render("history");
+    assert!(find_node(&stacked["params"]["nodes"], "log-columns").is_none());
+    assert_eq!(page_node(&stacked, "log-entries")["selected"], "rev:0");
+    plugin.click("history", "log-clear-path");
+    let all = plugin.settled("history");
+    assert!(find_node(&all["params"]["nodes"], "log-clear-path").is_none());
+    assert_eq!(page_node(&all, "log-repository")["value"], 0);
+    plugin.finish();
+}
+
+#[test]
+fn svn_batch_update_and_cleanup_continue_after_a_bad_repository() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    let bad = workspace.join("alpha");
+    let good = workspace.join("beta");
+    let writer = temp.path().join("writer");
+    create_copy(temp.path(), "bad-repo", &bad);
+    create_copy(temp.path(), "good-repo", &good);
+    svn(
+        temp.path(),
+        "svn",
+        &[
+            "checkout",
+            &repo_url(&temp.path().join("good-repo")),
+            writer.to_str().unwrap(),
+        ],
+    );
+    fs::create_dir(writer.join("nested")).unwrap();
+    fs::write(writer.join("received.txt"), "incoming\n").unwrap();
+    svn(&writer, "svn", &["add", "received.txt", "nested"]);
+    svn(&writer, "svn", &["commit", "-m", "incoming update"]);
+    fs::rename(
+        temp.path().join("bad-repo"),
+        temp.path().join("unavailable"),
+    )
+    .unwrap();
+
+    let mut plugin = Plugin::start(&workspace, &temp.path().join("state"));
+    plugin.notify("winc/pageOpened", json!({"page":"changes"}));
+    let clean = plugin.render("changes");
+    assert!(
+        page_node(&clean, "changes-scroll")["children"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("No local changes")
+    );
+    plugin.click("changes", "update");
+    let notice = plugin.next("winc/notify");
+    assert_eq!(notice["params"]["level"], "error");
+    let message = notice["params"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("update · 1/2 succeeded") && message.contains("alpha"),
+        "{message}"
+    );
+    assert_eq!(
+        fs::read_to_string(good.join("received.txt")).unwrap(),
+        "incoming\n"
+    );
+
+    fs::write(writer.join("nested/next.txt"), "next update\n").unwrap();
+    fs::write(writer.join("outside.txt"), "separate path\n").unwrap();
+    svn(&writer, "svn", &["add", "nested/next.txt", "outside.txt"]);
+    svn(&writer, "svn", &["commit", "-m", "scoped folder update"]);
+    let folder = good.join("nested");
+    plugin.notify(
+        "winc/action",
+        json!({
+            "action":"folder-update","context":{"target":"folder","path":folder}
+        }),
+    );
+    plugin.settled("changes");
+    assert_eq!(
+        fs::read_to_string(folder.join("next.txt")).unwrap(),
+        "next update\n"
+    );
+    assert!(!good.join("outside.txt").exists());
+    plugin.notify(
+        "winc/action",
+        json!({
+            "action":"folder-cleanup","context":{"target":"folder","path":folder}
+        }),
+    );
+    plugin.settled("changes");
+
+    let db = bad.join(".svn/wc.db");
+    fs::rename(&db, temp.path().join("bad-wc-backup.db")).unwrap();
+    fs::write(db, "invalid test database").unwrap();
+    plugin.click("changes", "manage");
+    let menu = plugin.next("winc/showPick");
+    plugin.answer(&menu, json!({"index":4}));
+    let cleanup = plugin.next("winc/notify");
+    assert!(
+        cleanup["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cleanup · 1/2 succeeded"),
+        "{cleanup}"
+    );
+
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = plugin.render("output");
+    assert!(find_node(&output["params"]["nodes"], "checkout").is_none());
+    assert!(find_node(&output["params"]["nodes"], "add-repo").is_none());
+    assert_eq!(page_node(&output, "clear-output")["icon"], "winc:clean");
+    assert_eq!(page_node(&output, "history")["icon"], "winc:history");
+    let payload = output["params"].to_string();
+    assert!(
+        payload.contains("cleanup · 1/2 succeeded")
+            && payload.contains("alpha")
+            && payload.contains("beta"),
+        "{output}"
+    );
+    let subfolder = std::path::Path::new("beta").join("nested");
+    assert!(
+        output["params"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| {
+                node["text"]
+                    .as_str()
+                    .and_then(|text| text.lines().next())
+                    .is_some_and(|line| {
+                        line.starts_with("$ svn cleanup")
+                            && line.ends_with(subfolder.to_str().unwrap())
+                    })
+            }),
+        "{output}"
+    );
+    plugin.click("output", "clear-output");
+    let cleared = plugin.render("output");
+    assert_eq!(page_node(&cleared, "clear-output")["disabled"], true);
+    assert!(cleared["params"]["nodes"].to_string().contains("0 entries"));
+    assert!(
+        cleared["params"]["nodes"]
+            .to_string()
+            .contains("SVN command output will appear here.")
+    );
+    plugin.finish();
+}
+
+fn first_repo(render: &Value) -> &Value {
+    &page_node(render, "changes-tree")["items"][0]
+}
+
+fn group<'a>(repo: &'a Value, title: &str) -> &'a Value {
+    repo["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["text"] == title)
+        .unwrap_or_else(|| panic!("missing {title}: {repo}"))
+}
+
+fn confirm(plugin: &mut Plugin) {
+    let ask = plugin.next("winc/showPick");
+    plugin.answer(&ask, json!({"index":1}));
+}
+
+#[test]
+fn commit_auto_adds_only_checked_items_and_rejects_a_new_conflict() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let edit = copy.join("edit.txt");
+    fs::write(&edit, "base\n").unwrap();
+    svn(&copy, "svn", &["add", "edit.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "base"]);
+    let peer = temp.path().join("peer");
+    svn(
+        temp.path(),
+        "svn",
+        &[
+            "checkout",
+            &repo_url(&temp.path().join("repo")),
+            peer.to_str().unwrap(),
+        ],
+    );
+    fs::write(&edit, "changed\n").unwrap();
+    fs::write(copy.join("include.txt"), "include\n").unwrap();
+    fs::write(copy.join("keep.txt"), "keep local\n").unwrap();
+    fs::create_dir(copy.join("new-dir")).unwrap();
+    fs::write(copy.join("new-dir/nested.txt"), "nested\n").unwrap();
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let first = plugin.open_changes();
+    let repo = first_repo(&first);
+    let new = group(repo, "Unversioned");
+    assert_eq!(new["checked"], false);
+    assert!(
+        new["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["checked"] == false)
+    );
+    plugin.checked(new, true);
+    let all = plugin.settled("changes");
+    assert_eq!(page_node(&all, "commit")["text"], "Commit (3)");
+    let new = group(first_repo(&all), "Unversioned");
+    let keep = new["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["text"] == "keep.txt")
+        .unwrap();
+    plugin.checked(keep, false);
+    plugin.settled("changes");
+    plugin.checked(&group(repo, "Changes")["items"][0], true);
+    let selected = plugin.settled("changes");
+    assert_eq!(page_node(&selected, "commit")["text"], "Commit (3)");
+    plugin.notify(
+        "winc/input",
+        json!({"page":"changes","id":"message","value":"auto add selected"}),
+    );
+
+    // The editor has not seen a file watch notification yet. The preflight must read fresh SVN status.
+    fs::write(peer.join("edit.txt"), "remote\n").unwrap();
+    svn(&peer, "svn", &["commit", "-m", "remote first"]);
+    svn(&copy, "svn", &["update", "--non-interactive"]);
+    plugin.click("changes", "commit");
+    confirm(&mut plugin);
+    let blocked = plugin
+        .until(|frame| frame["method"] == "winc/notify" && frame["params"]["level"] == "error");
+    assert!(
+        blocked["params"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("Resolve selected conflicts")
+    );
+    let status = svn(&copy, "svn", &["status"]);
+    assert!(
+        status
+            .lines()
+            .any(|line| line.starts_with('?') && line.ends_with("include.txt"))
+    );
+    assert!(!svn(&copy, "svn", &["log", "-r", "HEAD"]).contains("auto add selected"));
+
+    // Resolving the conflict keeps the previous selection, including its untracked items.
+    fs::write(&edit, "resolved\n").unwrap();
+    svn(
+        &copy,
+        "svn",
+        &["resolve", "--accept", "working", "edit.txt"],
+    );
+    plugin.click("changes", "refresh");
+    plugin.settled("changes");
+    plugin.click("changes", "commit");
+    confirm(&mut plugin);
+    let committed = plugin.until(|frame| {
+        frame["method"] == "winc/notify" && frame["params"]["message"] == "SVN commit · 1/1"
+    });
+    assert_eq!(committed["params"]["level"], "info");
+    assert!(svn(&copy, "svn", &["log", "-v", "-r", "HEAD"]).contains("/new-dir/nested.txt"));
+    assert!(svn(&copy, "svn", &["log", "-v", "-r", "HEAD"]).contains("/include.txt"));
+    assert_eq!(
+        svn(&copy, "svn", &["cat", "-r", "BASE", "edit.txt"]),
+        "resolved\n"
+    );
+    let status = svn(&copy, "svn", &["status"]);
+    assert!(
+        status
+            .lines()
+            .any(|line| line.starts_with('?') && line.ends_with("keep.txt"))
+    );
+    plugin.finish();
+}
+
+#[test]
+fn incoming_status_and_native_diff_are_read_only_until_update() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    for file in ["edit.txt", "remove.txt"] {
+        fs::write(copy.join(file), "before\n").unwrap();
+    }
+    svn(&copy, "svn", &["add", "edit.txt", "remove.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "base"]);
+    let peer = temp.path().join("peer");
+    svn(
+        temp.path(),
+        "svn",
+        &[
+            "checkout",
+            &repo_url(&temp.path().join("repo")),
+            peer.to_str().unwrap(),
+        ],
+    );
+    fs::write(peer.join("edit.txt"), "from HEAD\n").unwrap();
+    fs::write(peer.join("new @文件.txt"), "new file\n").unwrap();
+    svn(&peer, "svn", &["add", "new @文件.txt@"]);
+    svn(&peer, "svn", &["delete", "remove.txt"]);
+    svn(&peer, "svn", &["commit", "-m", "incoming changes"]);
+    fs::write(copy.join("edit.txt"), "local edits\n").unwrap();
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let first = plugin.open_changes();
+    assert!(
+        first_repo(&first)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["text"] != "Incoming")
+    );
+    plugin.row_action(first_repo(&first), "check-incoming");
+    let running = plugin.render("changes");
+    assert_eq!(page_node(&running, "cancel-task")["icon"], "winc:stop");
+    let refreshed = plugin.settled("changes");
+    assert_eq!(first_repo(&refreshed)["detail"], "/ · ↓ 3");
+    let incoming = group(first_repo(&refreshed), "Incoming");
+    assert!(incoming.get("checked").is_none());
+    let files = incoming["items"].as_array().unwrap();
+    for (name, mark, remote) in [
+        ("edit.txt", "modified", "from HEAD\n"),
+        ("remove.txt", "deleted", ""),
+        ("new @文件.txt", "added", "new file\n"),
+    ] {
+        let file = files.iter().find(|row| row["text"] == name).unwrap();
+        assert_eq!(file["mark"], mark);
+        assert!(file.get("checked").is_none());
+        plugin.notify(
+            "winc/click",
+            json!({"page":"changes","id":"changes-tree","item":file["id"]}),
+        );
+        let diff = plugin.next("winc/showDiff");
+        assert_eq!(diff["params"]["right"]["title"], "Remote HEAD");
+        assert_eq!(diff["params"]["right"]["text"], remote);
+        if name == "new @文件.txt" {
+            assert_eq!(diff["params"]["left"]["text"], "");
+        } else {
+            assert!(
+                diff["params"]["left"]["path"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(name)
+            );
+        }
+        plugin.answer(&diff, json!({}));
+        if mark != "deleted" {
+            plugin.settled("changes");
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(copy.join("edit.txt")).unwrap(),
+        "local edits\n"
+    );
+    assert!(!copy.join("new @文件.txt").exists());
+    plugin.click("changes", "update");
+    let updated = plugin.settled("changes");
+    assert!(
+        first_repo(&updated)["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["text"] != "Incoming")
+    );
+    assert_eq!(
+        fs::read_to_string(copy.join("new @文件.txt")).unwrap(),
+        "new file\n"
+    );
+    plugin.finish();
+}
+
+#[test]
+fn grouped_actions_and_ignore_editor_update_the_working_copy() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    for file in ["one", "two"] {
+        fs::write(copy.join(file), "base\n").unwrap();
+    }
+    svn(&copy, "svn", &["add", "one", "two"]);
+    svn(
+        &copy,
+        "svn",
+        &["propset", "svn:ignore", "*.bak\nold.tmp\n", "."],
+    );
+    svn(&copy, "svn", &["commit", "-m", "base and ignore rules"]);
+    svn(&copy, "svn", &["changelist", "chosen", "one"]);
+    for file in ["one", "two", "new", "extra"] {
+        fs::write(copy.join(file), "edited\n").unwrap();
+    }
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let first = plugin.open_changes();
+    plugin.row_action(group(first_repo(&first), "chosen"), "revert-group");
+    confirm(&mut plugin);
+    plugin.settled("changes");
+    assert_eq!(fs::read_to_string(copy.join("one")).unwrap(), "base\n");
+    assert_eq!(fs::read_to_string(copy.join("two")).unwrap(), "edited\n");
+    plugin.row_action(group(first_repo(&first), "Unversioned"), "add-group");
+    let added = plugin.until(|frame| {
+        frame["method"] == "winc/render"
+            && frame["params"]["page"] == "changes"
+            && find_node(&frame["params"]["nodes"], "svn-task").is_none()
+            && !frame["params"]["nodes"].to_string().contains("Unversioned")
+    });
+    assert!(
+        svn(&copy, "svn", &["status"])
+            .lines()
+            .any(|line| line.starts_with('A') && line.ends_with("extra"))
+    );
+
+    plugin.row_action(first_repo(&added), "edit-ignore");
+    let edit = plugin.next("winc/showPick");
+    let labels = edit["params"]["items"].as_array().unwrap();
+    let remove = labels
+        .iter()
+        .position(|label| label["label"] == "Remove rule  old.tmp")
+        .unwrap();
+    assert!(
+        labels
+            .iter()
+            .any(|label| label["label"] == "Remove rule  *.bak")
+    );
+    plugin.answer(&edit, json!({"index":remove}));
+    let edit = plugin.next("winc/showPick");
+    plugin.answer(&edit, json!({"index":1}));
+    let pattern = plugin.next("winc/showInput");
+    plugin.answer(&pattern, json!({"value":"*.cache"}));
+    let edit = plugin.next("winc/showPick");
+    plugin.answer(&edit, json!({"index":2}));
+    let edited = plugin.settled("changes");
+    assert_eq!(
+        svn(&copy, "svn", &["propget", "svn:ignore", "."]).trim(),
+        "*.bak\n*.cache"
+    );
+
+    plugin.row_action(first_repo(&edited), "revert-repo");
+    let revert = plugin.next("winc/showPick");
+    plugin.answer(&revert, json!({"index":0}));
+    plugin.row_action(first_repo(&edited), "revert-repo");
+    confirm(&mut plugin);
+    let clean = plugin.until(|frame| {
+        frame["method"] == "winc/render"
+            && frame["params"]["page"] == "changes"
+            && find_node(&frame["params"]["nodes"], "svn-task").is_none()
+            && frame["params"]["nodes"].to_string().contains("Unversioned")
+    });
+    assert!(
+        group(first_repo(&clean), "Unversioned")["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["text"] == "new")
+    );
+    assert_eq!(fs::read_to_string(copy.join("two")).unwrap(), "base\n");
+    assert_eq!(
+        svn(&copy, "svn", &["propget", "svn:ignore", "."]).trim(),
+        "*.bak\nold.tmp"
+    );
+    plugin.finish();
+}
+
+#[test]
+fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue() {
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    if !available() || Command::new("svnserve").arg("--version").output().is_err() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    svn(temp.path(), "svnadmin", &["create", "repo"]);
+    let seed = temp.path().join("seed");
+    svn(
+        temp.path(),
+        "svn",
+        &[
+            "checkout",
+            &repo_url(&temp.path().join("repo")),
+            seed.to_str().unwrap(),
+        ],
+    );
+    fs::write(seed.join("demo.txt"), "base\n").unwrap();
+    svn(&seed, "svn", &["add", "demo.txt"]);
+    svn(&seed, "svn", &["commit", "-m", "base"]);
+
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let address = listener.local_addr().unwrap();
+    drop(listener);
+    let port = address.port().to_string();
+    let mut server = Command::new("svnserve")
+        .current_dir(temp.path())
+        .args([
+            "-d",
+            "--foreground",
+            "--listen-host",
+            "127.0.0.1",
+            "--listen-port",
+            &port,
+            "--root",
+            ".",
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while TcpStream::connect(address).is_err() {
+        assert!(Instant::now() < deadline, "svnserve did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    svn(
+        temp.path(),
+        "svn",
+        &["checkout", &format!("svn://{address}/repo"), "copy"],
+    );
+    server.kill().unwrap();
+    server.wait().unwrap();
+    let copy = temp.path().join("copy");
+    let listener = TcpListener::bind(address).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let endpoint = copy.join("demo.txt");
+    fs::write(&endpoint, "edited\n").unwrap();
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    plugin.open_changes();
+    plugin.notify(
+        "winc/documentOpened",
+        json!({"document":7,"revision":1,"path":endpoint,"text":"edited\n"}),
+    );
+    plugin.next("winc/setLineMarks");
+
+    plugin.click("changes", "update");
+    let running = plugin.render("changes");
+    assert_eq!(page_node(&running, "cancel-task")["disabled"], false);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let connection = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "update did not connect to the stalled endpoint"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    plugin.notify(
+        "winc/documentChanged",
+        json!({"document":7,"revision":2,"text":"new in editor\n","modified":true}),
+    );
+    let update = plugin.next("winc/setLineMarks");
+    assert_eq!(update["params"]["revision"], 2);
+    plugin.notify(
+        "winc/input",
+        json!({"page":"changes","id":"message","value":"still editing"}),
+    );
+    plugin.click("changes", "update");
+    let busy = plugin.next("winc/notify");
+    assert_eq!(
+        busy["params"]["message"],
+        "An SVN operation is already running"
+    );
+    plugin.notify("winc/filesChanged", json!({"files":[{"path":endpoint}]}));
+    plugin.click("changes", "cancel-task");
+    let ready = plugin.settled("changes");
+    let cancelled = plugin.until(|frame| {
+        frame["method"] == "winc/notify" && frame["params"]["message"] == "SVN operation cancelled"
+    });
+    assert_eq!(cancelled["params"]["level"], "info");
+    assert_eq!(page_node(&ready, "message")["value"], "still editing");
+    assert_eq!(fs::read_to_string(endpoint).unwrap(), "edited\n");
+    // Keep the blocked socket open until the worker reports cancellation.
+    drop(connection);
+
+    plugin.click("changes", "history");
+    let open = plugin.next("winc/runCommand");
+    plugin.answer(&open, json!({"ran":true}));
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":700,"height":400}),
+    );
+    let running = plugin.render("history");
+    assert_eq!(page_node(&running, "cancel-task")["icon"], "winc:stop");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let log_connection = loop {
+        match listener.accept() {
+            Ok((socket, _)) => break socket,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                assert!(
+                    Instant::now() < deadline,
+                    "log did not connect to the stalled endpoint"
+                );
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(error) => panic!("{error}"),
+        }
+    };
+    plugin.click("history", "cancel-task");
+    plugin.until(|frame| {
+        frame["method"] == "winc/notify" && frame["params"]["message"] == "SVN operation cancelled"
+    });
+    plugin.settled("history");
+    drop(log_connection);
+
+    plugin.click("changes", "manage");
+    let menu = plugin.next("winc/showPick");
+    plugin.answer(&menu, json!({"index":4}));
+    let cleanup = plugin.until(|frame| {
+        frame["method"] == "winc/notify" && frame["params"]["message"] == "SVN cleanup · 1/1"
+    });
+    assert_eq!(cleanup["params"]["level"], "info");
+    plugin.finish();
+}
+
+fn pick_label(plugin: &mut Plugin, label: &str) {
+    let pick = plugin.next("winc/showPick");
+    let index = pick["params"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|row| row["label"] == label)
+        .unwrap_or_else(|| panic!("missing {label}: {pick}"));
+    plugin.answer(&pick, json!({"index":index}));
+}
+
+fn enter(plugin: &mut Plugin, value: &str) {
+    let input = plugin.next("winc/showInput");
+    plugin.answer(&input, json!({"value":value}));
+}
+
+fn notice_text(plugin: &Plugin, prefix: &str) {
+    plugin.until(|frame| {
+        frame["method"] == "winc/notify"
+            && frame["params"]["message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with(prefix))
+    });
+}
+
+fn layout_repo(dir: &std::path::Path) -> (String, std::path::PathBuf) {
+    svn(dir, "svnadmin", &["create", "repo"]);
+    let url = repo_url(&dir.join("repo"));
+    svn(
+        dir,
+        "svn",
+        &[
+            "mkdir",
+            &format!("{url}/trunk"),
+            &format!("{url}/branches"),
+            &format!("{url}/tags"),
+            "-m",
+            "layout",
+        ],
+    );
+    svn(dir, "svn", &["checkout", &format!("{url}/trunk"), "copy"]);
+    (url, dir.join("copy"))
+}
+
+#[test]
+fn branch_copy_switch_and_tag_work_on_a_real_repository() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (url, copy) = layout_repo(temp.path());
+    fs::write(copy.join("tracked.txt"), "committed trunk\n").unwrap();
+    svn(&copy, "svn", &["add", "tracked.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "seed"]);
+    svn(&copy, "svn", &["update"]);
+    fs::write(copy.join("tracked.txt"), "local draft\n").unwrap();
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let status = plugin.next("winc/setStatus");
+    assert_eq!(status["params"]["text"], "SVN · copy · trunk (1 change)");
+    let rendered = plugin.open_changes();
+    assert_eq!(first_repo(&rendered)["detail"], "trunk");
+
+    plugin.row_action(first_repo(&rendered), "branch-copy");
+    pick_label(&mut plugin, "Branch under branches/");
+    enter(&mut plugin, "feature @测试");
+    enter(&mut plugin, "create feature branch");
+    pick_label(&mut plugin, "Switch now");
+    let dirty = plugin.next("winc/showPick");
+    assert!(
+        dirty["params"]["title"]
+            .as_str()
+            .unwrap()
+            .contains("Local changes exist")
+    );
+    plugin.answer(&dirty, json!({"index":1}));
+    notice_text(&plugin, "SVN switch completed");
+    assert!(
+        svn(&copy, "svn", &["info", "--show-item", "url", "."])
+            .contains("/branches/feature%20@%E6%B5%8B%E8%AF%95")
+    );
+    assert_eq!(
+        fs::read_to_string(copy.join("tracked.txt")).unwrap(),
+        "local draft\n"
+    );
+    assert_eq!(
+        svn(&copy, "svn", &["cat", "-r", "BASE", "tracked.txt"]),
+        "committed trunk\n"
+    );
+
+    // Use the More menu on a single working copy and decline the optional switch.
+    plugin.click("changes", "manage");
+    pick_label(&mut plugin, "Create branch / tag");
+    pick_label(&mut plugin, "Tag under tags/");
+    enter(&mut plugin, "v1");
+    enter(&mut plugin, "tag release v1");
+    pick_label(&mut plugin, "Keep current working copy");
+    let branch = plugin.settled("changes");
+    assert_eq!(first_repo(&branch)["detail"], "branches/feature @测试");
+    assert_eq!(
+        svn(
+            &copy,
+            "svn",
+            &["cat", &format!("{url}/tags/v1/tracked.txt")]
+        ),
+        "committed trunk\n"
+    );
+
+    plugin.row_action(first_repo(&branch), "branch-switch");
+    let candidates = plugin.next("winc/showPick");
+    let labels = candidates["params"]["items"].as_array().unwrap();
+    assert!(
+        labels
+            .iter()
+            .any(|row| row["label"] == "Enter URL manually…")
+    );
+    let tag = labels
+        .iter()
+        .position(|row| row["label"] == "tags/v1")
+        .unwrap();
+    plugin.answer(&candidates, json!({"index":tag}));
+    // First decline the dirty switch, then exercise the typed URL path.
+    let dirty = plugin.next("winc/showPick");
+    plugin.answer(&dirty, json!({"index":0}));
+    let old = plugin.settled("changes");
+    assert_eq!(first_repo(&old)["detail"], "branches/feature @测试");
+    plugin.notify("winc/pageOpened", json!({"page":"history"}));
+    let log = plugin.settled("history");
+    assert!(
+        page_node(&log, "log-entries")["items"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("create feature branch")
+    );
+    plugin.row_action(first_repo(&old), "branch-switch");
+    pick_label(&mut plugin, "Enter URL manually…");
+    enter(&mut plugin, &format!("{url}/tags/v1"));
+    confirm(&mut plugin);
+    notice_text(&plugin, "SVN switch completed");
+    let log = plugin.settled("history");
+    assert!(
+        page_node(&log, "log-entries")["items"][0]["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("tag release v1")
+    );
+    assert!(
+        svn(&copy, "svn", &["info", "--show-item", "url", "."])
+            .trim()
+            .ends_with("/tags/v1")
+    );
+    assert_eq!(
+        fs::read_to_string(copy.join("tracked.txt")).unwrap(),
+        "local draft\n"
+    );
+    plugin.finish();
+}
+
+#[test]
+fn merge_preview_preserves_the_working_copy_and_conflict_opens_native_merge() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (url, copy) = layout_repo(temp.path());
+    let file = copy.join("same.txt");
+    fs::write(&file, "base\n").unwrap();
+    svn(&copy, "svn", &["add", "same.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "seed"]);
+    let source = format!("{url}/branches/feature");
+    svn(
+        &copy,
+        "svn",
+        &["copy", &format!("{url}/trunk"), &source, "-m", "branch"],
+    );
+    svn(&copy, "svn", &["switch", &source]);
+    fs::write(&file, "branch content\n").unwrap();
+    svn(&copy, "svn", &["commit", "-m", "branch edit"]);
+    let revision = svn(
+        &copy,
+        "svn",
+        &["info", "--show-item", "last-changed-revision", "same.txt"],
+    );
+    svn(&copy, "svn", &["switch", &format!("{url}/trunk")]);
+    fs::write(&file, "trunk content\n").unwrap();
+    svn(&copy, "svn", &["commit", "-m", "trunk edit"]);
+    svn(&copy, "svn", &["update"]);
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let rendered = plugin.open_changes();
+    plugin.row_action(first_repo(&rendered), "branch-merge");
+    pick_label(&mut plugin, "branches/feature");
+    pick_label(&mut plugin, "Specify revisions (-c)…");
+    let revision: u64 = revision.trim().parse().unwrap();
+    let range = format!("{revision}-{}", revision + 1);
+    enter(&mut plugin, &range);
+    let confirm_merge = plugin.next("winc/showPick");
+    assert!(
+        confirm_merge["params"]["items"][1]["label"]
+            .as_str()
+            .unwrap()
+            .contains("1 conflict"),
+        "{confirm_merge}"
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "trunk content\n");
+    assert!(svn(&copy, "svn", &["status"]).trim().is_empty());
+    plugin.answer(&confirm_merge, json!({"index":2}));
+    let open = plugin.next("winc/runCommand");
+    assert_eq!(open["params"]["command"], "page:winc.svn.output");
+    plugin.answer(&open, json!({"ran":true}));
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = plugin.render("output");
+    let serialized = output["params"]["nodes"].to_string();
+    assert!(
+        serialized.contains(&format!("--dry-run -c {range}")) && serialized.contains("same.txt"),
+        "{serialized}"
+    );
+
+    plugin.click("changes", "branch-continue");
+    confirm(&mut plugin);
+    notice_text(&plugin, "SVN merge completed");
+    assert!(
+        svn(&copy, "svn", &["status"])
+            .lines()
+            .any(|line| line.starts_with('C') && line.ends_with("same.txt"))
+    );
+    plugin.notify("winc/pageOpened", json!({"page":"changes"}));
+    let conflicted = plugin.settled("changes");
+    let row = &group(first_repo(&conflicted), "Conflicts")["items"][0];
+    plugin.notify(
+        "winc/click",
+        json!({"page":"changes","id":"changes-tree","item":row["id"]}),
+    );
+    let merge = plugin.next("winc/openMerge");
+    let text = |key: &str| fs::read_to_string(merge["params"][key].as_str().unwrap()).unwrap();
+    assert_eq!(text("ours"), "trunk content\n");
+    assert_eq!(text("theirs"), "branch content\n");
+    plugin.answer(&merge, json!({"document":45}));
+    fs::write(&file, "resolved by user\n").unwrap();
+    plugin.notify("winc/mergeResolved", json!({"document":45,"path": file}));
+    plugin.next("winc/setFileMarks");
+    assert!(
+        !svn(&copy, "svn", &["status"])
+            .lines()
+            .any(|line| line.starts_with('C'))
+    );
+    plugin.finish();
+}
+
+#[test]
+fn merging_all_eligible_revisions_uses_the_previewed_source_revision() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (url, copy) = layout_repo(temp.path());
+    let source = format!("{url}/branches/feature");
+    svn(
+        &copy,
+        "svn",
+        &["copy", &format!("{url}/trunk"), &source, "-m", "branch"],
+    );
+    svn(temp.path(), "svn", &["checkout", &source, "feature"]);
+    let feature = temp.path().join("feature");
+    fs::write(feature.join("reviewed.txt"), "ready to merge\n").unwrap();
+    svn(&feature, "svn", &["add", "reviewed.txt"]);
+    svn(&feature, "svn", &["commit", "-m", "reviewed change"]);
+    svn(&copy, "svn", &["update"]);
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let rendered = plugin.open_changes();
+    plugin.row_action(first_repo(&rendered), "branch-merge");
+    pick_label(&mut plugin, "branches/feature");
+    pick_label(&mut plugin, "All eligible revisions");
+    let preview = plugin.next("winc/showPick");
+    assert!(
+        preview["params"]["items"][1]["label"]
+            .as_str()
+            .unwrap()
+            .contains("1 affected path"),
+        "{preview}"
+    );
+    assert!(!copy.join("reviewed.txt").exists());
+
+    fs::write(feature.join("later.txt"), "arrived after preview\n").unwrap();
+    svn(&feature, "svn", &["add", "later.txt"]);
+    svn(&feature, "svn", &["commit", "-m", "later change"]);
+    plugin.answer(&preview, json!({"index":1}));
+    notice_text(&plugin, "SVN merge completed");
+    assert_eq!(
+        fs::read_to_string(copy.join("reviewed.txt")).unwrap(),
+        "ready to merge\n"
+    );
+    assert!(!copy.join("later.txt").exists());
+    assert!(
+        svn(&copy, "svn", &["propget", "svn:mergeinfo", "."]).contains("/branches/feature:2-3")
+    );
+    plugin.finish();
+}
+
+#[test]
+fn history_directories_comparison_and_patch_use_real_revision_content() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (_, copy) = layout_repo(temp.path());
+    fs::create_dir(copy.join("src")).unwrap();
+    fs::write(copy.join("src/source @.txt"), "before\n").unwrap();
+    fs::write(copy.join("remove.txt"), "removed\n").unwrap();
+    svn(&copy, "svn", &["add", "src", "remove.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "base files"]);
+    fs::write(copy.join("src/source @.txt"), "after\n").unwrap();
+    fs::write(copy.join("src/new.txt"), "added\n").unwrap();
+    fs::write(
+        copy.join("zz-patch.txt"),
+        format!("{}end of patch\n", "paged patch line 测试\n".repeat(3_000)),
+    )
+    .unwrap();
+    svn(&copy, "svn", &["add", "src/new.txt", "zz-patch.txt"]);
+    svn(&copy, "svn", &["delete", "remove.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "review changes"]);
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    plugin.open_changes();
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":800,"height":500}),
+    );
+    let log = plugin.settled("history");
+    let entries = &page_node(&log, "log-entries")["items"];
+    let base = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["text"] == "r2 · base files")
+        .unwrap()
+        .clone();
+    let head = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["text"] == "r3 · review changes")
+        .unwrap()
+        .clone();
+    let action = |plugin: &mut Plugin, id: &str, row: &Value, action: &str| {
+        plugin.notify(
+            "winc/treeAction",
+            json!({"page":"history","id":id,"item":row["id"],"action":action}),
+        )
+    };
+    plugin.notify(
+        "winc/click",
+        json!({"page":"history","id":"log-entries","item":head["id"]}),
+    );
+    let flat = plugin.settled("history");
+    let flat_src = page_node(&flat, "log-changes")["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["file"] == "source @.txt")
+        .unwrap();
+    assert_eq!(flat_src["detail"], "/trunk/src");
+    plugin.click("history", "log-path-layout");
+    let tree = plugin.settled("history");
+    let folder = &page_node(&tree, "log-changes")["items"][0]["items"][0];
+    assert_eq!(folder["text"], "src");
+    let entry = folder["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["file"] == "source @.txt")
+        .unwrap();
+    assert_eq!(entry["mark"], "modified");
+    assert!(entry["menu"].is_array());
+    assert_eq!(entry["id"], flat_src["id"]);
+    plugin.notify(
+        "winc/click",
+        json!({"page":"history","id":"log-changes","item":entry["id"]}),
+    );
+    let diff = plugin.next("winc/showDiff");
+    assert_eq!(diff["params"]["right"]["text"], "after\n");
+    plugin.answer(&diff, json!({}));
+    plugin.click("history", "log-path-layout");
+    let flat = plugin.settled("history");
+    assert!(
+        page_node(&flat, "log-changes")["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["file"] == "source @.txt")
+    );
+
+    action(&mut plugin, "log-entries", &base, "log-base");
+    let marked = plugin.settled("history");
+    let target = page_node(&marked, "log-entries")["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == head["id"])
+        .unwrap();
+    assert!(
+        target["menu"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|menu| menu["title"] == "Compare with base r2")
+    );
+    action(&mut plugin, "log-entries", &head, "log-compare");
+    let compare = plugin.settled("history");
+    let compared = page_node(&compare, "log-comparison")["items"]
+        .as_array()
+        .unwrap();
+    for (name, mark, left, right) in [
+        ("source @.txt", "modified", "before\n", "after\n"),
+        ("remove.txt", "deleted", "removed\n", ""),
+        ("new.txt", "added", "", "added\n"),
+    ] {
+        let file = compared.iter().find(|row| row["file"] == name).unwrap();
+        assert_eq!(file["mark"], mark);
+        action(&mut plugin, "log-comparison", file, "log-compared-diff");
+        let diff = plugin.next("winc/showDiff");
+        assert_eq!(diff["params"]["left"], json!({"title":"r2","text":left}));
+        assert_eq!(diff["params"]["right"], json!({"title":"r3","text":right}));
+        plugin.answer(&diff, json!({}));
+        plugin.settled("history");
+    }
+
+    action(&mut plugin, "log-entries", &head, "log-patch");
+    let patch = plugin.settled("history");
+    let raw = page_node(&patch, "log-detail")["children"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|node| node["type"] == "code")
+        .unwrap()["text"]
+        .as_str()
+        .unwrap();
+    for line in ["Index: trunk/src/source @.txt", "-before", "+after"] {
+        assert!(raw.lines().any(|row| row == line), "{raw}");
+    }
+    assert_eq!(page_node(&patch, "log-patch-previous")["disabled"], true);
+    plugin.click("history", "log-patch-next");
+    let last_page = plugin.settled("history");
+    assert_eq!(page_node(&last_page, "log-patch-next")["disabled"], true);
+    assert!(
+        page_node(&last_page, "log-detail")["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|node| {
+                node["type"] == "code" && node["text"].as_str().unwrap().contains("+end of patch\n")
+            })
+    );
+    plugin.finish();
+}

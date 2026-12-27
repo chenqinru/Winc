@@ -1,0 +1,181 @@
+use serde_json::{Value, json};
+use std::io::{self, BufRead, Write};
+
+const MAX_BODY: usize = 16 << 20;
+
+pub fn read(input: &mut impl BufRead) -> io::Result<Option<Value>> {
+    let mut length = None;
+    loop {
+        let mut line = String::new();
+        if input.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        if line.trim().is_empty() {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            length = value.trim().parse::<usize>().ok();
+        }
+    }
+    let length = length
+        .filter(|size| *size <= MAX_BODY)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Invalid Content-Length"))?;
+    let mut body = vec![0; length];
+    input.read_exact(&mut body)?;
+    serde_json::from_slice(&body)
+        .map(Some)
+        .map_err(io::Error::other)
+}
+
+pub fn write(output: &mut impl Write, message: &Value) -> io::Result<()> {
+    let body = serde_json::to_vec(message)?;
+    write!(output, "Content-Length: {}\r\n\r\n", body.len())?;
+    output.write_all(&body)?;
+    output.flush()
+}
+
+pub fn notify(output: &mut impl Write, method: &str, params: Value) -> io::Result<()> {
+    write(
+        output,
+        &json!({"jsonrpc":"2.0", "method":method, "params":params}),
+    )
+}
+
+pub fn request(output: &mut impl Write, id: u64, method: &str, params: Value) -> io::Result<()> {
+    write(
+        output,
+        &json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}),
+    )
+}
+
+use std::{
+    collections::VecDeque,
+    sync::mpsc::{self, Receiver, RecvTimeoutError},
+    time::Duration,
+};
+
+pub struct Client<W> {
+    output: W,
+    input: Receiver<Value>,
+    pending: VecDeque<Value>,
+    id: u64,
+}
+
+impl<W: Write> Client<W> {
+    pub fn new(output: W, input: Receiver<Value>) -> Self {
+        Self {
+            output,
+            input,
+            pending: VecDeque::new(),
+            id: 0,
+        }
+    }
+
+    pub fn next(&mut self, timeout: Duration) -> Result<Value, RecvTimeoutError> {
+        self.pending
+            .pop_front()
+            .map_or_else(|| self.input.recv_timeout(timeout), Ok)
+    }
+
+    pub fn notify(&mut self, method: &str, params: Value) {
+        let _ = notify(&mut self.output, method, params);
+    }
+
+    pub fn send(&mut self, method: &str, params: Value) -> io::Result<u64> {
+        self.id += 1;
+        request(&mut self.output, self.id, method, params)?;
+        Ok(self.id)
+    }
+
+    pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self
+            .send(method, params)
+            .map_err(|error| error.to_string())?;
+        loop {
+            let message = self
+                .input
+                .recv_timeout(Duration::from_secs(300))
+                .map_err(|error| error.to_string())?;
+            if message["id"] == id {
+                if let Some(error) = message["error"]["message"].as_str() {
+                    return Err(error.into());
+                }
+                return Ok(message["result"].clone());
+            }
+            if message["method"] == "winc/exit" {
+                self.pending.push_front(message);
+                return Err("Winc is closing".into());
+            }
+            if message.get("method").is_some() {
+                self.pending.push_back(message);
+            }
+        }
+    }
+
+    pub fn input(
+        &mut self,
+        title: &str,
+        value: &str,
+        password: bool,
+    ) -> Result<Option<String>, String> {
+        Ok(self.call(
+            "winc/showInput",
+            json!({"title":title,"value":value,"password":password}),
+        )?["value"]
+            .as_str()
+            .map(str::to_owned))
+    }
+
+    pub fn pick(
+        &mut self,
+        title: &str,
+        options: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Option<usize>, String> {
+        let items: Vec<_> = options
+            .into_iter()
+            .map(|label| json!({"label":label.as_ref()}))
+            .collect();
+        Ok(
+            self.call("winc/showPick", json!({"title":title,"items":items}))?["index"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok()),
+        )
+    }
+}
+
+pub fn listen(on_exit: impl Fn() + Send + 'static) -> Receiver<Value> {
+    let (sender, input) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut stdin = io::stdin().lock();
+        while let Ok(Some(message)) = read(&mut stdin) {
+            let exit = message["method"] == "winc/exit";
+            if exit {
+                on_exit();
+            }
+            if sender.send(message).is_err() || exit {
+                return;
+            }
+        }
+        on_exit();
+    });
+    input
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uses_utf8_byte_count_and_reads_consecutive_frames() {
+        let message = json!({"path":"目录/测试.txt"});
+        let mut wire = Vec::new();
+        write(&mut wire, &message).unwrap();
+        write(&mut wire, &message).unwrap();
+        let mut wire = wire.as_slice();
+        assert_eq!(read(&mut wire).unwrap(), Some(message.clone()));
+        assert_eq!(read(&mut wire).unwrap(), Some(message));
+        assert_eq!(read(&mut wire).unwrap(), None);
+    }
+}
