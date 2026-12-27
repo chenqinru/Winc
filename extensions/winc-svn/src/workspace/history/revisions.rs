@@ -432,7 +432,19 @@ pub(super) fn display_path<'a>(path: &'a str, worktree: Option<&str>) -> &'a str
 pub(super) struct ChangeRow<'a> {
     path: &'a str,
     file: bool,
+    fold_action: Option<char>,
     pub node: Value,
+}
+
+impl ChangeRow<'_> {
+    pub(super) fn with_mark(mut self, action: char) -> Self {
+        let mark = revision_mark(action);
+        self.node["mark"] = mark.into();
+        self.fold_action = self
+            .fold_action
+            .filter(|original| revision_mark(*original) == mark);
+        self
+    }
 }
 
 pub(super) fn change_row<'a>(id: String, change: &xml::LogChange, path: &'a str) -> ChangeRow<'a> {
@@ -448,14 +460,21 @@ pub(super) fn change_row<'a>(id: String, change: &xml::LogChange, path: &'a str)
         &change.path
     };
     let mut row = json!({"id":id,"text":text,"detail":detail,"tooltip":tooltip,"mark":revision_mark(change.action)});
-    if change.file() {
+    let file = change.file();
+    if file {
         row["file"] = text.into();
     } else {
         row["icon"] = "winc:folder".into();
     }
     ChangeRow {
         path,
-        file: change.file(),
+        file,
+        // Preserve property edits and copies as separate rows, even when their display marks agree.
+        fold_action: (!file
+            && matches!(change.action, 'A' | 'D' | 'R')
+            && !change.props_modified
+            && change.copy.is_none())
+        .then_some(change.action),
         node: row,
     }
 }
@@ -463,6 +482,7 @@ pub(super) fn change_row<'a>(id: String, change: &xml::LogChange, path: &'a str)
 #[derive(Default)]
 struct Directory {
     row: Option<Value>,
+    fold_action: Option<char>,
     files: Vec<Value>,
     folders: BTreeMap<String, Directory>,
 }
@@ -476,7 +496,13 @@ pub(super) fn file_rows(
         return rows.into_iter().map(|row| row.node).collect();
     }
     let mut root = Directory::default();
-    for ChangeRow { path, file, node } in rows {
+    for ChangeRow {
+        path,
+        file,
+        fold_action,
+        node,
+    } in rows
+    {
         // Leave the first slash in absolute paths. This keeps /src separate from a WC-relative src.
         let path_start = usize::from(path.starts_with('/'));
         let parts: Vec<_> = path[path_start..]
@@ -497,6 +523,7 @@ pub(super) fn file_rows(
             folder.files.push(node);
         } else {
             folder.row = Some(node);
+            folder.fold_action = fold_action;
         }
     }
     fold_tree(root, "", worktree, 0)
@@ -519,7 +546,13 @@ fn fold_tree(folder: Directory, parent: &str, worktree: Option<&str>, depth: usi
         .into_iter()
         .map(|(name, mut child)| {
             let mut chain = name;
-            while child.row.is_none() && child.files.is_empty() && child.folders.len() == 1 {
+            while child.files.is_empty() && child.folders.len() == 1 {
+                let (_, next) = child.folders.first_key_value().unwrap();
+                if child.row.is_some()
+                    && (child.fold_action.is_none() || child.fold_action != next.fold_action)
+                {
+                    break;
+                }
                 let (name, next) = child.folders.pop_first().unwrap();
                 chain.push('/');
                 chain.push_str(&name);
@@ -565,6 +598,7 @@ mod tests {
         xml::LogChange {
             path: path.into(),
             action,
+            props_modified: false,
             kind: if file {
                 xml::PathKind::File
             } else {
@@ -665,5 +699,84 @@ mod tests {
             format!("/ghhy/admin_code/src/api/{deep_path}")
         );
         assert_eq!(next["items"][0]["id"], "leaf");
+    }
+
+    #[test]
+    fn folds_plain_directory_chains_with_the_same_action() {
+        let prefix = Some("ghhy/admin_code");
+        for (action, mark) in [('A', "added"), ('D', "deleted"), ('R', "modified")] {
+            let changes = [
+                change("/ghhy/admin_code/src", action, false),
+                change("/ghhy/admin_code/src/main", action, false),
+                change("/ghhy/admin_code/src/main/java", action, false),
+                change("/ghhy/admin_code/src/main/java/Main.java", action, true),
+            ];
+            let rows = changes
+                .iter()
+                .enumerate()
+                .map(|(index, change)| {
+                    change_row(
+                        format!("change:{index}"),
+                        change,
+                        display_path(&change.path, prefix),
+                    )
+                })
+                .collect();
+            let tree = file_rows(rows, true, prefix);
+            assert_eq!(tree.len(), 1);
+            assert_eq!(tree[0]["text"], "src/main/java");
+            assert_eq!(tree[0]["id"], "change:2");
+            assert_eq!(tree[0]["tooltip"], changes[2].path);
+            assert_eq!(tree[0]["mark"], mark);
+            assert_eq!(tree[0]["items"][0]["id"], "change:3");
+        }
+    }
+
+    #[test]
+    fn keeps_directory_rows_with_different_actions_or_property_edits() {
+        for (parent, child) in [('M', 'A'), ('A', 'D'), ('M', 'R')] {
+            let parent = change("/src", parent, false);
+            let child = change("/src/main", child, false);
+            let rows = vec![
+                change_row("parent".into(), &parent, "src"),
+                change_row("child".into(), &child, "src/main"),
+            ];
+            let tree = file_rows(rows, true, Some(""));
+            assert_eq!(tree[0]["text"], "src");
+            assert_eq!(tree[0]["mark"], revision_mark(parent.action));
+            assert_eq!(tree[0]["items"][0]["id"], "child");
+            assert_eq!(tree[0]["items"][0]["mark"], revision_mark(child.action));
+        }
+
+        let log = xml::log(
+            r#"
+            <log><logentry revision="1"><paths>
+                <path kind="dir" action="A" prop-mods="false">/src</path>
+                <path kind="dir" action="A" prop-mods="true">/src/main</path>
+                <path kind="dir" action="A" prop-mods="false">/src/main/java</path>
+                <path kind="dir" action="A" prop-mods="false">/src/main/java/backend</path>
+            </paths></logentry></log>
+        "#,
+        )
+        .unwrap();
+        let rows = log[0]
+            .changes
+            .iter()
+            .map(|change| {
+                change_row(
+                    change.path.clone(),
+                    change,
+                    display_path(&change.path, Some("")),
+                )
+            })
+            .collect();
+        let tree = file_rows(rows, true, Some(""));
+        assert_eq!(tree[0]["text"], "src");
+        let main = &tree[0]["items"][0];
+        assert_eq!(main["id"], "/src/main");
+        assert_eq!(main["text"], "main");
+        assert_eq!(main["mark"], "added");
+        assert_eq!(main["items"][0]["text"], "java/backend");
+        assert_eq!(main["items"][0]["tooltip"], "/src/main/java/backend");
     }
 }

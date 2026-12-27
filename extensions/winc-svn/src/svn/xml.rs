@@ -197,6 +197,7 @@ pub fn diff_summary(xml: &str) -> Result<Vec<LogChange>, String> {
             Some(LogChange {
                 path: node.text()?.to_owned(),
                 action,
+                props_modified: node.attribute("props") == Some("modified"),
                 kind: if node.attribute("kind") == Some("file") {
                     PathKind::File
                 } else {
@@ -221,6 +222,7 @@ pub struct LogEntry {
 pub struct LogChange {
     pub path: String,
     pub action: char,
+    pub props_modified: bool,
     pub kind: PathKind,
     pub copy: Option<(String, u64)>,
 }
@@ -269,6 +271,7 @@ pub fn log(xml: &str) -> Result<Vec<LogEntry>, String> {
                         Some(LogChange {
                             path: path.text()?.into(),
                             action: path.attribute("action")?.chars().next()?,
+                            props_modified: path.attribute("prop-mods") == Some("true"),
                             kind: PathKind::read(path.attribute("kind")),
                             copy: path
                                 .attribute("copyfrom-path")

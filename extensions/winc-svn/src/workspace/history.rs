@@ -1196,6 +1196,7 @@ mod tests {
             .map(|(action, path)| xml::LogChange {
                 path: path.into(),
                 action,
+                props_modified: false,
                 kind: if path == "/src" {
                     xml::PathKind::Directory
                 } else {

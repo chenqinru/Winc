@@ -133,15 +133,15 @@ impl<W: Write + 'static> Workspace<W> {
                 .and_then(revisions::working_copy_prefix);
             let mut rows = Vec::new();
             for change in group.files.values() {
-                let mut display = change.latest.clone();
-                display.action = change.mark();
-                let path = revisions::display_path(&change.latest.path, prefix.as_deref());
-                let mut row = revisions::change_row(group.file_id(change), &display, path);
-                if display.file() {
+                let latest = change.latest;
+                let action = change.mark();
+                let path = revisions::display_path(&latest.path, prefix.as_deref());
+                let mut row =
+                    revisions::change_row(group.file_id(change), latest, path).with_mark(action);
+                if latest.file() {
                     file_count += 1;
-                    row.node["menu"] = self.history_file_menu(
-                        display.action == 'D' && change.entry.commit.revision == new,
-                    );
+                    row.node["menu"] = self
+                        .history_file_menu(action == 'D' && change.entry.commit.revision == new);
                 }
                 rows.push(row);
             }
