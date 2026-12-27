@@ -73,6 +73,30 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn render_status(&mut self) {
+        if let Some((activity, cancelled)) = self.job_progress() {
+            let full = format!("SVN · {activity}…");
+            let text = if full.chars().nth(48).is_some() {
+                full.chars().take(47).chain(['…']).collect::<String>()
+            } else {
+                full.clone()
+            };
+            let tooltip = if cancelled {
+                full
+            } else {
+                format!(
+                    "{full}\n{}",
+                    self.tr(
+                        "Click to cancel the current SVN task",
+                        "点击取消当前 SVN 任务"
+                    )
+                )
+            };
+            self.client.notify(
+                "winc/setStatus",
+                json!({"id":"svn","text":text,"tooltip":tooltip}),
+            );
+            return;
+        }
         let count = self.repositories.len();
         if count == 0 && !self.always_visible {
             self.client

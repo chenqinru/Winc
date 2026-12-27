@@ -56,7 +56,7 @@ impl<W: Write + 'static> Workspace<W> {
         let draft = self.message.clone();
         let written = message.clone();
         self.start_job(
-            self.tr("SVN commit", "SVN 提交"),
+            self.tr("Committing", "正在提交"),
             move |worker| {
                 let mut result = CommitResult::default();
                 // Validate every selected repo before any add or commit can have side effects.

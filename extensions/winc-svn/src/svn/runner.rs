@@ -25,11 +25,51 @@ pub struct Auth {
     pub password: Option<String>,
     pub trust: Vec<&'static str>,
     pub no_cache: bool,
+    pub remember: bool,
+}
+
+impl Auth {
+    fn configure(&self, command: &mut Command, options: &[String]) {
+        if let Some(username) = &self.username {
+            command.arg("--username").arg(username);
+        }
+        if self.password.is_some() {
+            command.arg("--password-from-stdin");
+        }
+        if !self.trust.is_empty() {
+            command.arg(format!(
+                "--trust-server-cert-failures={}",
+                self.trust.join(",")
+            ));
+        }
+        if self.no_cache {
+            command.arg("--no-auth-cache");
+        }
+        if self.remember {
+            command.args([
+                "--config-option",
+                "servers:global:store-passwords=yes",
+                "--config-option",
+                "servers:global:store-auth-creds=yes",
+            ]);
+        }
+        if (self.password.is_some() || !self.trust.is_empty())
+            && matches!(
+                options.first().map(String::as_str),
+                Some("checkout" | "update" | "switch")
+            )
+            && !options.iter().any(|arg| arg == "--ignore-externals")
+        {
+            // CLI credentials and trust flags apply to the entire invocation, including externals.
+            command.arg("--ignore-externals");
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
     Authentication,
+    Forbidden,
     Certificate(Vec<&'static str>),
     Upgrade,
     Other,
@@ -39,6 +79,26 @@ pub fn classify(stderr: &str) -> Failure {
     let message = stderr.to_ascii_lowercase();
     if message.contains("e155036") {
         return Failure::Upgrade;
+    }
+    if [
+        "403 forbidden",
+        "403 (forbidden)",
+        "access forbidden",
+        "authorization failed",
+        "item is not readable",
+    ]
+    .iter()
+    .any(|reason| message.contains(reason))
+        || message.lines().any(|line| {
+            line.contains("access to ") && line.trim_end_matches(['.', ' ']).ends_with(" forbidden")
+        })
+        || message.contains("http status 403")
+        || message.contains("status code 403")
+        || message.contains("http error 403")
+        || message.contains("http/1.1 403")
+        || message.contains("http/2 403")
+    {
+        return Failure::Forbidden;
     }
     if message.contains("e230001") || message.contains("e175013") && message.contains("certificate")
     {
@@ -51,6 +111,7 @@ pub fn classify(stderr: &str) -> Failure {
             ("not yet valid", "not-yet-valid"),
             ("does not match", "cn-mismatch"),
             ("hostname mismatch", "cn-mismatch"),
+            ("issued for a different hostname", "cn-mismatch"),
             ("other error", "other"),
         ] {
             if message.contains(needle) && !failures.contains(&flag) {
@@ -175,26 +236,22 @@ impl Runner {
 
     /// Non-interactive SVN trust flags are temporary even when auth caching is enabled.
     /// Only this read-only probe answers Subversion's native permanent-trust prompt.
-    pub fn remember_certificate(&mut self, cwd: Option<&Path>, error: &str) -> bool {
-        if stopped(&self.cancelled) {
+    pub fn remember_certificate(
+        &mut self,
+        cwd: Option<&Path>,
+        url: &str,
+        fingerprint: Option<&str>,
+    ) -> bool {
+        if stopped(&self.cancelled) || !url.starts_with("https://") {
             return false;
         }
-        let url = error
-            .split(|ch: char| ch.is_whitespace() || "\"'<>".contains(ch))
-            .find(|part| part.starts_with("https://") && !part.contains("***@"));
-        let Some((program, url)) = resolve_executable(&self.executable).zip(url) else {
+        let Some(program) = resolve_executable(&self.executable) else {
             return false;
         };
         let mut command = Command::new(program);
-        command.args([
-            "info",
-            "--force-interactive",
-            "--xml",
-            "--",
-            &super::peg(url),
-        ]);
+        command.args(["info", "--force-interactive", "--xml", "--", url]);
         configure(&mut command, cwd);
-        let result = accept_certificate(command, &self.cancelled);
+        let result = accept_certificate(command, &self.cancelled, fingerprint);
         let accepted = result.as_ref().is_ok_and(|(accepted, _)| *accepted);
         self.record(format!(
             "$ svn info {url} · TLS trust cache\n{}",
@@ -207,30 +264,86 @@ impl Runner {
         accepted
     }
 
+    pub fn certificate_fingerprint(&self, url: &str) -> Option<String> {
+        self.probe(url, |text, _| reported_fingerprint(text))
+    }
+
+    pub fn authentication_realm(
+        &self,
+        url: &str,
+        trust: &[&str],
+        fingerprint: Option<&str>,
+    ) -> Option<String> {
+        let mut accepted = false;
+        self.probe(url, |text, input| {
+            if let Some(realm) = reported_realm(text) {
+                return Some(realm.to_owned());
+            }
+            if !accepted
+                && !trust.is_empty()
+                && certificate_prompt_matches(text, "(t)emporarily", fingerprint)
+                && matches!(classify(&format!("E230001 {text}")), Failure::Certificate(flags)
+                    if flags.iter().all(|flag| trust.contains(flag)))
+                && let Some(input) = input
+            {
+                accepted = writeln!(input, "t").is_ok();
+            }
+            None
+        })
+    }
+
+    fn probe(
+        &self,
+        url: &str,
+        mut inspect: impl FnMut(&str, &mut Option<std::process::ChildStdin>) -> Option<String>,
+    ) -> Option<String> {
+        if stopped(&self.cancelled) {
+            return None;
+        }
+        let program = resolve_executable(&self.executable)?;
+        let mut command = Command::new(program);
+        command.args([
+            "info",
+            "--force-interactive",
+            "--no-auth-cache",
+            "--xml",
+            "--",
+            url,
+        ]);
+        configure(&mut command, None);
+        let mut probe = PromptProbe::start(command).ok()?;
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut buffer = Vec::new();
+        while !stopped(&self.cancelled) && Instant::now() < deadline {
+            match probe.chunks.recv_timeout(Duration::from_millis(30)) {
+                Ok(bytes) => {
+                    buffer.extend(bytes);
+                    if let Some(value) =
+                        inspect(&String::from_utf8_lossy(&buffer), &mut probe.input)
+                    {
+                        return Some(value);
+                    }
+                    if buffer.len() > 16_384 {
+                        return None;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+        None
+    }
+
     fn execute(&mut self, cwd: Option<&Path>, args: &[String], auth: &Auth) -> Output {
         let started = Instant::now();
         let program = resolve_executable(&self.executable);
         let mut command = Command::new(program.as_deref().unwrap_or(&self.executable));
         let (options, targets) = args
             .iter()
-            .position(|arg| arg == "--")
+            .rposition(|arg| arg == "--")
             .map_or((args, &[][..]), |at| args.split_at(at));
         command.args(options).arg("--non-interactive");
-        if let Some(username) = &auth.username {
-            command.arg("--username").arg(username);
-        }
-        if auth.password.is_some() {
-            command.arg("--password-from-stdin");
-        }
-        if !auth.trust.is_empty() {
-            command.arg(format!(
-                "--trust-server-cert-failures={}",
-                auth.trust.join(",")
-            ));
-        }
-        if auth.no_cache {
-            command.arg("--no-auth-cache");
-        }
+        auth.configure(&mut command, options);
         command.args(targets);
         configure(&mut command, cwd);
         let result = if program.is_some() {
@@ -286,6 +399,34 @@ impl Runner {
             success,
         }
     }
+}
+
+pub fn reported_realm(message: &str) -> Option<&str> {
+    message.split_inclusive('\n').find_map(|line| {
+        let line = line.strip_suffix('\n')?;
+        let realm = line.trim().strip_prefix("Authentication realm:")?.trim();
+        (!realm.is_empty()).then_some(realm)
+    })
+}
+
+pub fn reported_fingerprint(message: &str) -> Option<String> {
+    message.split_inclusive('\n').find_map(|line| {
+        let (name, value) = line
+            .strip_suffix('\n')?
+            .trim()
+            .trim_start_matches('-')
+            .trim()
+            .split_once(':')?;
+        let value = value.trim();
+        (name.to_ascii_lowercase().ends_with("fingerprint") && !value.is_empty())
+            .then(|| value.to_ascii_lowercase())
+    })
+}
+
+fn certificate_prompt_matches(text: &str, choice: &str, fingerprint: Option<&str>) -> bool {
+    text.contains(choice)
+        && fingerprint
+            .is_none_or(|expected| reported_fingerprint(text).as_deref() == Some(expected))
 }
 
 fn configure(command: &mut Command, cwd: Option<&Path>) {
@@ -445,37 +586,69 @@ fn capture(
     })
 }
 
-fn accept_certificate(
-    mut command: Command,
-    cancelled: &AtomicBool,
-) -> std::io::Result<(bool, ExitStatus)> {
-    let mut child = command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut input = child.stdin.take();
-    let mut error = child.stderr.take().unwrap();
-    let (sender, chunks) = mpsc::channel();
-    let reader = thread::spawn(move || {
-        let mut buffer = [0u8; 2048];
-        while let Ok(n @ 1..) = error.read(&mut buffer) {
-            if sender.send(buffer[..n].to_vec()).is_err() {
-                break;
+struct PromptProbe {
+    child: std::process::Child,
+    input: Option<std::process::ChildStdin>,
+    chunks: mpsc::Receiver<Vec<u8>>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+
+impl PromptProbe {
+    fn start(mut command: Command) -> std::io::Result<Self> {
+        let mut child = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.take();
+        let mut error = child.stderr.take().unwrap();
+        let (sender, chunks) = mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut buffer = [0u8; 2048];
+            while let Ok(n @ 1..) = error.read(&mut buffer) {
+                if sender.send(buffer[..n].to_vec()).is_err() {
+                    break;
+                }
             }
+        });
+        Ok(Self {
+            child,
+            input,
+            chunks,
+            reader: Some(reader),
+        })
+    }
+}
+
+impl Drop for PromptProbe {
+    fn drop(&mut self) {
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            stop_child(&mut self.child);
         }
-    });
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+    }
+}
+
+fn accept_certificate(
+    command: Command,
+    cancelled: &AtomicBool,
+    fingerprint: Option<&str>,
+) -> std::io::Result<(bool, ExitStatus)> {
+    let mut probe = PromptProbe::start(command)?;
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut tail = Vec::new();
     let mut accepted = false;
     while !stopped(cancelled) && Instant::now() < deadline {
-        match chunks.recv_timeout(Duration::from_millis(30)) {
+        match probe.chunks.recv_timeout(Duration::from_millis(30)) {
             Ok(bytes) => {
                 tail.extend(bytes);
-                if tail
-                    .windows(b"(p)ermanently?".len())
-                    .any(|entry| entry == b"(p)ermanently?")
-                    && let Some(mut input) = input.take()
+                if certificate_prompt_matches(
+                    &String::from_utf8_lossy(&tail),
+                    "(p)ermanently?",
+                    fingerprint,
+                ) && let Some(mut input) = probe.input.take()
                 {
                     accepted = writeln!(input, "p").is_ok();
                 }
@@ -484,8 +657,7 @@ fn accept_certificate(
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(status) = child.try_wait()? {
-                    let _ = reader.join();
+                if let Some(status) = probe.child.try_wait()? {
                     return Ok((accepted, status));
                 }
                 thread::sleep(Duration::from_millis(15));
@@ -493,9 +665,8 @@ fn accept_certificate(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
     }
-    stop_child(&mut child);
-    let status = child.wait()?;
-    let _ = reader.join();
+    stop_child(&mut probe.child);
+    let status = probe.child.wait()?;
     Ok((accepted, status))
 }
 
@@ -519,6 +690,13 @@ mod tests {
             classify("svn: E170001: Authentication failed"),
             Failure::Authentication
         );
+        for error in [
+            "svn: E170001: HTTP 403 Forbidden",
+            "svn: E215004: Access forbidden",
+            "svn: E170001: Authorization failed",
+        ] {
+            assert_eq!(classify(error), Failure::Forbidden);
+        }
         assert_eq!(
             classify("svn: E155036: Please see svn upgrade"),
             Failure::Upgrade
@@ -528,8 +706,72 @@ mod tests {
             Failure::Certificate(vec!["expired", "cn-mismatch"])
         );
         assert_eq!(
+            classify(
+                "svn: E230001: Server SSL certificate verification failed: certificate issued for a different hostname, issuer is not trusted"
+            ),
+            Failure::Certificate(vec!["unknown-ca", "cn-mismatch"])
+        );
+        assert_eq!(
             redact("https://admin:secret@server/a secret", Some("secret")),
             "https://***@server/a ***"
         );
+    }
+
+    #[test]
+    fn credential_persistence_is_opt_in_and_passwords_stay_off_argv() {
+        let mut command = Command::new("svn");
+        Auth {
+            username: Some("fixture".into()),
+            password: Some("fixture-secret".into()),
+            remember: true,
+            ..Auth::default()
+        }
+        .configure(&mut command, &["update".into()]);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(
+            args,
+            [
+                "--username",
+                "fixture",
+                "--password-from-stdin",
+                "--config-option",
+                "servers:global:store-passwords=yes",
+                "--config-option",
+                "servers:global:store-auth-creds=yes",
+                "--ignore-externals"
+            ]
+        );
+        let mut command = Command::new("svn");
+        Auth {
+            password: Some("fixture-secret".into()),
+            no_cache: true,
+            ..Auth::default()
+        }
+        .configure(&mut command, &["log".into()]);
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["--password-from-stdin", "--no-auth-cache"]
+        );
+    }
+
+    #[test]
+    fn tls_probe_only_answers_the_expected_certificate_prompt() {
+        let prompt = "Certificate information:\r\n - Fingerprint: A1:B2\r\n(R)eject, accept (t)emporarily or accept (p)ermanently? ";
+        assert_eq!(reported_fingerprint(prompt).as_deref(), Some("a1:b2"));
+        assert!(certificate_prompt_matches(
+            prompt,
+            "(t)emporarily",
+            Some("a1:b2")
+        ));
+        assert!(!certificate_prompt_matches(
+            prompt,
+            "(p)ermanently?",
+            Some("a1:b3")
+        ));
+        assert_eq!(
+            reported_realm("Authentication realm: <svn://server:3690> Team\r\nPassword:"),
+            Some("<svn://server:3690> Team")
+        );
+        assert!(reported_realm("Authentication realm: partial").is_none());
     }
 }

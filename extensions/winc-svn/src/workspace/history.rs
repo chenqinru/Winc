@@ -33,19 +33,24 @@ impl History {
     }
     pub(super) fn set_filter(&mut self, filter: &str) {
         self.filter = filter.to_owned();
-        if self.selected.is_some_and(|index| {
-            !matches_filter(
-                &self.entries[index].commit,
-                &self.filter.trim().to_lowercase(),
-            )
-        }) {
-            self.selected = None;
+        self.ensure_selection();
+    }
+
+    fn ensure_selection(&mut self) {
+        let filter = self.filter.trim().to_lowercase();
+        let visible = |entry: &Entry| matches_filter(&entry.commit, &filter);
+        if !self
+            .selected
+            .and_then(|index| self.entries.get(index))
+            .is_some_and(visible)
+        {
+            self.selected = self.entries.iter().position(visible);
             self.extra = None;
         }
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub(super) enum Target {
     #[default]
     All,
@@ -137,6 +142,23 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn load_history(&mut self, target: Target) -> Result<(), String> {
+        self.load_history_select(target, None)
+    }
+
+    pub(super) fn open_recent_revision(
+        &mut self,
+        root: PathBuf,
+        revision: u64,
+    ) -> Result<(), String> {
+        self.open_page("history")?;
+        self.load_history_select(Target::Repository(root), Some(revision))
+    }
+
+    fn load_history_select(
+        &mut self,
+        target: Target,
+        requested: Option<u64>,
+    ) -> Result<(), String> {
         self.require_idle()?;
         self.pending_history = false;
         if !self.history.initialized {
@@ -160,7 +182,7 @@ impl<W: Write + 'static> Workspace<W> {
             .collect();
         let job_target = target.clone();
         self.start_job(
-            self.tr("SVN log", "SVN 日志"),
+            self.tr("Loading log", "正在加载日志"),
             move |worker| {
                 let mut streams = Vec::new();
                 let mut error = None;
@@ -186,17 +208,58 @@ impl<W: Write + 'static> Workspace<W> {
                         Err(reason) => error = Some(reason),
                     }
                 }
-                let (entries, page_error) =
+                let (mut entries, page_error) =
                     fetch_page(worker, &job_target, &mut streams, BTreeSet::new());
+                if let Some(revision) = requested
+                    && !entries
+                        .iter()
+                        .any(|entry| entry.commit.revision == revision)
+                    && let Some(stream) = streams.first()
+                    && !worker.cancelled()
+                {
+                    let exact = Target::Revision(stream.scope.clone(), revision);
+                    let mut source = Stream {
+                        end: None,
+                        done: false,
+                        buffered: VecDeque::new(),
+                        ..stream.clone()
+                    };
+                    let (extra, exact_error) = fetch_page(
+                        worker,
+                        &exact,
+                        std::slice::from_mut(&mut source),
+                        BTreeSet::new(),
+                    );
+                    entries.extend(extra);
+                    error = error.or(exact_error);
+                }
                 (!worker.cancelled(), streams, entries, page_error.or(error))
             },
             move |app, (completed, streams, entries, error)| {
                 if !completed {
                     return Ok(());
                 }
-                let selected =
-                    (matches!(target, Target::Revision(..)) && !entries.is_empty()).then_some(0);
-                let filter = std::mem::take(&mut app.history.filter);
+                let selected = match requested {
+                    Some(revision) => entries
+                        .iter()
+                        .position(|entry| entry.commit.revision == revision),
+                    None if target == app.history.target => app
+                        .history
+                        .selected
+                        .and_then(|index| app.history.entries.get(index))
+                        .and_then(|old| {
+                            entries.iter().position(|entry| {
+                                entry.info.uuid == old.info.uuid
+                                    && entry.commit.revision == old.commit.revision
+                            })
+                        }),
+                    None => None,
+                };
+                let filter = if requested.is_some() {
+                    String::new()
+                } else {
+                    std::mem::take(&mut app.history.filter)
+                };
                 app.history = History {
                     target,
                     streams,
@@ -208,6 +271,7 @@ impl<W: Write + 'static> Workspace<W> {
                     extra: None,
                     tree_paths: app.history.tree_paths,
                 };
+                app.history.ensure_selection();
                 error.map_or(Ok(()), Err)
             },
         )
@@ -256,7 +320,7 @@ impl<W: Write + 'static> Workspace<W> {
             .map(|entry| (entry.info.uuid.clone(), entry.commit.revision))
             .collect();
         self.start_job(
-            self.tr("SVN log", "SVN 日志"),
+            self.tr("Loading log", "正在加载日志"),
             move |worker| {
                 let (entries, error) = fetch_page(worker, &target, &mut streams, seen);
                 (!worker.cancelled(), streams, entries, error)
@@ -267,6 +331,7 @@ impl<W: Write + 'static> Workspace<W> {
                 }
                 app.history.streams = streams;
                 app.history.entries.extend(entries);
+                app.history.ensure_selection();
                 error.map_or(Ok(()), Err)
             },
         )
@@ -276,11 +341,9 @@ impl<W: Write + 'static> Workspace<W> {
         if !self.open.contains("history") {
             return;
         }
-        let mut nodes = self.history_nodes();
-        nodes.splice(..0, self.task_bar());
         self.client.notify(
             "winc/render",
-            json!({"page":"history","width":"wide","nodes":nodes}),
+            json!({"page":"history","width":"wide","nodes":self.history_nodes()}),
         );
     }
 
@@ -290,18 +353,19 @@ impl<W: Write + 'static> Workspace<W> {
             Target::Repository(root) => Some(root.as_path()),
             _ => path.and_then(|path| self.owner(path)),
         };
-        let mut nodes = vec![json!({"type":"box","direction":"row","gap":4,"children":[
+        let mut header = vec![json!({"type":"box","direction":"row","gap":4,"children":[
             self.repository_select("log-repository", picked),
             {"type":"input","id":"log-filter","value":self.history.filter,
                 "placeholder":self.tr("Search · author:name · r123","搜索 · author:作者 · r123")},
-            icon_button("log-refresh",self.tr("Refresh log","刷新日志"),"winc:refresh",false)
+            self.refresh_or_cancel("log-refresh", self.tr("Refresh log", "刷新日志"))
         ]})];
         if let Some(path) = path {
-            nodes.push(json!({"type":"box","direction":"row","gap":4,"children":[
+            header.push(json!({"type":"box","direction":"row","gap":4,"children":[
                 icon_button("log-clear-path",self.tr("Back to all repositories","返回全部仓库"),"winc:clean",false),
                 {"type":"text","text":path.display().to_string(),"muted":true}
             ]}));
         }
+        let mut nodes = vec![json!({"type":"box","id":"log-header","gap":4,"children":header})];
         let names = short_repo_names(
             self.repositories
                 .keys()
@@ -357,34 +421,45 @@ impl<W: Write + 'static> Workspace<W> {
                 None => self.history_details(index),
             },
         );
-        let mut card = json!({"type":"box","id":"log-detail","style":"card","children":detail});
+        let mut card =
+            json!({"type":"box","id":"log-detail","style":"card","gap":4,"children":detail});
         if self.history_size.split() {
             let height = self.history_size.panel_height(path.is_some());
-            let height = if self.job.is_some() {
-                height.saturating_sub(36).max(40)
-            } else {
-                height
-            };
             card["maxHeight"] = height.into();
             nodes.push(
-                json!({"type":"box","id":"log-columns","direction":"row","gap":8,"children":[
-                    {"type":"box","id":"log-list","maxHeight":height,"children":list},
+                json!({"type":"box","id":"log-columns","direction":"row","gap":6,"children":[
+                    {"type":"box","id":"log-list","gap":4,"maxHeight":height,"children":list},
                     card
                 ]}),
             );
         } else {
-            nodes.push(json!({"type":"box","id":"log-list","children":list}));
+            nodes.push(json!({"type":"box","id":"log-list","gap":4,"children":list}));
             nodes.push(card);
         }
         nodes
     }
 
     fn history_details(&self, index: usize) -> Vec<Value> {
-        let commit = &self.history.entries[index].commit;
+        let entry = &self.history.entries[index];
+        let commit = &entry.commit;
+        let info = if entry.scope == entry.root {
+            Some(&entry.info)
+        } else {
+            // A file or folder log uses that item's URL for SVN queries. The tree still starts at the WC root.
+            self.repositories
+                .get(&entry.root)
+                .and_then(|repo| repo.branch.info())
+                .map(|(info, _)| info)
+                .filter(|info| info.uuid == entry.info.uuid)
+        };
+        let prefix = info.and_then(revisions::working_copy_prefix);
+        let files = commit.changes.iter().filter(|change| change.file).count();
+        let caption = format!("{} ({files})", self.tr("Changed files", "更改的文件"));
         let items: Vec<_> = commit.changes.iter().enumerate().map(|(i,change)| {
-            let mut row = revisions::change_row(format!("change:{index}:{i}"),change);
+            let path = revisions::display_path(&change.path, prefix.as_deref());
+            let mut row = revisions::change_row(format!("change:{index}:{i}"), change, path);
             if change.file {
-                row["menu"] = json!([
+                row.node["menu"] = json!([
                     {"id":"log-diff","title":self.tr("Show revision diff","查看修订差异")},
                     {"id":"log-local","title":self.tr("Compare with working copy","与工作副本对比"),"disabled":change.action == 'D'},
                     {"id":"log-restore","title":self.tr("Restore contents to working file","恢复到工作文件"),"disabled":change.action == 'D'},
@@ -392,12 +467,23 @@ impl<W: Write + 'static> Workspace<W> {
             }
             row
         }).collect();
-        let items = if self.history.tree_paths {
-            revisions::directory_tree(&commit.changes, items)
-        } else {
-            items
-        };
-        let toggle = if self.history.tree_paths {
+        let items = revisions::file_rows(items, self.history.tree_paths, prefix.as_deref());
+        vec![
+            json!({"type":"heading","text":format!("r{}", commit.revision)}),
+            json!({"type":"text","muted":true,"text":format!("{} · {}",commit.author,local_date(&commit.date,"%Y-%m-%d %H:%M"))}),
+            json!({"type":"text","text":commit.message}),
+            json!({"type":"separator"}),
+            json!({"type":"box","id":"log-files-header","direction":"row","gap":4,"children":[
+                {"type":"text","text":caption,"muted":true},
+                self.history_paths_button(),
+                icon_button("log-detail-patch", self.tr("View commit patch", "查看提交补丁"), "winc:diff", self.job.is_some())
+            ]}),
+            json!({"type":"tree","id":"log-changes","items":items}),
+        ]
+    }
+
+    fn history_paths_button(&self) -> Value {
+        if self.history.tree_paths {
             icon_button(
                 "log-path-layout",
                 self.tr("Flat paths", "平铺路径"),
@@ -411,15 +497,7 @@ impl<W: Write + 'static> Workspace<W> {
                 "winc:folder",
                 false,
             )
-        };
-        vec![
-            json!({"type":"heading","text":format!("r{}", commit.revision)}),
-            json!({"type":"text","muted":true,"text":format!("{} · {}",commit.author,local_date(&commit.date,"%Y-%m-%d %H:%M"))}),
-            json!({"type":"text","text":commit.message}),
-            json!({"type":"separator"}),
-            toggle,
-            json!({"type":"tree","id":"log-changes","items":items}),
-        ]
+        }
     }
 
     pub(super) fn select_revision(&mut self, item: Option<&str>) {
@@ -449,6 +527,12 @@ impl<W: Write + 'static> Workspace<W> {
                 self.history.extra = None;
                 self.render_history();
                 return Ok(());
+            }
+            "log-detail-patch" => {
+                return self
+                    .history
+                    .selected
+                    .map_or(Ok(()), |index| self.open_revision_patch(index));
             }
             "log-patch-previous" | "log-patch-next" => {
                 self.turn_patch_page(action == "log-patch-next");
@@ -533,8 +617,10 @@ impl<W: Write + 'static> Workspace<W> {
                         .to_owned()
                     })?;
                     let text = self.cat_revision(&entry, &file.path, revision)?;
-                    self.client.call("winc/showDiff",json!({"title":file.path,
-                        "left":{"text":text,"title":format!("r{revision}")},"right":{"path":local,"title":self.tr("Working copy","工作副本")}}))?;
+                    let previous = format!("r{revision}");
+                    let working_copy = self.tr("Working copy", "本地");
+                    self.client.call("winc/showDiff",json!({"title":diff_title(&file.path, &previous, working_copy),
+                        "left":{"text":text,"title":previous},"right":{"path":local,"title":working_copy}}))?;
                 }
                 _ => {
                     let previous = revision.saturating_sub(1);
@@ -554,8 +640,13 @@ impl<W: Write + 'static> Workspace<W> {
                     } else {
                         self.cat_revision(&entry, &file.path, revision)?
                     };
-                    self.client.call("winc/showDiff",json!({"title":file.path,
-                        "left":{"text":left,"title":format!("r{old_revision}")},"right":{"text":right,"title":format!("r{revision}")}}))?;
+                    let old = format!("r{old_revision}");
+                    let new = format!("r{revision}");
+                    self.client.call(
+                        "winc/showDiff",
+                        json!({"title":diff_title(&file.path, &old, &new),
+                        "left":{"text":left,"title":old},"right":{"text":right,"title":new}}),
+                    )?;
                 }
             }
         }
@@ -760,6 +851,11 @@ fn revision_id(index: usize) -> String {
     format!("rev:{index}")
 }
 
+fn diff_title(path: &str, left: &str, right: &str) -> String {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    format!("{file} · {left} ↔ {right}")
+}
+
 fn revision_mark(action: char) -> &'static str {
     match action {
         'A' => "added",
@@ -780,7 +876,7 @@ fn matches_filter(commit: &xml::LogEntry, filter: &str) -> bool {
         || commit.revision.to_string().contains(filter)
 }
 
-fn local_date(date: &str, format: &str) -> String {
+pub(super) fn local_date(date: &str, format: &str) -> String {
     DateTime::parse_from_rfc3339(date).map_or_else(
         |_| date.to_owned(),
         |date| date.with_timezone(&Local).format(format).to_string(),
@@ -826,12 +922,13 @@ mod tests {
                 ('M', "/src/edit.rs"),
                 ('D', "/old.txt"),
                 ('R', "/replace.txt"),
+                ('M', "/src"),
             ]
             .into_iter()
             .map(|(action, path)| xml::LogChange {
                 path: path.into(),
                 action,
-                file: true,
+                file: path != "/src",
                 copy: None,
             })
             .collect(),
@@ -856,6 +953,7 @@ mod tests {
 
         let stacked = app.history_nodes();
         assert_eq!(node(&stacked, "log-detail")["style"], "card");
+        assert_eq!(node(&stacked, "log-detail")["gap"], 4);
         assert!(
             node(&stacked, "log-detail")["children"][0]["text"]
                 .as_str()
@@ -867,13 +965,14 @@ mod tests {
             width: 560.0,
             height: 290.0,
         };
-        app.history.selected = Some(0);
+        app.history.ensure_selection();
+        assert_eq!(app.history.selected, Some(0));
         app.history.set_filter("author:tester");
 
         let wide = app.history_nodes();
         let columns = node(&wide, "log-columns");
         assert_eq!(columns["direction"], "row");
-        assert_eq!(columns["gap"], 8);
+        assert_eq!(columns["gap"], 6);
         let panels = columns["children"].as_array().unwrap();
         assert_eq!(panels[0]["maxHeight"], 250);
         assert_eq!(panels[1]["maxHeight"], 250);
@@ -886,14 +985,33 @@ mod tests {
                 .ends_with(" · copy")
         );
         let details = panels[1]["children"].as_array().unwrap();
+        assert_eq!(details[3]["type"], "separator");
+        let header = &details[4];
+        assert_eq!(header["id"], "log-files-header");
+        assert_eq!(header["direction"], "row");
+        assert_eq!(header["gap"], 4);
+        let actions = header["children"].as_array().unwrap();
+        assert_eq!(
+            actions[0],
+            json!({"type":"text","text":"Changed files (4)","muted":true})
+        );
+        assert_eq!(actions[1]["id"], "log-path-layout");
+        assert_eq!(actions[1]["compact"], true);
+        assert_eq!(actions[2]["id"], "log-detail-patch");
+        assert_eq!(actions[2]["icon"], "winc:diff");
+        assert_eq!(actions[2]["compact"], true);
         let files = node(details, "log-changes")["items"].as_array().unwrap();
         let marks: Vec<_> = files
             .iter()
             .map(|row| row["mark"].as_str().unwrap())
             .collect();
-        assert_eq!(marks, ["added", "modified", "deleted", "modified"]);
+        assert_eq!(
+            marks,
+            ["added", "modified", "deleted", "modified", "modified"]
+        );
         assert_eq!(files[1]["file"], "edit.rs");
-        assert_eq!(files[1]["detail"], "/src");
+        assert_eq!(files[1]["detail"], "src");
+        assert_eq!(files[1]["tooltip"], "/src/edit.rs");
         assert_eq!(details[2]["text"], "change files\n\nfull commit message");
         let expected = DateTime::parse_from_rfc3339(date)
             .unwrap()
@@ -901,6 +1019,13 @@ mod tests {
             .format("%Y-%m-%d %H:%M")
             .to_string();
         assert_eq!(details[1]["text"], format!("tester · {expected}"));
+
+        app.chinese = true;
+        assert_eq!(
+            app.history_details(0)[4]["children"][0]["text"],
+            "更改的文件 (4)"
+        );
+        app.chinese = false;
 
         app.history.set_filter("not in this revision");
         assert_eq!(app.history.selected, None);
@@ -912,6 +1037,15 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("No matching")
+        );
+    }
+
+    #[test]
+    fn historical_diff_titles_use_only_the_file_name() {
+        assert_eq!(diff_title("/client.ts", "r4", "r5"), "client.ts · r4 ↔ r5");
+        assert_eq!(
+            diff_title("/src/界面.vue", "r5", "本地"),
+            "界面.vue · r5 ↔ 本地"
         );
     }
 }

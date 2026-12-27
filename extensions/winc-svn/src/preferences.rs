@@ -11,6 +11,7 @@ pub struct Preferences {
     pub manual: BTreeSet<PathBuf>,
     pub hidden: BTreeSet<PathBuf>,
     pub messages: Vec<String>,
+    pub directory_tree: bool,
 }
 
 fn file() -> Option<PathBuf> {
@@ -69,6 +70,7 @@ impl Preferences {
             manual: strings("manual").into_iter().map(PathBuf::from).collect(),
             hidden: strings("hidden").into_iter().map(PathBuf::from).collect(),
             messages: strings("messages"),
+            directory_tree: saved["directoryTree"] == true,
         }
     }
 
@@ -84,7 +86,8 @@ impl Preferences {
             .open(dir.join("repositories.lock"))?;
         lock.lock()?;
         let mut data = contents(&path);
-        data[scope] = json!({"manual":self.manual,"hidden":self.hidden,"messages":self.messages});
+        data[scope] = json!({"manual":self.manual,"hidden":self.hidden,"messages":self.messages,
+            "directoryTree":self.directory_tree});
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut temp, &data)?;
         temp.flush()?;

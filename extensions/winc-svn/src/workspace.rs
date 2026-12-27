@@ -1,3 +1,4 @@
+mod auth;
 mod branches;
 mod commit;
 mod conflict;
@@ -6,6 +7,7 @@ mod ignore;
 mod incoming;
 mod jobs;
 mod marks;
+mod recent;
 mod sidebar;
 mod ui;
 
@@ -33,6 +35,7 @@ struct Repository {
     changes: BTreeMap<PathBuf, Change>,
     incoming: BTreeMap<PathBuf, xml::Incoming>,
     branch: branches::BranchCache,
+    recent: Option<recent::Cache>,
     error: Option<String>,
     external: bool,
 }
@@ -63,6 +66,8 @@ pub struct Workspace<W> {
     preferences: Preferences,
     ignore: GlobSet,
     runner: Runner,
+    auth: auth::Session,
+    auth_declined: bool,
     open: BTreeSet<String>,
     actions: BTreeMap<String, sidebar::Row>,
     message: String,
@@ -81,6 +86,8 @@ pub struct Workspace<W> {
     incoming_diff: Option<(PathBuf, String)>,
     pending_branch: Option<branches::Pending>,
     output_page: usize,
+    changes_width: u32,
+    recent_task: Option<recent::Task>,
 }
 
 fn path(place: &Value) -> Option<PathBuf> {
@@ -126,6 +133,8 @@ impl<W: Write + 'static> Workspace<W> {
             preferences: Preferences::default(),
             ignore: GlobSet::empty(),
             runner: Runner::default(),
+            auth: auth::Session::default(),
+            auth_declined: false,
             open: BTreeSet::new(),
             actions: BTreeMap::new(),
             message: String::new(),
@@ -144,6 +153,8 @@ impl<W: Write + 'static> Workspace<W> {
             incoming_diff: None,
             pending_branch: None,
             output_page: 0,
+            changes_width: sidebar::DEFAULT_WIDTH,
+            recent_task: None,
         }
     }
 
@@ -166,13 +177,26 @@ impl<W: Write + 'static> Workspace<W> {
         self.pending_history = false;
         self.incoming_diff = None;
         self.pending_branch = None;
+        self.recent_task = None;
         self.repositories.clear();
         self.externals.clear();
         self.preferences = Preferences::load(self.scope());
         self.selected.clear();
         self.history = history::History::default();
+        self.runner.clear_output();
+        self.output_page = 0;
         self.merges.clear();
         self.pick = None;
+    }
+
+    fn close_dock_pages(&mut self) {
+        self.pending_history = false;
+        self.output_revision = None;
+        for page in ["history", "output"] {
+            self.open.remove(page);
+            self.client
+                .notify("winc/setPageVisible", json!({"page":page,"visible":false}));
+        }
     }
 
     fn save_preferences(&mut self) -> Result<(), String> {
@@ -189,8 +213,14 @@ impl<W: Write + 'static> Workspace<W> {
             .filter(|value| !value.is_empty())
             .unwrap_or("svn");
         if self.runner.executable != Path::new(executable) {
+            self.cancel_job();
             self.runner.executable = PathBuf::from(executable);
             self.runner.version = None;
+            self.auth = auth::Session::default();
+            self.recent_task = None;
+            for repo in self.repositories.values_mut() {
+                repo.recent = None;
+            }
         }
         let mut patterns = GlobSetBuilder::new();
         for pattern in settings["ignoredRepositories"]
@@ -212,6 +242,7 @@ impl<W: Write + 'static> Workspace<W> {
             return;
         }
         let p = &event["params"];
+        self.auth_declined = false;
         let result = match event["method"].as_str().unwrap_or("") {
             "winc/initialize" => {
                 self.root = path(&p["workspace"]);
@@ -241,6 +272,7 @@ impl<W: Write + 'static> Workspace<W> {
                     self.folders = folders(&p["folders"]);
                 }
                 if old_scope != self.scope() {
+                    self.close_dock_pages();
                     self.reset_scope();
                 }
                 self.refresh(true);
@@ -252,6 +284,13 @@ impl<W: Write + 'static> Workspace<W> {
                     .into_iter()
                     .flatten()
                     .filter_map(path)
+                    .map(|file| {
+                        if self.owner(&file).is_some() {
+                            file
+                        } else {
+                            svn::normalize_parent(file)
+                        }
+                    })
                     .collect();
                 let targets_database = |file: &Path| {
                     file.ends_with(".svn/wc.db")
@@ -286,6 +325,9 @@ impl<W: Write + 'static> Workspace<W> {
                             Ok(())
                         }
                     } else {
+                        if page == "changes" {
+                            self.set_changes_width(p);
+                        }
                         self.render();
                         Ok(())
                     }
@@ -301,11 +343,19 @@ impl<W: Write + 'static> Workspace<W> {
                 }
                 Ok(())
             }
+            "winc/pageResized" if p["page"] == "changes" => {
+                if self.set_changes_width(p) {
+                    self.render_changes();
+                }
+                Ok(())
+            }
             "winc/pageClosed" => {
                 if let Some(page) = p["page"].as_str() {
                     self.open.remove(page);
                     if page == "output" {
                         self.output_revision = None;
+                    } else if page == "changes" {
+                        self.recent_task = None;
                     }
                 }
                 Ok(())
@@ -335,7 +385,11 @@ impl<W: Write + 'static> Workspace<W> {
                 Ok(())
             }
             "winc/click" | "winc/treeAction" | "winc/action" => self.action(p),
-            "winc/statusClicked" => self.require_idle().and_then(|()| self.manage()),
+            "winc/statusClicked" if self.job.is_some() => {
+                self.cancel_job();
+                Ok(())
+            }
+            "winc/statusClicked" => self.manage(),
             "winc/decorationClicked" => self.require_idle().and_then(|()| self.blame_clicked(p)),
             "winc/mergeResolved" if self.job.is_some() => {
                 self.pending_resolutions.push(p.clone());
@@ -361,7 +415,14 @@ impl<W: Write + 'static> Workspace<W> {
             _ => Ok(()),
         };
         if let Err(error) = result {
-            self.notice(&error, true);
+            if self.auth_declined {
+                self.notice(
+                    self.tr("SVN authentication cancelled", "已取消 SVN 认证"),
+                    false,
+                );
+            } else {
+                self.notice(&error, true);
+            }
         }
         self.render_output();
     }
@@ -373,6 +434,7 @@ impl<W: Write + 'static> Workspace<W> {
 
     pub fn tick(&mut self) {
         self.poll_job();
+        self.poll_recent();
         if self.job.is_some() {
             let cached: Vec<_> = self
                 .dirty_documents
@@ -522,6 +584,9 @@ impl<W: Write + 'static> Workspace<W> {
         for root in blocked {
             self.repositories.remove(&root);
         }
+        if self.repositories.is_empty() && !self.always_visible {
+            self.close_dock_pages();
+        }
         let owned: BTreeSet<_> = self
             .repositories
             .iter()
@@ -579,7 +644,7 @@ impl<W: Write + 'static> Workspace<W> {
     fn run(&mut self, cwd: Option<&Path>, args: &[String]) -> Result<Output, String> {
         let client = &mut self.client;
         let mut notices = Vec::new();
-        let result = run_authenticated(
+        let result = self.auth.run(
             &mut self.runner,
             cwd,
             args,
@@ -590,110 +655,17 @@ impl<W: Write + 'static> Workspace<W> {
         for message in notices {
             self.notice(&message, false);
         }
-        result
-    }
-}
-
-fn run_authenticated(
-    runner: &mut Runner,
-    cwd: Option<&Path>,
-    args: &[String],
-    chinese: bool,
-    mut call: impl FnMut(&'static str, Value) -> Result<Value, String>,
-    mut notice: impl FnMut(&str),
-) -> Result<Output, String> {
-    fn input(
-        call: &mut impl FnMut(&'static str, Value) -> Result<Value, String>,
-        title: &str,
-        password: bool,
-    ) -> Result<Option<String>, String> {
-        Ok(call(
-            "winc/showInput",
-            json!({"title":title,"value":"","password":password}),
-        )?["value"]
-            .as_str()
-            .map(str::to_owned))
-    }
-    fn pick(
-        call: &mut impl FnMut(&'static str, Value) -> Result<Value, String>,
-        title: &str,
-        labels: impl IntoIterator<Item = impl AsRef<str>>,
-    ) -> Result<Option<u64>, String> {
-        let items: Vec<_> = labels
-            .into_iter()
-            .map(|label| json!({"label":label.as_ref()}))
-            .collect();
-        Ok(call("winc/showPick", json!({"title":title,"items":items}))?["index"].as_u64())
-    }
-    let tr = |en: &'static str, zh: &'static str| if chinese { zh } else { en };
-    let mut auth = Auth::default();
-    let mut caching_trust = false;
-    for _ in 0..6 {
-        let output = runner.run(cwd, args, &auth);
-        if output.success {
-            return Ok(output);
-        }
-        match classify(&output.stderr) {
-            Failure::Authentication if auth.password.is_none() => {
-                let title = tr("SVN username", "SVN 用户名");
-                let Some(user) = input(&mut call, title, false)? else {
-                    return Err(output.stderr);
-                };
-                let title = tr("SVN password", "SVN 密码");
-                let Some(password) = input(&mut call, title, true)? else {
-                    return Err(output.stderr);
-                };
-                let remember = pick(
-                    &mut call,
-                    tr("SVN credentials", "SVN 凭据"),
-                    [
-                        tr("Use once", "仅本次使用"),
-                        tr("Remember using SVN", "由 SVN 记住"),
-                    ],
-                )?;
-                let Some(remember) = remember else {
-                    return Err(output.stderr);
-                };
-                auth.username = Some(user);
-                auth.password = Some(password);
-                auth.no_cache |= remember == 0;
+        match result {
+            Ok(output) => Ok(output),
+            Err(auth::AuthError::Failed(error)) => Err(error),
+            Err(auth::AuthError::Declined) => {
+                self.auth_declined = true;
+                Err(self
+                    .tr("SVN authentication cancelled", "已取消 SVN 认证")
+                    .into())
             }
-            Failure::Certificate(failures) if auth.trust.is_empty() => {
-                if caching_trust {
-                    notice(tr(
-                        "SVN could not cache the certificate. Trusting it for this operation.",
-                        "SVN 未能保存证书，本次操作将临时信任。",
-                    ));
-                    auth.trust = failures;
-                    auth.no_cache = true;
-                    continue;
-                }
-                let title = tr("SVN TLS certificate", "SVN TLS 证书");
-                let details: String = output.stderr.chars().take(180).collect();
-                let options = [
-                    format!("{} · {details}", tr("Trust once", "仅本次信任")),
-                    tr("Trust permanently using SVN", "由 SVN 永久信任").into(),
-                ];
-                let Some(choice) = pick(&mut call, title, options)? else {
-                    return Err(output.stderr);
-                };
-                if choice == 1 && runner.remember_certificate(cwd, &output.stderr) {
-                    caching_trust = true;
-                } else {
-                    if choice == 1 {
-                        notice(tr(
-                            "SVN could not cache the certificate. Trusting it for this operation.",
-                            "SVN 未能保存证书，本次操作将临时信任。",
-                        ));
-                    }
-                    auth.trust = failures;
-                    auth.no_cache = true;
-                }
-            }
-            _ => return Err(output.stderr),
         }
     }
-    Err(tr("SVN authentication failed", "SVN 认证失败").into())
 }
 
 #[cfg(test)]

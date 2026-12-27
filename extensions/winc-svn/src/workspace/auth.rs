@@ -1,0 +1,424 @@
+use super::*;
+use crate::svn::runner::{reported_fingerprint, reported_realm};
+
+#[derive(Clone, Default)]
+pub(super) struct Session {
+    bindings: BTreeMap<String, RealmKey>,
+    credentials: BTreeMap<RealmKey, Credentials>,
+    usernames: BTreeMap<RealmKey, String>,
+    certificates: BTreeMap<String, Certificate>,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct RealmKey {
+    origin: String,
+    realm: Realm,
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Realm {
+    Reported(String),
+    // A public read-only probe may not be challenged even when writes require a password.
+    Target(String),
+}
+
+#[derive(Clone)]
+struct Credentials {
+    username: String,
+    password: String,
+    remember: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Certificate {
+    failures: Vec<&'static str>,
+    fingerprint: Option<String>,
+}
+
+pub(super) enum AuthError {
+    Declined,
+    Failed(String),
+}
+
+impl From<String> for AuthError {
+    fn from(error: String) -> Self {
+        Self::Failed(error)
+    }
+}
+
+struct Endpoint {
+    origin: String,
+    host: String,
+    scope: String,
+    target: String,
+}
+
+impl Endpoint {
+    fn parse(target: &str) -> Option<Self> {
+        let url = target.rsplit_once('@').map_or(target, |(base, revision)| {
+            if revision.is_empty()
+                || revision == "HEAD"
+                || revision.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                base
+            } else {
+                target
+            }
+        });
+        let (scheme, rest) = url.split_once("://")?;
+        let scheme = scheme.to_ascii_lowercase();
+        let default_port = match scheme.as_str() {
+            "svn" => 3690,
+            "http" => 80,
+            "https" => 443,
+            _ => return None,
+        };
+        let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+        if authority.is_empty() || authority.contains('@') || target.chars().any(char::is_control) {
+            return None;
+        }
+        let (host, port) = if authority.ends_with(']') {
+            (authority, default_port)
+        } else if let Some((host, port)) = authority.rsplit_once(':') {
+            (host, port.parse().ok()?)
+        } else {
+            (authority, default_port)
+        };
+        let host = host.to_ascii_lowercase();
+        let origin = format!("{scheme}://{host}:{port}");
+        Some(Self {
+            scope: format!("{origin}/{}", path.trim_end_matches('/')),
+            origin,
+            host,
+            target: target.into(),
+        })
+    }
+
+    fn from_error(message: &str) -> Option<Self> {
+        message
+            .split(|ch: char| ch.is_whitespace() || "'\"<>".contains(ch))
+            .find_map(Self::parse)
+    }
+
+    fn lookup_realm(
+        &self,
+        runner: &Runner,
+        message: &str,
+        trust: Option<&Certificate>,
+        previous: Option<&RealmKey>,
+    ) -> RealmKey {
+        let reported = reported_realm(message).map(str::to_owned).or_else(|| {
+            runner.authentication_realm(
+                &self.target,
+                trust.map_or(&[][..], |certificate| certificate.failures.as_slice()),
+                trust.and_then(|certificate| certificate.fingerprint.as_deref()),
+            )
+        });
+        let realm = reported
+            .and_then(|realm| {
+                if let Some((server, name)) = realm
+                    .strip_prefix('<')
+                    .and_then(|text| text.split_once('>'))
+                {
+                    if Self::parse(server)?.origin != self.origin {
+                        return None;
+                    }
+                    return Some(Realm::Reported(name.trim().to_owned()));
+                }
+                Some(Realm::Reported(realm))
+            })
+            .or_else(|| previous.map(|key| key.realm.clone()))
+            .unwrap_or_else(|| Realm::Target(self.scope.clone()));
+        RealmKey {
+            origin: self.origin.clone(),
+            realm,
+        }
+    }
+}
+
+fn endpoint(
+    runner: &mut Runner,
+    cwd: Option<&Path>,
+    command: &[String],
+) -> Result<Option<Endpoint>, ()> {
+    let split = command
+        .iter()
+        .rposition(|arg| arg == "--")
+        .unwrap_or(command.len());
+    let (options, targets) = command.split_at(split);
+    let mut urls =
+        targets
+            .iter()
+            .skip(1)
+            .chain(options.windows(2).filter_map(|pair| {
+                matches!(pair[0].as_str(), "--old" | "--new").then_some(&pair[1])
+            }))
+            .filter_map(|url| Endpoint::parse(url));
+    if let Some(first) = urls.next() {
+        return if urls.any(|other| other.origin != first.origin) {
+            Err(())
+        } else {
+            Ok(Some(first))
+        };
+    }
+    let local_network = match options.first().map(String::as_str) {
+        Some("status") => options
+            .iter()
+            .any(|arg| arg == "-u" || arg == "--show-updates"),
+        Some("update" | "commit" | "log" | "blame") => true,
+        _ => false,
+    };
+    if !local_network {
+        return Ok(None);
+    }
+    let cwd_target = cwd.map(svn::target);
+    let target = if options.first().is_some_and(|arg| arg == "commit") {
+        cwd_target.as_ref().or_else(|| targets.get(1))
+    } else {
+        targets.get(1).or(cwd_target.as_ref())
+    };
+    let current = target.and_then(|target| {
+        let result = runner.run(
+            cwd,
+            &args(&["info", "--show-item", "url"], [target.clone()]),
+            &Auth::default(),
+        );
+        let url = result.text().ok()?.trim();
+        Endpoint::parse(&svn::peg(url))
+    });
+    Ok(current)
+}
+
+fn prompt_input(
+    call: &mut impl FnMut(&'static str, Value) -> Result<Value, String>,
+    title: String,
+    value: &str,
+    password: bool,
+) -> Result<String, AuthError> {
+    call(
+        "winc/showInput",
+        json!({"title":title,"value":value,"password":password}),
+    )?["value"]
+        .as_str()
+        .map(str::to_owned)
+        .ok_or(AuthError::Declined)
+}
+
+fn prompt_pick(
+    call: &mut impl FnMut(&'static str, Value) -> Result<Value, String>,
+    title: String,
+    labels: impl IntoIterator<Item = impl AsRef<str>>,
+) -> Result<bool, AuthError> {
+    let items: Vec<_> = labels
+        .into_iter()
+        .map(|label| json!({"label":label.as_ref()}))
+        .collect();
+    match call("winc/showPick", json!({"title":title,"items":items}))?["index"].as_u64() {
+        Some(0) => Ok(false),
+        Some(1) => Ok(true),
+        _ => Err(AuthError::Declined),
+    }
+}
+
+impl Session {
+    pub(super) fn run(
+        &mut self,
+        runner: &mut Runner,
+        cwd: Option<&Path>,
+        command: &[String],
+        chinese: bool,
+        mut call: impl FnMut(&'static str, Value) -> Result<Value, String>,
+        mut notice: impl FnMut(&str),
+    ) -> Result<Output, AuthError> {
+        let tr = |en: &'static str, zh: &'static str| if chinese { zh } else { en };
+        let request_endpoint = endpoint(runner, cwd, command);
+        let mixed_origins = request_endpoint.is_err();
+        let mut site = request_endpoint.ok().flatten();
+        let mut realm = site
+            .as_ref()
+            .and_then(|site| self.bindings.get(&site.scope))
+            .cloned();
+        let mut credentials = realm
+            .as_ref()
+            .and_then(|key| self.credentials.get(key))
+            .cloned();
+        let mut trust: Option<Certificate> = None;
+        let mut entered = false;
+        let mut tried_permanent_trust = false;
+
+        for _ in 0..8 {
+            let flags = trust
+                .as_ref()
+                .map_or_else(Vec::new, |certificate| certificate.failures.clone());
+            let auth = if let Some(credentials) = &credentials {
+                Auth {
+                    username: Some(credentials.username.clone()),
+                    password: Some(credentials.password.clone()),
+                    remember: credentials.remember,
+                    no_cache: !credentials.remember,
+                    trust: flags,
+                }
+            } else {
+                Auth {
+                    no_cache: trust.is_some(),
+                    trust: flags,
+                    ..Auth::default()
+                }
+            };
+            let output = runner.run(cwd, command, &auth);
+            if output.success {
+                if let Some((key, credentials)) = realm.zip(credentials) {
+                    self.credentials.insert(key, credentials);
+                }
+                return Ok(output);
+            }
+            let reported = Endpoint::from_error(&output.stderr);
+            let unexpected = site
+                .as_ref()
+                .zip(reported.as_ref())
+                .is_some_and(|(expected, received)| expected.origin != received.origin);
+            if site.is_none() {
+                site = reported;
+            }
+            let context = cwd
+                .and_then(Path::file_name)
+                .map(|name| name.to_string_lossy().into_owned())
+                .or_else(|| site.as_ref().map(|site| site.host.clone()));
+            let title = |label: &str| {
+                context.as_ref().map_or_else(
+                    || label.to_owned(),
+                    |context| {
+                        let context: String = context.chars().take(50).collect();
+                        format!("{label} · {context}")
+                    },
+                )
+            };
+            match classify(&output.stderr) {
+                Failure::Forbidden => {
+                    return Err(format!(
+                        "{}\n{}",
+                        title(tr("SVN access forbidden", "没有 SVN 访问权限")),
+                        output.stderr
+                    )
+                    .into());
+                }
+                Failure::Authentication if !mixed_origins && !unexpected => {
+                    if entered {
+                        return Err(output.stderr.into());
+                    }
+                    let previous = realm.take();
+                    realm = site.as_ref().map(|site| {
+                        site.lookup_realm(runner, &output.stderr, trust.as_ref(), previous.as_ref())
+                    });
+                    if credentials.take().is_some()
+                        && previous == realm
+                        && let Some(key) = previous
+                    {
+                        self.credentials.remove(&key);
+                    }
+                    if let Some((site, key)) = site.as_ref().zip(realm.as_ref()) {
+                        self.bindings.insert(site.scope.clone(), key.clone());
+                        if let Some(saved) = self.credentials.get(key) {
+                            credentials = Some(saved.clone());
+                            continue;
+                        }
+                    }
+                    let default = realm
+                        .as_ref()
+                        .and_then(|key| self.usernames.get(key))
+                        .map_or("", String::as_str);
+                    let username = prompt_input(
+                        &mut call,
+                        title(tr("SVN username", "SVN 用户名")),
+                        default,
+                        false,
+                    )?;
+                    if let Some(key) = realm.as_ref() {
+                        self.usernames.insert(key.clone(), username.clone());
+                    }
+                    let password =
+                        prompt_input(&mut call, title(tr("SVN password", "SVN 密码")), "", true)?;
+                    let remember = prompt_pick(
+                        &mut call,
+                        title(tr("SVN credentials", "SVN 凭据")),
+                        [
+                            tr("Use for this session", "仅本次会话使用"),
+                            tr("Remember using SVN", "由 SVN 记住"),
+                        ],
+                    )?;
+                    credentials = Some(Credentials {
+                        username,
+                        password,
+                        remember,
+                    });
+                    entered = true;
+                }
+                Failure::Certificate(failures)
+                    if !mixed_origins && !unexpected && trust.is_none() =>
+                {
+                    let fingerprint = reported_fingerprint(&output.stderr).or_else(|| {
+                        site.as_ref()
+                            .and_then(|site| runner.certificate_fingerprint(&site.target))
+                    });
+                    let certificate = Certificate {
+                        failures,
+                        fingerprint,
+                    };
+                    let trusted = certificate.fingerprint.is_some()
+                        && site.as_ref().is_some_and(|site| {
+                            self.certificates.get(&site.origin) == Some(&certificate)
+                        });
+                    if trusted && !tried_permanent_trust {
+                        trust = Some(certificate);
+                        continue;
+                    }
+                    if !tried_permanent_trust || !trusted {
+                        let details: String = output.stderr.chars().take(180).collect();
+                        let remember = prompt_pick(
+                            &mut call,
+                            title(tr("SVN TLS certificate", "SVN TLS 证书")),
+                            [
+                                format!(
+                                    "{} · {details}",
+                                    tr("Trust for this session", "仅本次会话信任")
+                                ),
+                                tr("Trust permanently using SVN", "由 SVN 永久信任").into(),
+                            ],
+                        )?;
+                        if let Some(site) = &site {
+                            self.certificates
+                                .insert(site.origin.clone(), certificate.clone());
+                        }
+                        if remember
+                            && !tried_permanent_trust
+                            && site.as_ref().is_some_and(|site| {
+                                runner.remember_certificate(
+                                    cwd,
+                                    &site.target,
+                                    certificate.fingerprint.as_deref(),
+                                )
+                            })
+                        {
+                            tried_permanent_trust = true;
+                            continue;
+                        }
+                        if remember {
+                            tried_permanent_trust = true;
+                        }
+                    }
+                    if tried_permanent_trust {
+                        notice(tr(
+                            "SVN could not cache the certificate. Trusting it for this session.",
+                            "SVN 未能保存证书，本次会话将临时信任。",
+                        ));
+                    }
+                    trust = Some(certificate);
+                }
+                _ => return Err(output.stderr.into()),
+            }
+        }
+        Err(tr("SVN authentication failed", "SVN 认证失败")
+            .to_owned()
+            .into())
+    }
+}

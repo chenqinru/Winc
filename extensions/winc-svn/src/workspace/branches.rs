@@ -1,23 +1,22 @@
 use super::{ui::icon_button, *};
 use std::time::SystemTime;
 
+pub(super) type WorkingCopyStamp = [Option<SystemTime>; 2];
+
 #[derive(Default)]
 pub(super) struct BranchCache {
-    stamp: Option<SystemTime>,
+    stamp: WorkingCopyStamp,
     info: Option<xml::Info>,
 }
 
 impl BranchCache {
     pub fn refresh(&mut self, runner: &mut Runner, root: &Path) {
-        let stamp = ["wc.db", "wc.db-wal"]
-            .into_iter()
-            .filter_map(|file| {
-                std::fs::metadata(root.join(".svn").join(file))
-                    .ok()?
-                    .modified()
-                    .ok()
-            })
-            .max();
+        let stamp = ["wc.db", "wc.db-wal"].map(|file| {
+            std::fs::metadata(root.join(".svn").join(file))
+                .ok()?
+                .modified()
+                .ok()
+        });
         if self.info.is_some() && self.stamp == stamp {
             return;
         }
@@ -34,28 +33,62 @@ impl BranchCache {
     }
 
     pub fn label(&self) -> Option<String> {
-        self.info.as_ref().map(branch_label)
+        self.info.as_ref().and_then(branch_label)
+    }
+
+    pub fn info(&self) -> Option<(&xml::Info, WorkingCopyStamp)> {
+        Some((self.info.as_ref()?, self.stamp))
     }
 }
 
-fn branch_label(info: &xml::Info) -> String {
+fn branch_label(info: &xml::Info) -> Option<String> {
     let relative = svn::relative_url(&info.repository, &info.url).unwrap_or(&info.url);
     if relative.is_empty() {
-        return "/".into();
+        return None;
     }
     let mut parts = relative.split('/');
     while let Some(part) = parts.next() {
         match part {
-            "trunk" => return "trunk".into(),
+            "trunk" => return Some("trunk".into()),
             area @ ("branches" | "tags") => {
                 if let Some(name) = parts.next() {
-                    return format!("{area}/{}", svn::decode_url(name));
+                    return Some(format!("{area}/{}", svn::decode_url(name)));
                 }
             }
             _ => {}
         }
     }
-    svn::decode_url(relative)
+    Some(svn::decode_url(relative))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repository_root_has_no_branch_label() {
+        let mut info = xml::Info {
+            url: "file:///repo".into(),
+            repository: "file:///repo".into(),
+            uuid: "x".into(),
+            revision: 1,
+            file: false,
+        };
+        for (path, label) in [
+            ("", None),
+            ("/", None),
+            ("/trunk", Some("trunk")),
+            (
+                "/project/branches/next%20release/src",
+                Some("branches/next release"),
+            ),
+            ("/tags/v2", Some("tags/v2")),
+            ("/custom/path", Some("custom/path")),
+        ] {
+            info.url = format!("{}{path}", info.repository);
+            assert_eq!(branch_label(&info).as_deref(), label);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -124,7 +157,11 @@ impl<W: Write + 'static> Workspace<W> {
         self.pending_branch = None;
         let started = Instant::now();
         self.start_job(
-            operation.title(self),
+            if operation == Operation::Copy {
+                self.tr("Preparing branch creation", "正在准备创建分支")
+            } else {
+                self.tr("Loading branches", "正在加载分支列表")
+            },
             move |worker| {
                 let result = worker
                     .run(Some(&root), &args(&["info", "--xml"], [svn::target(&root)]))
@@ -349,7 +386,7 @@ impl<W: Write + 'static> Workspace<W> {
             [svn::peg(&url), svn::target(&root)],
         );
         self.start_job(
-            self.tr("SVN switch", "SVN 切换分支"),
+            self.tr("Switching branch", "正在切换分支"),
             move |worker| {
                 let result = worker.run(Some(&root), &command);
                 (root, result, worker.cancelled())
@@ -421,7 +458,7 @@ impl<W: Write + 'static> Workspace<W> {
         );
         let started = Instant::now();
         self.start_job(
-            self.tr("SVN copy", "SVN 创建分支"),
+            self.tr("Creating branch or tag", "正在创建分支或标签"),
             move |worker| {
                 let result = worker.run(
                     Some(&root),
@@ -496,7 +533,7 @@ impl<W: Write + 'static> Workspace<W> {
         };
         let started = Instant::now();
         self.start_job(
-            self.tr("Previewing SVN merge", "正在预览 SVN 合并"),
+            self.tr("Previewing merge", "正在预览合并"),
             move |worker| {
                 let result = (|| {
                     let head = format!("{source}@HEAD");
@@ -539,7 +576,7 @@ impl<W: Write + 'static> Workspace<W> {
     fn apply_merge(&mut self, plan: MergePlan) -> Result<(), String> {
         let root = plan.root.clone();
         self.start_job(
-            self.tr("SVN merge", "SVN 合并"),
+            self.tr("Merging branches", "正在合并分支"),
             move |worker| {
                 let result = (|| {
                     let command = args(&["info", "--xml"], [svn::target(&root)]);

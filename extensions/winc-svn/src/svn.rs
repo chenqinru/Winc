@@ -35,6 +35,15 @@ pub fn normalize(path: &Path) -> PathBuf {
     resolved
 }
 
+/// Resolve aliases to the containing directory without following a versioned symlink.
+pub fn normalize_parent(path: PathBuf) -> PathBuf {
+    if let Some((parent, name)) = path.parent().zip(path.file_name()) {
+        normalize(parent).join(name)
+    } else {
+        path
+    }
+}
+
 /// Join decoded SVN paths to a URL without changing its already escaped prefix.
 pub fn url_path(base: &str, path: &str) -> String {
     use std::fmt::Write as _;

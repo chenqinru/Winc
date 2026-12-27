@@ -11,9 +11,16 @@ use std::{
 type Reply = mpsc::Sender<Result<Value, String>>;
 type Completion<W> = Box<dyn FnOnce(&mut Workspace<W>) -> Result<(), String> + Send>;
 
+struct Finished<W> {
+    runner: Runner,
+    auth: auth::Session,
+    auth_declined: bool,
+    finish: Completion<W>,
+}
+
 pub(super) struct Job<W> {
-    label: String,
-    progress: String,
+    activity: String,
+    repository: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
     events: mpsc::Receiver<Event<W>>,
     worker: JoinHandle<()>,
@@ -22,10 +29,10 @@ pub(super) struct Job<W> {
 }
 
 enum Event<W> {
-    Progress(String),
+    Progress(PathBuf),
     Prompt(&'static str, Value, Reply),
     Notice(String),
-    Done(Runner, Completion<W>),
+    Done(Box<Finished<W>>),
 }
 
 pub(super) struct Worker<W> {
@@ -33,23 +40,22 @@ pub(super) struct Worker<W> {
     events: mpsc::Sender<Event<W>>,
     cancel: Arc<AtomicBool>,
     chinese: bool,
+    auth: auth::Session,
+    auth_declined: bool,
 }
 
 impl<W> Worker<W> {
     pub fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.cancel.load(Ordering::Relaxed) || self.auth_declined
     }
 
     pub fn run(&mut self, cwd: Option<&Path>, command: &[String]) -> Result<Output, String> {
         if self.cancelled() {
             return Err("SVN operation cancelled".into());
         }
-        let stage = command.first().map_or("", String::as_str);
-        let progress = cwd.and_then(Path::file_name).map_or_else(
-            || stage.to_owned(),
-            |name| format!("{stage} · {}", name.to_string_lossy()),
-        );
-        let _ = self.events.send(Event::Progress(progress));
+        if let Some(repository) = cwd {
+            let _ = self.events.send(Event::Progress(repository.to_path_buf()));
+        }
         let events = &self.events;
         let cancel = &self.cancel;
         let call = |method, params| {
@@ -69,7 +75,17 @@ impl<W> Worker<W> {
             let _ = events.send(Event::Notice(text.into()));
         };
         // Borrow the runner independently of the prompt closures.
-        run_authenticated(&mut self.runner, cwd, command, self.chinese, call, notice)
+        match self
+            .auth
+            .run(&mut self.runner, cwd, command, self.chinese, call, notice)
+        {
+            Ok(output) => Ok(output),
+            Err(auth::AuthError::Failed(error)) => Err(error),
+            Err(auth::AuthError::Declined) => {
+                self.auth_declined = true;
+                Err("SVN authentication cancelled".into())
+            }
+        }
     }
 }
 
@@ -89,14 +105,15 @@ impl<W: Write + 'static> Workspace<W> {
 
     pub(super) fn start_job<T: Send + 'static>(
         &mut self,
-        label: &str,
+        activity: &str,
         work: impl FnOnce(&mut Worker<W>) -> T + Send + 'static,
         finish: impl FnOnce(&mut Self, T) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
         self.require_idle()?;
         let (events, incoming) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut runner = self.runner.background(Arc::clone(&cancel));
+        let runner = self.runner.background(Arc::clone(&cancel));
+        let auth = self.auth.clone();
         let job_cancel = Arc::clone(&cancel);
         let chinese = self.chinese;
         let worker = thread::Builder::new()
@@ -107,35 +124,42 @@ impl<W: Write + 'static> Workspace<W> {
                     events,
                     cancel: job_cancel,
                     chinese,
+                    auth,
+                    auth_declined: false,
                 };
                 let result = work(&mut worker);
-                runner = worker.runner;
-                let _ = worker.events.send(Event::Done(
-                    runner,
-                    Box::new(move |app| finish(app, result)),
-                ));
+                let _ = worker.events.send(Event::Done(Box::new(Finished {
+                    runner: worker.runner,
+                    auth: worker.auth,
+                    auth_declined: worker.auth_declined,
+                    finish: Box::new(move |app| finish(app, result)),
+                })));
             })
             .map_err(|error| error.to_string())?;
         self.job = Some(Job {
-            label: label.into(),
-            progress: String::new(),
+            activity: activity.into(),
+            repository: None,
             cancel,
             events: incoming,
             worker,
             prompt: None,
             scope: self.scope_generation,
         });
+        self.render_status();
         self.render();
         Ok(())
     }
 
     pub(super) fn cancel_job(&mut self) {
         let Some(job) = &mut self.job else { return };
-        job.cancel.store(true, Ordering::Relaxed);
+        if job.cancel.swap(true, Ordering::Relaxed) {
+            return;
+        }
         if let Some((id, reply)) = job.prompt.take() {
             self.client.notify("$/cancelRequest", json!({"id":id}));
             let _ = reply.send(Err("SVN operation cancelled".into()));
         }
+        self.render_status();
         self.render();
     }
 
@@ -154,9 +178,9 @@ impl<W: Write + 'static> Workspace<W> {
         let mut changed = false;
         while let Some(job) = &mut self.job {
             match job.events.try_recv() {
-                Ok(Event::Progress(progress)) => {
-                    if job.progress != progress {
-                        job.progress = progress;
+                Ok(Event::Progress(repository)) => {
+                    if job.repository.as_ref() != Some(&repository) {
+                        job.repository = Some(repository);
                         changed = true;
                     }
                 }
@@ -173,22 +197,39 @@ impl<W: Write + 'static> Workspace<W> {
                     }
                 }
                 Ok(Event::Notice(text)) => self.notice(&text, false),
-                Ok(Event::Done(runner, finish)) => {
+                Ok(Event::Done(done)) => {
+                    let Finished {
+                        runner,
+                        auth,
+                        auth_declined,
+                        finish,
+                    } = *done;
                     let job = self.job.take().unwrap();
                     let _ = job.worker.join();
+                    self.render_status();
                     let cancelled = job.cancel.load(Ordering::Relaxed);
                     if self.runner.executable == runner.executable && !cancelled {
                         self.runner.version = runner.version;
                     }
-                    for record in runner.records {
-                        self.runner.record(record);
-                    }
                     let revision = self.refresh_revision;
                     if job.scope == self.scope_generation {
-                        if let Err(error) = finish(self) {
+                        for record in runner.records {
+                            self.runner.record(record);
+                        }
+                        if self.runner.executable == runner.executable {
+                            self.auth = auth;
+                        }
+                        if let Err(error) = finish(self)
+                            && !auth_declined
+                        {
                             self.notice(&error, true);
                         }
-                        if cancelled {
+                        if auth_declined {
+                            self.notice(
+                                self.tr("SVN authentication cancelled", "已取消 SVN 认证"),
+                                false,
+                            );
+                        } else if cancelled {
                             self.notice(
                                 self.tr("SVN operation cancelled", "SVN 操作已取消"),
                                 false,
@@ -217,32 +258,58 @@ impl<W: Write + 'static> Workspace<W> {
             }
         }
         if changed {
+            self.render_status();
             self.render();
         }
     }
 
-    pub(super) fn task_bar(&self) -> Option<Value> {
+    pub(super) fn job_progress(&self) -> Option<(String, bool)> {
         let job = self.job.as_ref()?;
         let cancelled = job.cancel.load(Ordering::Relaxed);
-        let state = if cancelled {
-            self.tr("Cancelling…", "正在取消…").to_owned()
-        } else if job.progress.is_empty() {
-            format!("{}…", job.label)
+        let activity = if cancelled {
+            self.tr("Cancelling", "正在取消")
         } else {
-            format!("{} · {}", job.label, job.progress)
+            &job.activity
         };
-        Some(
-            json!({"type":"box","id":"svn-task","direction":"row","gap":4,"children":[
-                icon_button("cancel-task",self.tr("Cancel","取消"),"winc:stop",cancelled),
-                {"type":"text","muted":true,"text":state}
-            ]}),
-        )
+        let text = if let Some(path) = &job.repository {
+            let names = ui::short_repo_names(self.repositories.keys().map(PathBuf::as_path));
+            let name = names
+                .get(path.as_path())
+                .cloned()
+                .unwrap_or_else(|| ui::name(path));
+            format!("{activity} ({name})")
+        } else {
+            activity.to_owned()
+        };
+        Some((text, cancelled))
+    }
+
+    pub(super) fn refresh_or_cancel(&self, id: &str, label: &str) -> Value {
+        let Some((activity, cancelled)) = self.job_progress() else {
+            return icon_button(id, label, "winc:refresh", false);
+        };
+        let tooltip = if cancelled {
+            format!("{activity}…")
+        } else {
+            format!("{}{activity}", self.tr("Cancel: ", "取消："))
+        };
+        let mut button = icon_button(
+            "cancel-job",
+            self.tr("Cancel SVN task", "取消 SVN 任务"),
+            "winc:stop",
+            cancelled,
+        );
+        button["tooltip"] = tooltip.into();
+        button
     }
 
     pub fn shutdown(&mut self) {
         self.cancel_job();
         if let Some(job) = self.job.take() {
             let _ = job.worker.join();
+        }
+        if let Some(task) = self.recent_task.take() {
+            task.stop();
         }
     }
 }

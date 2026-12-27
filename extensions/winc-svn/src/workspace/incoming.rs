@@ -7,7 +7,7 @@ impl<W: Write + 'static> Workspace<W> {
         }
         let total = roots.len();
         self.start_job(
-            self.tr("Checking SVN updates", "正在检查 SVN 远端更新"),
+            self.tr("Checking incoming changes", "正在检查远端更新"),
             move |worker| {
                 let (mut updates, mut failures) = (Vec::new(), Vec::new());
                 for root in roots {
@@ -87,7 +87,7 @@ impl<W: Write + 'static> Workspace<W> {
         }
         let clicked = Instant::now();
         self.start_job(
-            self.tr("Reading remote SVN file", "正在读取 SVN 远端文件"),
+            self.tr("Reading remote file", "正在读取远端文件"),
             move |worker| {
                 let result = fetch_head(worker, &root, &path);
                 (path, result, worker.cancelled())

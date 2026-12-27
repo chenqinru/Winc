@@ -88,36 +88,13 @@ impl<W: Write + 'static> Workspace<W> {
             return Ok(());
         };
         let entry = &self.history.entries[index];
-        let target = Revision::from(entry);
         match action {
             "log-base" => {
-                self.history.base = Some(target);
+                self.history.base = Some(Revision::from(entry));
                 self.render_history();
                 Ok(())
             }
-            "log-patch" => self.start_job(
-                self.tr("SVN patch", "SVN 提交补丁"),
-                move |worker| {
-                    let rev = target.number.to_string();
-                    let repository = format!("{}@{}", target.info.repository, target.number);
-                    let command = args(&["diff", "--internal-diff", "-c", &rev], [repository]);
-                    let result = worker
-                        .run(Some(&target.root), &command)
-                        .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-                    (result, worker.cancelled())
-                },
-                move |app, (result, cancelled)| {
-                    if !cancelled {
-                        app.history.extra = Some(Extra::Patch {
-                            index,
-                            text: result?,
-                            page: 0,
-                        });
-                        app.history.selected = Some(index);
-                    }
-                    Ok(())
-                },
-            ),
+            "log-patch" => self.open_revision_patch(index),
             "log-compare" => {
                 let Some(base) = self
                     .history
@@ -127,8 +104,9 @@ impl<W: Write + 'static> Workspace<W> {
                 else {
                     return Ok(());
                 };
+                let target = Revision::from(entry);
                 self.start_job(
-                    self.tr("Comparing SVN revisions", "正在比较 SVN 修订"),
+                    self.tr("Comparing revisions", "正在比较修订"),
                     move |worker| {
                         let result = compare(worker, index, base, target);
                         (result, worker.cancelled())
@@ -147,6 +125,36 @@ impl<W: Write + 'static> Workspace<W> {
                 Ok(())
             }
         }
+    }
+
+    pub(super) fn open_revision_patch(&mut self, index: usize) -> Result<(), String> {
+        let Some(entry) = self.history.entries.get(index) else {
+            return Ok(());
+        };
+        let target = Revision::from(entry);
+        self.start_job(
+            self.tr("Loading patch", "正在加载补丁"),
+            move |worker| {
+                let rev = target.number.to_string();
+                let repository = format!("{}@{}", target.info.repository, target.number);
+                let command = args(&["diff", "--internal-diff", "-c", &rev], [repository]);
+                let result = worker
+                    .run(Some(&target.root), &command)
+                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
+                (result, worker.cancelled())
+            },
+            move |app, (result, cancelled)| {
+                if !cancelled {
+                    app.history.extra = Some(Extra::Patch {
+                        index,
+                        text: result?,
+                        page: 0,
+                    });
+                    app.history.selected = Some(index);
+                }
+                Ok(())
+            },
+        )
     }
 
     pub(super) fn revision_extra_nodes(&self, extra: &Extra) -> Vec<Value> {
@@ -168,19 +176,19 @@ impl<W: Write + 'static> Workspace<W> {
                 if compare.changes.is_empty() {
                     nodes.push(json!({"type":"text","muted":true,"text":self.tr("No differences","没有差异")}));
                 } else {
+                    let url = &compare.base.url;
+                    let scope_name = svn::decode_url(url.rsplit('/').next().unwrap_or(url));
                     let items = compare.changes.iter().enumerate().map(|(at, file)| {
-                        let mut row = change_row(format!("comparison:{at}"), file);
-                        if file.path.is_empty() {
-                            let url = &compare.base.url;
-                            let name = svn::decode_url(url.rsplit('/').next().unwrap_or(url));
-                            row["text"] = name.clone().into();
-                            if file.file { row["file"] = name.into(); }
-                        }
+                        // Diff summaries already store paths relative to the two snapshots.
+                        let path = if !file.path.is_empty() { &file.path } else if file.file { scope_name.as_str() } else { "." };
+                        let mut row = change_row(format!("comparison:{at}"), file, path);
                         if file.file {
-                            row["menu"] = json!([{"id":"log-compared-diff","title":self.tr("Open file diff","打开文件对比")}]);
+                            row.node["menu"] = json!([{"id":"log-compared-diff","title":self.tr("Open file diff","打开文件对比")}]);
                         }
                         row
                     }).collect::<Vec<_>>();
+                    nodes.push(self.history_paths_button());
+                    let items = file_rows(items, self.history.tree_paths, None);
                     nodes.push(json!({"type":"tree","id":"log-comparison","items":items}));
                 }
                 nodes
@@ -262,7 +270,7 @@ impl<W: Write + 'static> Workspace<W> {
         );
         let clicked = Instant::now();
         self.start_job(
-            self.tr("Reading SVN revisions", "正在读取 SVN 修订"),
+            self.tr("Reading revisions", "正在读取修订"),
             move |worker| {
                 let result = (|| {
                     let left = if change.action == 'A' {
@@ -280,9 +288,11 @@ impl<W: Write + 'static> Workspace<W> {
                     } else {
                         change.path
                     };
+                    let old = format!("r{}", base.number);
+                    let new = format!("r{}", target.number);
                     Ok::<_, String>(
-                        json!({"title":file,"left":{"title":format!("r{}",base.number),"text":left},
-                    "right":{"title":format!("r{}",target.number),"text":right}}),
+                        json!({"title":diff_title(&file, &old, &new),"left":{"title":old,"text":left},
+                    "right":{"title":new,"text":right}}),
                     )
                 })();
                 (result, worker.cancelled())
@@ -396,15 +406,61 @@ fn cat<W>(
     output.text().map(str::to_owned)
 }
 
-pub(super) fn change_row(id: String, change: &xml::LogChange) -> Value {
-    let (detail, text) = change.path.rsplit_once('/').unwrap_or(("", &change.path));
-    let mut row = json!({"id":id,"text":text,"detail":detail,"tooltip":change.path,"mark":revision_mark(change.action)});
+pub(super) fn working_copy_prefix(info: &xml::Info) -> Option<String> {
+    svn::relative_url(&info.repository, &info.url)
+        .map(|path| svn::decode_url(path.trim_end_matches('/')))
+}
+
+pub(super) fn display_path<'a>(path: &'a str, worktree: Option<&str>) -> &'a str {
+    let Some(worktree) = worktree else {
+        return path;
+    };
+    let relative = path.strip_prefix('/').unwrap_or(path);
+    let relative = if worktree.is_empty() {
+        relative
+    } else if relative == worktree {
+        ""
+    } else {
+        let Some(relative) = relative
+            .strip_prefix(worktree)
+            .and_then(|tail| tail.strip_prefix('/'))
+        else {
+            return path;
+        };
+        relative
+    };
+    if relative.is_empty() { "." } else { relative }
+}
+
+pub(super) struct ChangeRow<'a> {
+    path: &'a str,
+    file: bool,
+    pub node: Value,
+}
+
+pub(super) fn change_row<'a>(id: String, change: &xml::LogChange, path: &'a str) -> ChangeRow<'a> {
+    let (detail, text) = match path.rsplit_once('/') {
+        Some(("", "")) => ("", "/"),
+        Some(("", text)) => ("/", text),
+        Some(parts) => parts,
+        None => ("", path),
+    };
+    let tooltip = if change.path.is_empty() {
+        path
+    } else {
+        &change.path
+    };
+    let mut row = json!({"id":id,"text":text,"detail":detail,"tooltip":tooltip,"mark":revision_mark(change.action)});
     if change.file {
         row["file"] = text.into();
     } else {
         row["icon"] = "winc:folder".into();
     }
-    row
+    ChangeRow {
+        path,
+        file: change.file,
+        node: row,
+    }
 }
 
 #[derive(Default)]
@@ -414,51 +470,199 @@ struct Directory {
     folders: BTreeMap<String, Directory>,
 }
 
-pub(super) fn directory_tree(changes: &[xml::LogChange], rows: Vec<Value>) -> Vec<Value> {
+pub(super) fn file_rows(
+    rows: Vec<ChangeRow<'_>>,
+    tree_paths: bool,
+    worktree: Option<&str>,
+) -> Vec<Value> {
+    if !tree_paths {
+        return rows.into_iter().map(|row| row.node).collect();
+    }
     let mut root = Directory::default();
-    for (change, mut row) in changes.iter().zip(rows) {
-        let parts: Vec<_> = change
-            .path
+    for ChangeRow { path, file, node } in rows {
+        // Leave the first slash in absolute paths. This keeps /src separate from a WC-relative src.
+        let path_start = usize::from(path.starts_with('/'));
+        let parts: Vec<_> = path[path_start..]
             .split('/')
             .filter(|part| !part.is_empty())
             .collect();
-        let depth = parts.len().saturating_sub(usize::from(change.file));
-        // Keep deep paths usable within the host tree depth limit.
-        if depth >= 30 || parts.is_empty() {
-            root.files.push(row);
-            continue;
-        }
+        let depth = parts.len().saturating_sub(usize::from(file));
         let mut folder = &mut root;
-        for part in &parts[..depth] {
-            folder = folder.folders.entry((*part).to_owned()).or_default();
+        for (index, part) in parts[..depth].iter().enumerate() {
+            let key = if index == 0 && path_start != 0 {
+                format!("/{part}")
+            } else {
+                (*part).to_owned()
+            };
+            folder = folder.folders.entry(key).or_default();
         }
-        row["detail"] = "".into();
-        if change.file {
-            folder.files.push(row);
+        if file || depth == 0 {
+            folder.files.push(node);
         } else {
-            folder.row = Some(row);
+            folder.row = Some(node);
         }
     }
-    fold_tree(root, "")
+    fold_tree(root, "", worktree, 0)
 }
 
-fn fold_tree(folder: Directory, prefix: &str) -> Vec<Value> {
+fn fold_tree(folder: Directory, parent: &str, worktree: Option<&str>, depth: usize) -> Vec<Value> {
+    if depth == 31 {
+        // Winc allows 32 levels. Retain the complete flat rows below that limit.
+        let mut rows = Vec::new();
+        let mut folders = vec![folder];
+        while let Some(folder) = folders.pop() {
+            rows.extend(folder.row);
+            rows.extend(folder.files);
+            folders.extend(folder.folders.into_values().rev());
+        }
+        return rows;
+    }
     let mut rows: Vec<_> = folder
         .folders
         .into_iter()
         .map(|(name, mut child)| {
-            let path = format!("{prefix}/{name}");
+            let mut chain = name;
+            while child.row.is_none() && child.files.is_empty() && child.folders.len() == 1 {
+                let (name, next) = child.folders.pop_first().unwrap();
+                chain.push('/');
+                chain.push_str(&name);
+                child = next;
+            }
+            let path = if parent.is_empty() {
+                chain.clone()
+            } else {
+                format!("{parent}/{chain}")
+            };
             let mut row = child.row.take().unwrap_or_else(|| {
+                let tooltip = match worktree {
+                    Some("") if !path.starts_with('/') => format!("/{path}"),
+                    Some(prefix) if !path.starts_with('/') => format!("/{prefix}/{path}"),
+                    _ => path.clone(),
+                };
                 let mut hash = DefaultHasher::new();
-                path.hash(&mut hash);
+                tooltip.hash(&mut hash);
                 let id = format!("directory:{:016x}", hash.finish());
-                json!({"id":id,"text":name,"icon":"winc:folder","tooltip":path})
+                json!({"id":id,"icon":"winc:folder","tooltip":tooltip})
             });
+            row["text"] = chain.into();
+            row["detail"] = "".into();
             row["expanded"] = true.into();
-            row["items"] = fold_tree(child, &path).into();
+            row["items"] = fold_tree(child, &path, worktree, depth + 1).into();
             row
         })
         .collect();
-    rows.extend(folder.files);
+    rows.extend(folder.files.into_iter().map(|mut row| {
+        if !parent.is_empty() {
+            row["detail"] = "".into();
+        }
+        row
+    }));
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn change(path: &str, action: char, file: bool) -> xml::LogChange {
+        xml::LogChange {
+            path: path.into(),
+            action,
+            file,
+            copy: None,
+        }
+    }
+
+    #[test]
+    fn strips_only_the_decoded_working_copy_prefix() {
+        let mut info = xml::Info {
+            url: "https://server/svn/repo/ghhy/admin%20code%40%E7%9B%AE%E5%BD%95".into(),
+            repository: "https://server/svn/repo".into(),
+            uuid: "repo".into(),
+            revision: 1,
+            file: false,
+        };
+        let prefix = working_copy_prefix(&info);
+        assert_eq!(prefix.as_deref(), Some("ghhy/admin code@目录"));
+        let in_scope = change("/ghhy/admin code@目录/src/api/%2F.txt", 'M', true);
+        let path = display_path(&in_scope.path, prefix.as_deref());
+        assert_eq!(path, "src/api/%2F.txt");
+        let row = change_row("local".into(), &in_scope, path).node;
+        assert_eq!(row["detail"], "src/api");
+        assert_eq!(row["tooltip"], in_scope.path);
+        for outside in [
+            "/ghhy/admin code@目录-extra/src/file",
+            "/tags/v1/src/file",
+            "/src/api/%2F.txt",
+        ] {
+            assert_eq!(display_path(outside, prefix.as_deref()), outside);
+        }
+        assert_eq!(
+            display_path("/ghhy/admin code@目录", prefix.as_deref()),
+            "."
+        );
+        info.url = info.repository.clone();
+        assert_eq!(
+            display_path("/src/api/file", working_copy_prefix(&info).as_deref()),
+            "src/api/file"
+        );
+    }
+
+    #[test]
+    fn folded_paths_keep_marked_directories_and_distinct_roots() {
+        let prefix = Some("ghhy/admin_code");
+        let worktree = change("/ghhy/admin_code/src/api/welfare/equipment", 'D', false);
+        let changed_file = change(
+            "/ghhy/admin_code/src/api/welfare/equipment/a.txt",
+            'M',
+            true,
+        );
+        let historical = change("/src/api/welfare/equipment/a.txt", 'A', true);
+        let rows = [
+            ("marked-dir", &worktree),
+            ("worktree-file", &changed_file),
+            ("outside-file", &historical),
+        ]
+        .into_iter()
+        .map(|(id, change)| change_row(id.into(), change, display_path(&change.path, prefix)))
+        .collect();
+        let tree = file_rows(rows, true, prefix);
+        assert_eq!(tree.len(), 2);
+        let outside = &tree[0];
+        assert_eq!(outside["text"], "/src/api/welfare/equipment");
+        assert_eq!(outside["items"][0]["id"], "outside-file");
+        let folded = &tree[1];
+        assert_eq!(folded["text"], "src/api/welfare/equipment");
+        assert_eq!(folded["tooltip"], worktree.path);
+        assert_eq!(folded["id"], "marked-dir");
+        assert_eq!(folded["mark"], "deleted");
+        assert_eq!(folded["items"][0]["id"], "worktree-file");
+        assert_eq!(folded["items"][0]["tooltip"], changed_file.path);
+
+        let added = change("/ghhy/admin_code/src/api", 'A', false);
+        let deep_path = (0..35)
+            .map(|index| format!("dir{index}"))
+            .collect::<Vec<_>>()
+            .join("/");
+        let leaf = change(
+            &format!("/ghhy/admin_code/src/api/{deep_path}/leaf.txt"),
+            'A',
+            true,
+        );
+        let rows = [(&added, "added-dir"), (&leaf, "leaf")]
+            .into_iter()
+            .map(|(change, id)| change_row(id.into(), change, display_path(&change.path, prefix)))
+            .collect();
+        let tree = file_rows(rows, true, prefix);
+        assert_eq!(tree[0]["id"], "added-dir");
+        assert_eq!(tree[0]["text"], "src/api");
+        assert_eq!(tree[0]["mark"], "added");
+        let next = &tree[0]["items"][0];
+        assert_eq!(next["text"], deep_path);
+        assert_eq!(
+            next["tooltip"],
+            format!("/ghhy/admin_code/src/api/{deep_path}")
+        );
+        assert_eq!(next["items"][0]["id"], "leaf");
+    }
 }

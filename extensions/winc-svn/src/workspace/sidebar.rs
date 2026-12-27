@@ -1,3 +1,6 @@
+mod directories;
+mod header;
+
 use super::{
     branches::Operation,
     ui::{icon_button, name, short_repo_names},
@@ -5,12 +8,20 @@ use super::{
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
 
+pub(super) const DEFAULT_WIDTH: u32 = 280;
+
 #[derive(Clone)]
 pub enum Row {
     Repo(PathBuf),
     File(PathBuf),
     Group(PathBuf, Group),
+    Directory {
+        root: PathBuf,
+        group: Group,
+        path: PathBuf,
+    },
     Incoming(PathBuf, PathBuf, xml::Incoming),
+    Revision(PathBuf, u64),
 }
 
 fn item(id: &str, title: &str) -> Value {
@@ -48,13 +59,45 @@ impl Group {
     }
 }
 
-fn row_id(kind: &str, key: impl Hash) -> String {
+pub(super) fn row_id(kind: &str, key: impl Hash) -> String {
     let mut hash = DefaultHasher::new();
     key.hash(&mut hash);
     format!("{kind}-{:016x}", hash.finish())
 }
 
 impl<W: Write + 'static> Workspace<W> {
+    pub(super) fn set_changes_width(&mut self, params: &Value) -> bool {
+        let Some(width) = params["width"].as_f64().filter(|&width| width > 0.0) else {
+            return false;
+        };
+        let width = width as u32;
+        std::mem::replace(&mut self.changes_width, width) != width
+    }
+
+    pub(super) fn sidebar_repositories(&self) -> impl Iterator<Item = (&PathBuf, &Repository)> {
+        self.repositories
+            .iter()
+            .filter(|(root, _)| self.pick.as_ref().is_none_or(|selected| selected == *root))
+    }
+
+    fn pending_incoming(&self) -> usize {
+        self.sidebar_repositories()
+            .map(|(_, repo)| repo.incoming.len())
+            .sum()
+    }
+
+    pub(super) fn clean_sidebar(&self) -> bool {
+        !self.repositories.is_empty()
+            && self.sidebar_repositories().all(|(root, repo)| {
+                repo.error.is_none()
+                    && repo.incoming.is_empty()
+                    && !repo
+                        .changes
+                        .keys()
+                        .any(|path| self.owner(path) == Some(root.as_path()))
+            })
+    }
+
     pub(super) fn roots(&self) -> Vec<PathBuf> {
         self.pick
             .iter()
@@ -174,22 +217,17 @@ impl<W: Write + 'static> Workspace<W> {
             .notify("winc/render", json!({"page":"output","nodes":nodes}));
     }
 
-    fn render_changes(&mut self) {
+    pub(super) fn render_changes(&mut self) {
         if !self.open.contains("changes") {
             return;
         }
         let names = short_repo_names(self.repositories.keys().map(PathBuf::as_path));
         let mut actions = BTreeMap::new();
         let mut rows = Vec::new();
-        for root in self
-            .repositories
-            .keys()
-            .filter(|root| self.pick.as_ref().is_none_or(|selected| selected == *root))
-        {
-            let repo = &self.repositories[root];
+        for (root, repo) in self.sidebar_repositories() {
             let id = row_id("repo", root);
             actions.insert(id.clone(), Row::Repo(root.clone()));
-            let mut groups = BTreeMap::<Group, Vec<Value>>::new();
+            let mut groups = BTreeMap::<Group, Vec<directories::FileRow<'_>>>::new();
             let mut count = 0;
             let mut checked = true;
             for change in repo.changes.values() {
@@ -245,7 +283,7 @@ impl<W: Write + 'static> Workspace<W> {
                     checked &= chosen;
                     count += 1;
                 }
-                groups.entry(group).or_default().push(row);
+                groups.entry(group).or_default().push((&change.path, row));
             }
             let mut children: Vec<_> = groups
                 .into_iter()
@@ -253,11 +291,17 @@ impl<W: Write + 'static> Workspace<W> {
                     let key = row_id("group", (root, &group));
                     let mut eligible = items
                         .iter()
-                        .filter_map(|item| item["checked"].as_bool())
+                        .filter_map(|(_, item)| item["checked"].as_bool())
                         .peekable();
                     let has_eligible = eligible.peek().is_some();
                     let selected = has_eligible && eligible.all(|checked| checked);
-                    let mut row = json!({"id":key,"text":group.title(self),"count":items.len(),
+                    let count = items.len();
+                    let items = if self.preferences.directory_tree {
+                        directories::items(root, Some(&group), items, &mut actions)
+                    } else {
+                        items.into_iter().map(|(_, item)| item).collect()
+                    };
+                    let mut row = json!({"id":key,"text":group.title(self),"count":count,
                     "expanded":true,"items":items});
                     row["checked"] = selected.into();
                     if !has_eligible {
@@ -290,11 +334,17 @@ impl<W: Write + 'static> Workspace<W> {
                 let items: Vec<_> = repo.incoming.iter().map(|(path,kind)| {
                     let key = row_id("incoming", (root,path));
                     actions.insert(key.clone(), Row::Incoming(root.clone(),path.clone(),*kind));
-                    json!({"id":key,"text":name(path),"file":name(path),"mark":kind.mark(),
-                        "detail":path.parent().and_then(|parent|parent.strip_prefix(root).ok()),"tooltip":path})
+                    (path.as_path(), json!({"id":key,"text":name(path),"file":name(path),"mark":kind.mark(),
+                        "detail":path.parent().and_then(|parent|parent.strip_prefix(root).ok()),"tooltip":path}))
                 }).collect();
+                let count = items.len();
+                let items = if self.preferences.directory_tree {
+                    directories::items(root, None, items, &mut actions)
+                } else {
+                    items.into_iter().map(|(_, item)| item).collect()
+                };
                 children.push(json!({"id":row_id("incoming-group", root),"text":self.tr("Incoming","远端待更新"),
-                    "count":items.len(),"expanded":true,"items":items}));
+                    "count":count,"expanded":true,"items":items}));
             }
             let mut menu = vec![
                 item("update", self.tr("Update working copy", "更新工作副本")),
@@ -324,6 +374,7 @@ impl<W: Write + 'static> Workspace<W> {
             let detail = if let Some(error) = &repo.error {
                 match classify(error) {
                     Failure::Authentication => self.tr("Authentication required", "需要认证"),
+                    Failure::Forbidden => self.tr("Access forbidden", "没有访问权限"),
                     Failure::Upgrade => self.tr("Upgrade required", "需要升级"),
                     _ => error.lines().next().unwrap_or_default(),
                 }
@@ -350,13 +401,10 @@ impl<W: Write + 'static> Workspace<W> {
             }
             rows.push(row);
         }
-        self.actions = actions;
         let no_repositories = self.repositories.is_empty();
-        let empty = rows
-            .iter()
-            .all(|row| row["items"].as_array().is_none_or(Vec::is_empty));
+        let clean = self.clean_sidebar();
         let mut content = Vec::new();
-        if empty {
+        if no_repositories || clean {
             let text = if no_repositories {
                 self.tr("No SVN working copies", "没有 SVN 工作副本")
             } else {
@@ -364,32 +412,25 @@ impl<W: Write + 'static> Workspace<W> {
             };
             content.push(json!({"type":"text","text":text,"muted":true}));
         }
+        if clean {
+            let busy = self.job.is_some();
+            content.push(json!({"type":"box","id":"clean-actions","direction":"row","gap":4,"children":[
+                icon_button("clean-incoming",self.tr("Check incoming","检查远端更新"),"winc:download",busy),
+                icon_button("clean-history",self.tr("View log","查看日志"),"winc:history",busy)
+            ]}));
+            content.extend(self.recent_card(&mut actions));
+        }
         if !rows.is_empty() {
             content.push(json!({"type":"tree","id":"changes-tree","items":rows}));
         }
-        let mut nodes = vec![
-            json!({"type":"box","direction":"row","gap":4,"children":[
-                self.repository_select("repository", self.pick.as_deref()),
-                icon_button("update",self.tr("Update","更新"),"winc:sync",no_repositories),
-                icon_button("history",self.tr("Open log","打开日志"),"winc:history",no_repositories),
-                icon_button("refresh",self.tr("Refresh","刷新"),"winc:refresh",false),
-                icon_button("manage",self.tr("More","更多"),"winc:list",false)
-            ]}),
-            json!({"type":"box","id":"changes-scroll","grow":true,"children":content}),
-        ];
-        nodes.splice(..0, self.task_bar());
-        nodes.splice(0..0, self.branch_bar());
+        self.actions = actions;
+        let mut nodes = vec![self.toolbar()];
+        nodes.extend(self.branch_bar());
+        nodes.push(
+            json!({"type":"box","id":"changes-scroll","gap":4,"grow":true,"children":content}),
+        );
         if !no_repositories {
-            nodes.extend([
-                json!({"type":"separator"}),
-                json!({"type":"input","id":"message","multiline":true,"value":self.message,
-                    "placeholder":self.tr("Commit message","提交说明")}),
-                json!({"type":"box","direction":"row","gap":4,"children":[
-                    {"type":"button","id":"commit","text":format!("{} ({})",self.tr("Commit","提交"),self.selected.len()),
-                        "primary":true,"icon":"winc:git-commit","disabled":self.selected.is_empty()},
-                    icon_button("messages",self.tr("Recent messages","历史说明"),"winc:clock",self.preferences.messages.is_empty())
-                ]}),
-            ]);
+            nodes.push(self.commit_card());
         }
         self.client
             .notify("winc/render", json!({"page":"changes","nodes":nodes}));
@@ -401,14 +442,14 @@ impl<W: Write + 'static> Workspace<W> {
 
     fn set_checked(&mut self, row: &Row, checked: bool) {
         let paths: Vec<_> = match row {
-            Row::Incoming(..) => return,
+            Row::Incoming(..) | Row::Revision(..) => return,
             Row::File(path) => self
                 .change_at(path)
                 .filter(|change| change.selectable() || !checked && change.conflict())
                 .map(|change| change.path.clone())
                 .into_iter()
                 .collect(),
-            Row::Repo(root) | Row::Group(root, _) => self
+            Row::Repo(root) | Row::Group(root, _) | Row::Directory { root, .. } => self
                 .repositories
                 .get(root)
                 .into_iter()
@@ -419,6 +460,13 @@ impl<W: Write + 'static> Workspace<W> {
                 })
                 .filter(|change| match row {
                     Row::Group(_, group) => Group::of(change) == *group,
+                    Row::Directory { group, path, .. } => {
+                        Group::of(change) == *group
+                            && change
+                                .path
+                                .parent()
+                                .is_some_and(|parent| parent.starts_with(path))
+                    }
                     _ => true,
                 })
                 .map(|change| change.path.clone())
@@ -468,6 +516,11 @@ impl<W: Write + 'static> Workspace<W> {
             Operation::Copy.title(self),
             Operation::Merge.title(self),
             self.tr("Continue branch operation…", "继续分支操作…"),
+            if self.preferences.directory_tree {
+                self.tr("Switch to flat list", "切换到平铺列表")
+            } else {
+                self.tr("Switch to directory tree", "切换到目录树")
+            },
         ];
         match self
             .client
@@ -532,8 +585,32 @@ impl<W: Write + 'static> Workspace<W> {
                 Ok(())
             }
             Some(13) => self.resume_branch(),
+            Some(14) => {
+                let previous = self.preferences.directory_tree;
+                self.preferences.directory_tree = !previous;
+                if let Err(error) = self.save_preferences() {
+                    self.preferences.directory_tree = previous;
+                    return Err(error);
+                }
+                self.render_changes();
+                Ok(())
+            }
             _ => Ok(()),
         }
+    }
+
+    fn open_repository_picker(&mut self) -> Result<(), String> {
+        let names = short_repo_names(self.repositories.keys().map(PathBuf::as_path));
+        let options = std::iter::once(self.tr("All repositories", "全部仓库"))
+            .chain(names.values().map(String::as_str));
+        if let Some(index) = self
+            .client
+            .pick(self.tr("SVN working copies", "SVN 工作副本"), options)?
+        {
+            self.pick = self.repository_at(&json!(index));
+            self.render_changes();
+        }
+        Ok(())
     }
 
     fn pick_working_copy(&mut self, title: &str) -> Result<Option<PathBuf>, String> {
@@ -638,7 +715,7 @@ impl<W: Write + 'static> Workspace<W> {
             [svn::peg(url), destination.to_string_lossy().into_owned()],
         );
         self.start_job(
-            self.tr("SVN checkout", "SVN 检出"),
+            self.tr("Checking out", "正在检出"),
             move |worker| {
                 let result = worker.run(None, &command);
                 (result, destination, worker.cancelled())
@@ -713,7 +790,7 @@ impl<W: Write + 'static> Workspace<W> {
             .as_str()
             .and_then(|id| self.actions.get(id))
             .cloned();
-        if action == "cancel-task" {
+        if action == "cancel-job" {
             self.cancel_job();
             return Ok(());
         }
@@ -741,14 +818,11 @@ impl<W: Write + 'static> Workspace<W> {
                 if params["context"]["target"] == "folder" {
                     return path;
                 }
-                // Normalize the containing directory, keeping a versioned symlink as the target.
-                path.parent().zip(path.file_name()).map_or_else(
-                    || path.clone(),
-                    |(parent, name)| svn::normalize(parent).join(name),
-                )
+                svn::normalize_parent(path)
             }),
         };
         match (action, row) {
+            ("repository-picker", _) => self.open_repository_picker(),
             ("branch-switch", Some(Row::Repo(root))) => self.branch_action(Operation::Switch, root),
             ("branch-copy", Some(Row::Repo(root))) => self.branch_action(Operation::Copy, root),
             ("branch-merge", Some(Row::Repo(root))) => self.branch_action(Operation::Merge, root),
@@ -768,7 +842,10 @@ impl<W: Write + 'static> Workspace<W> {
                 self.render_output();
                 Ok(())
             }
-            ("history", _) => self.open_repository_history(),
+            ("history" | "clean-history", _) => self.open_repository_history(),
+            ("recent-commits", Some(Row::Revision(root, revision))) => {
+                self.open_recent_revision(root, revision)
+            }
             ("file-history", _) => file.map_or(Ok(()), |path| self.open_path_history(path)),
             ("folder-update" | "folder-cleanup" | "folder-history", _) => {
                 file.map_or(Ok(()), |path| self.folder_command(action, &path))
@@ -792,7 +869,12 @@ impl<W: Write + 'static> Workspace<W> {
             ("checkout", _) => self.checkout(),
             ("add-repo", _) => self.add_repo(),
             ("check-incoming", Some(Row::Repo(root))) => self.check_incoming(vec![root]),
-            ("check-incoming", _) => self.check_incoming(self.roots()),
+            ("incoming-check", _) if self.pending_incoming() > 0 => {
+                self.batch("update", self.roots())
+            }
+            ("check-incoming" | "incoming-check" | "clean-incoming", _) => {
+                self.check_incoming(self.roots())
+            }
             ("changes-tree", Some(Row::Incoming(root, path, kind))) => {
                 self.show_incoming_diff(root, path, kind)
             }
@@ -856,7 +938,7 @@ impl<W: Write + 'static> Workspace<W> {
             return Ok(());
         }
         let command = args(&["revert", "-R"], [svn::target(&root)]);
-        self.run_group_command(self.tr("SVN revert", "SVN 还原"), root, command)
+        self.run_group_command(self.tr("Reverting changes", "正在还原改动"), root, command)
     }
 
     fn group_action(&mut self, action: &str, root: &Path, group: &Group) -> Result<(), String> {
@@ -871,7 +953,7 @@ impl<W: Write + 'static> Workspace<W> {
         }
         let (label, command) = if action == "add-group" && *group == Group::Unversioned {
             (
-                self.tr("SVN add", "SVN 添加"),
+                self.tr("Adding files", "正在加入版本控制"),
                 args(&["add", "--parents"], targets),
             )
         } else if action == "revert-group"
@@ -890,7 +972,7 @@ impl<W: Write + 'static> Workspace<W> {
                 return Ok(());
             }
             (
-                self.tr("SVN revert", "SVN 还原"),
+                self.tr("Reverting changes", "正在还原改动"),
                 args(&["revert"], targets),
             )
         } else {
@@ -951,9 +1033,9 @@ impl<W: Write + 'static> Workspace<W> {
             })
             .collect();
         let label = match command {
-            "update" => self.tr("SVN update", "SVN 更新"),
-            "cleanup" => self.tr("SVN cleanup", "SVN 清理"),
-            _ => self.tr("SVN upgrade", "SVN 升级"),
+            "update" => self.tr("Updating", "正在更新"),
+            "cleanup" => self.tr("Cleaning up", "正在清理"),
+            _ => self.tr("Upgrading", "正在升级工作副本"),
         };
         self.start_job(
             label,
@@ -1014,7 +1096,14 @@ impl<W: Write + 'static> Workspace<W> {
         let names = short_repo_names(failures.iter().map(|(path, _)| path.as_path()));
         let list = failures
             .iter()
-            .map(|(path, _)| names[path.as_path()].as_str())
+            .map(|(path, error)| {
+                let name = &names[path.as_path()];
+                if classify(error) == Failure::Forbidden {
+                    format!("{name} ({})", self.tr("access forbidden", "无访问权限"))
+                } else {
+                    name.clone()
+                }
+            })
             .collect::<Vec<_>>()
             .join(", ");
         let list: String = if list.chars().count() > 360 {
