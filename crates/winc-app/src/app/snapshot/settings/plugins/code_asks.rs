@@ -95,7 +95,7 @@ fn input_prompt_uses_an_optional_label_and_keeps_default_labels() {
         (
             Some(text(&"名".repeat(110))),
             true,
-            "名".repeat(80),
+            "名".repeat(100),
             InputType::Secret,
         ),
     ] {

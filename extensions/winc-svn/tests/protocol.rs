@@ -2722,29 +2722,55 @@ fn history_exports_selected_svn_revisions_as_a_directory_zip() {
     }
     let temp = tempfile::tempdir().unwrap();
     let workspace = temp.path().join("workspace");
-    let alpha = workspace.join("alpha");
-    let beta = workspace.join("beta");
-    create_copy(temp.path(), "repo-a", &alpha);
-    create_copy(temp.path(), "repo-b", &beta);
-    for copy in [&alpha, &beta] {
+    let api = workspace.join("api");
+    let admin = workspace.join("admin");
+    fs::create_dir(&workspace).unwrap();
+    for (repo, copy) in [("repo-a", &api), ("repo-b", &admin)] {
+        svn(temp.path(), "svnadmin", &["create", repo]);
+        let url = format!(
+            "{}/ghhy/{}",
+            repo_url(&temp.path().join(repo)),
+            copy.file_name().unwrap().to_str().unwrap()
+        );
+        svn(
+            temp.path(),
+            "svn",
+            &["mkdir", "--parents", &url, "-m", "layout"],
+        );
+        svn(
+            &workspace,
+            "svn",
+            &["checkout", &url, copy.to_str().unwrap()],
+        );
         fs::create_dir(copy.join("src")).unwrap();
         fs::write(copy.join("src/中文.txt"), "first revision\n").unwrap();
         svn(copy, "svn", &["add", "src"]);
     }
     for name in ["old-z.txt", "old-a.txt", "kept.txt"] {
-        fs::write(alpha.join(name), "seed\n").unwrap();
-        svn(&alpha, "svn", &["add", name]);
+        fs::write(api.join(name), "seed\n").unwrap();
+        svn(&api, "svn", &["add", name]);
     }
-    svn(&alpha, "svn", &["commit", "-m", "alpha seed"]);
-    svn(&beta, "svn", &["commit", "-m", "beta seed"]);
+    for dir in ["retired", "replaced"] {
+        fs::create_dir(api.join(dir)).unwrap();
+        fs::write(api.join(dir).join("old.txt"), "seed\n").unwrap();
+        svn(&api, "svn", &["add", dir]);
+    }
+    svn(&api, "svn", &["commit", "-m", "api seed"]);
+    svn(&admin, "svn", &["commit", "-m", "admin seed"]);
 
     let binary = vec![0; (8 << 20) + 17];
-    fs::write(alpha.join("src/blob.bin"), &binary).unwrap();
-    fs::write(alpha.join("src/中文.txt"), "selected r2\n").unwrap();
-    fs::write(alpha.join("kept.txt"), "selected r2\n").unwrap();
-    svn(&alpha, "svn", &["add", "src/blob.bin"]);
+    fs::write(api.join("src/blob.bin"), &binary).unwrap();
+    for name in [
+        "src/中文.txt",
+        "kept.txt",
+        "retired/old.txt",
+        "replaced/old.txt",
+    ] {
+        fs::write(api.join(name), "selected r3\n").unwrap();
+    }
+    svn(&api, "svn", &["add", "src/blob.bin"]);
     svn(
-        &alpha,
+        &api,
         "svn",
         &[
             "propset",
@@ -2753,16 +2779,47 @@ fn history_exports_selected_svn_revisions_as_a_directory_zip() {
             "src/blob.bin",
         ],
     );
-    svn(&alpha, "svn", &["commit", "-m", "alpha second"]);
-    fs::write(alpha.join("kept.txt"), "unselected r3\n").unwrap();
-    svn(&alpha, "svn", &["commit", "-m", "alpha third"]);
+    svn(&api, "svn", &["commit", "-m", "api second"]);
+    fs::write(api.join("kept.txt"), "unselected r4\n").unwrap();
+    svn(&api, "svn", &["commit", "-m", "api third"]);
 
-    fs::write(alpha.join("src/中文.txt"), "selected r4\n").unwrap();
-    svn(&alpha, "svn", &["rm", "old-z.txt", "old-a.txt"]);
-    fs::create_dir(alpha.join("empty")).unwrap();
-    svn(&alpha, "svn", &["add", "empty"]);
-    svn(&alpha, "svn", &["commit", "-m", "alpha fourth"]);
-    fs::write(alpha.join("src/中文.txt"), "uncommitted working copy\n").unwrap();
+    fs::write(api.join("src/中文.txt"), "selected r5\n").unwrap();
+    svn(&api, "svn", &["update"]);
+    svn(
+        &api,
+        "svn",
+        &["rm", "old-z.txt", "old-a.txt", "retired", "replaced"],
+    );
+    fs::create_dir(api.join("empty")).unwrap();
+    fs::create_dir(api.join("replaced")).unwrap();
+    fs::write(api.join("replaced/new.txt"), "replacement\n").unwrap();
+    svn(&api, "svn", &["add", "empty", "replaced"]);
+    svn(&api, "svn", &["commit", "-m", "api fourth"]);
+    fs::write(api.join("src/中文.txt"), "uncommitted working copy\n").unwrap();
+
+    let second_date = "2024-03-14T12:24:36.000000Z";
+    let fourth_date = "2024-04-15T18:26:38.000000Z";
+    let admin_date = "2024-02-13T10:22:34.000000Z";
+    let date_file = temp.path().join("svn-date");
+    for (repo, rev, date) in [
+        ("repo-a", "3", second_date),
+        ("repo-a", "5", fourth_date),
+        ("repo-b", "2", admin_date),
+    ] {
+        fs::write(&date_file, date).unwrap();
+        svn(
+            temp.path(),
+            "svnadmin",
+            &[
+                "setrevprop",
+                repo,
+                "-r",
+                rev,
+                "svn:date",
+                date_file.to_str().unwrap(),
+            ],
+        );
+    }
 
     let exports = temp.path().join("导出");
     fs::create_dir(&exports).unwrap();
@@ -2793,6 +2850,7 @@ fn history_exports_selected_svn_revisions_as_a_directory_zip() {
         assert_eq!(button["icon"], "winc:download");
         assert_eq!(button["tooltip"], "按目录结构导出 ZIP");
         assert_eq!(button["disabled"], false);
+        log
     };
     let choose = |plugin: &mut Plugin, name: &str| {
         plugin.click("history", "log-export-zip");
@@ -2809,25 +2867,44 @@ fn history_exports_selected_svn_revisions_as_a_directory_zip() {
             assert!(file.enclosed_name().is_some());
             assert!(!file.is_dir());
             assert_eq!(file.compression(), zip::CompressionMethod::Deflated);
+            let modified = file.last_modified().unwrap();
+            assert_ne!(modified, zip::DateTime::default());
             let mut bytes = Vec::new();
             file.read_to_end(&mut bytes).unwrap();
             assert!(
                 entries
-                    .insert(file.name().unwrap().into_owned(), bytes)
+                    .insert(file.name().unwrap().into_owned(), (bytes, modified))
                     .is_none()
             );
         }
         entries
     };
 
-    select(&mut plugin, vec![id("alpha second")]);
-    let cancelled = choose(&mut plugin, "alpha-r2.zip");
+    let expected_time = |date: &str| {
+        chrono::DateTime::parse_from_rfc3339(date)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string()
+    };
+    let assert_local_file = |rows: &Value| {
+        let row = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["text"] == "中文.txt")
+            .unwrap();
+        assert_eq!(row["detail"], "src");
+    };
+    let details = select(&mut plugin, vec![id("api second")]);
+    assert_local_file(&page_node(&details, "log-changes")["items"]);
+    let cancelled = choose(&mut plugin, "api-r3.zip");
     plugin.answer(&cancelled, Value::Null);
     plugin.settled("history");
     assert_eq!(fs::read_dir(&exports).unwrap().count(), 0);
 
     let single_path = exports.join("single.zip");
-    let single = choose(&mut plugin, "alpha-r2.zip");
+    let single = choose(&mut plugin, "api-r3.zip");
     assert!(single["params"].get("defaultDir").is_none());
     plugin.answer(&single, json!(single_path));
     let notice = plugin.next("winc/notify");
@@ -2835,51 +2912,88 @@ fn history_exports_selected_svn_revisions_as_a_directory_zip() {
     assert_eq!(
         notice["params"]["message"],
         format!(
-            "已导出 3 个文件，删除清单 0 项。\n{}",
+            "已导出 5 个文件，删除清单 0 项。\n{}",
             single_path.display()
         )
     );
     plugin.settled("history");
     let single = unzip(&single_path);
-    assert_eq!(single.len(), 3);
-    assert_eq!(single["src/中文.txt"], b"selected r2\n");
-    assert_eq!(single["src/blob.bin"], binary);
+    assert_eq!(single.len(), 5);
+    assert_eq!(single["src/中文.txt"].0, b"selected r3\n");
+    assert_eq!(
+        single["src/中文.txt"].1.to_string(),
+        expected_time(second_date)
+    );
+    assert_eq!(single["src/blob.bin"].0, binary);
     assert!(!single.contains_key("DELETED_FILES.txt"));
 
-    select(&mut plugin, vec![id("alpha fourth"), id("alpha second")]);
+    let details = select(&mut plugin, vec![id("api fourth"), id("api second")]);
+    assert_local_file(&page_node(&details, "log-review-files")["items"]);
     let aggregate_path = exports.join("aggregate.zip");
-    let aggregate = choose(&mut plugin, "alpha-r2-r4.zip");
+    let aggregate = choose(&mut plugin, "api-r3-r5.zip");
     assert_eq!(aggregate["params"]["defaultDir"], json!(exports));
     plugin.answer(&aggregate, json!(aggregate_path));
     let notice = plugin.next("winc/notify");
     assert_eq!(
         notice["params"]["message"],
         format!(
-            "已导出 3 个文件，删除清单 2 项。\n{}",
+            "已导出 4 个文件，删除清单 4 项。\n{}",
             aggregate_path.display()
         )
     );
     plugin.settled("history");
     let combined = unzip(&aggregate_path);
-    assert_eq!(combined.len(), 4);
-    assert_eq!(combined["src/中文.txt"], b"selected r4\n");
-    assert_eq!(combined["kept.txt"], b"selected r2\n");
-    assert_eq!(combined["DELETED_FILES.txt"], b"old-a.txt\nold-z.txt\n");
+    assert_eq!(combined.len(), 5);
+    assert_eq!(combined["src/中文.txt"].0, b"selected r5\n");
+    assert_eq!(
+        combined["src/中文.txt"].1.to_string(),
+        expected_time(fourth_date)
+    );
+    assert_eq!(combined["kept.txt"].0, b"selected r3\n");
+    assert_eq!(
+        combined["kept.txt"].1.to_string(),
+        expected_time(second_date)
+    );
+    assert_eq!(combined["replaced/new.txt"].0, b"replacement\n");
+    let (deleted, modified) = &combined["DELETED_FILES.txt"];
+    assert_eq!(
+        deleted,
+        b"old-a.txt\nold-z.txt\nreplaced/old.txt\nretired/old.txt\n"
+    );
+    let modified =
+        chrono::NaiveDateTime::parse_from_str(&modified.to_string(), "%Y-%m-%d %H:%M:%S").unwrap();
+    assert!(
+        (chrono::Local::now().naive_local() - modified)
+            .abs()
+            .num_seconds()
+            <= 60
+    );
     assert!(!combined.contains_key("empty"));
 
-    select(&mut plugin, vec![id("alpha fourth"), id("beta seed")]);
+    let details = select(&mut plugin, vec![id("api fourth"), id("admin seed")]);
+    let repos = page_node(&details, "log-review-files")["items"]
+        .as_array()
+        .unwrap();
+    for name in ["api", "admin"] {
+        let repo = repos.iter().find(|row| row["text"] == name).unwrap();
+        assert_local_file(&repo["items"]);
+    }
     let cross_path = exports.join("cross.zip");
     let cross = choose(&mut plugin, "svn-export-2revs.zip");
     plugin.answer(&cross, json!(cross_path));
     assert_eq!(plugin.next("winc/notify")["params"]["level"], "info");
     plugin.settled("history");
     let cross = unzip(&cross_path);
-    assert_eq!(cross.len(), 3);
-    assert_eq!(cross["alpha/src/中文.txt"], b"selected r4\n");
-    assert_eq!(cross["beta/src/中文.txt"], b"first revision\n");
+    assert_eq!(cross.len(), 4);
+    assert_eq!(cross["api/src/中文.txt"].0, b"selected r5\n");
+    assert_eq!(cross["admin/src/中文.txt"].0, b"first revision\n");
     assert_eq!(
-        cross["DELETED_FILES.txt"],
-        b"alpha/old-a.txt\nalpha/old-z.txt\n"
+        cross["admin/src/中文.txt"].1.to_string(),
+        expected_time(admin_date)
+    );
+    assert_eq!(
+        cross["DELETED_FILES.txt"].0,
+        b"api/old-a.txt\napi/old-z.txt\n"
     );
 
     // A failed export must leave the existing destination intact.

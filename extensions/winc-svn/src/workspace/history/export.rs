@@ -1,30 +1,39 @@
 use super::*;
+use chrono::{Datelike, Timelike};
 use std::io::{Read, Seek};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
 const DELETED_FILES: &str = "DELETED_FILES.txt";
 
 struct Archive {
-    groups: Vec<Vec<Entry>>,
+    groups: Vec<ArchiveGroup>,
     default_name: String,
+}
+
+struct ArchiveGroup {
+    entries: Vec<Entry>,
+    worktree: Option<String>,
 }
 
 impl Archive {
     fn selection<W: Write + 'static>(app: &Workspace<W>) -> Option<Self> {
-        let groups: Vec<Vec<Entry>> = app
+        let groups: Vec<_> = app
             .selected_revisions()
             .into_values()
             .map(|group| {
                 let mut entries: Vec<_> = group.into_iter().cloned().collect();
                 entries.sort_by_key(|entry| entry.commit.revision);
-                entries
+                let worktree = app
+                    .history_worktree_info(entries.last().unwrap())
+                    .and_then(revisions::working_copy_prefix);
+                ArchiveGroup { entries, worktree }
             })
             .collect();
         let default_name = match groups.as_slice() {
             [] => return None,
             [group] => {
-                let first = group[0].commit.revision;
-                let last = group.last().unwrap();
+                let first = group.entries[0].commit.revision;
+                let last = group.entries.last().unwrap();
                 let name = safe_name(&ui::name(&last.root));
                 if first == last.commit.revision {
                     format!("{name}-r{first}.zip")
@@ -34,7 +43,10 @@ impl Archive {
             }
             _ => format!(
                 "svn-export-{}revs.zip",
-                groups.iter().map(Vec::len).sum::<usize>()
+                groups
+                    .iter()
+                    .map(|group| group.entries.len())
+                    .sum::<usize>()
             ),
         };
         Some(Self {
@@ -165,6 +177,58 @@ fn relative_name(path: &str) -> Result<&str, String> {
     Ok(relative)
 }
 
+fn archive_path(repo_prefix: &str, path: &str, worktree: Option<&str>) -> Result<String, String> {
+    let relative = relative_name(revisions::display_path(path, worktree))?;
+    Ok(format!("{repo_prefix}{relative}"))
+}
+
+fn path_collision(name: &str) -> String {
+    format!("Conflicting ZIP path: {name}")
+}
+
+/// Detect file/directory conflicts and names that collide on common case-insensitive filesystems.
+fn validate_archive_files<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
+    let mut files = BTreeSet::new();
+    for name in names {
+        let normalized = name
+            .split('/')
+            .map(|part| part.trim_end_matches([' ', '.']).to_lowercase())
+            .collect::<Vec<_>>()
+            .join("/");
+        if !files.insert(normalized) {
+            return Err(path_collision(name));
+        }
+    }
+    for name in &files {
+        if name
+            .match_indices('/')
+            .any(|(end, _)| files.contains(&name[..end]))
+        {
+            return Err(path_collision(name));
+        }
+    }
+    Ok(())
+}
+
+fn zip_timestamp(date: Option<&str>) -> zip::DateTime {
+    // ZIP's DOS timestamp has no time zone and stores seconds in two-second increments.
+    let encode = |local: DateTime<Local>| {
+        zip::DateTime::from_date_and_time(
+            u16::try_from(local.year()).ok()?,
+            local.month() as u8,
+            local.day() as u8,
+            local.hour() as u8,
+            local.minute() as u8,
+            local.second() as u8,
+        )
+        .ok()
+    };
+    date.and_then(|date| DateTime::parse_from_rfc3339(date).ok())
+        .and_then(|date| encode(date.with_timezone(&Local)))
+        .or_else(|| encode(Local::now()))
+        .unwrap_or_default()
+}
+
 fn revision_target(entry: &Entry, path: &str, revision: u64) -> String {
     format!("{}@{revision}", svn::url_path(&entry.info.repository, path))
 }
@@ -217,8 +281,9 @@ fn final_files<'a, W>(
                     if matches!(change.action, 'D' | 'R') {
                         let dir = change.path.trim_start_matches('/');
                         for (path, file) in &mut files {
+                            let path = path.trim_start_matches('/');
                             if dir.is_empty()
-                                || *path == dir
+                                || path == dir
                                 || path
                                     .strip_prefix(dir)
                                     .is_some_and(|tail| tail.starts_with('/'))
@@ -234,7 +299,7 @@ fn final_files<'a, W>(
                     } else {
                         FinalFile::Content(entry, &change.path)
                     };
-                    changes.push((relative_name(&change.path)?, file));
+                    changes.push((change.path.as_str(), file));
                 }
                 xml::PathKind::Unknown => unreachable!("the kind was resolved by svn info"),
             }
@@ -265,6 +330,7 @@ fn copy_revision<W>(
     let large = contents.metadata()?.len() >= u64::from(u32::MAX);
     let options = SimpleFileOptions::default()
         .compression_method(CompressionMethod::Deflated)
+        .last_modified_time(zip_timestamp(Some(&entry.commit.date)))
         .large_file(large);
     zip.start_file(name, options)?;
     contents.rewind()?;
@@ -290,7 +356,7 @@ fn write_archive<W>(
         let prefix = if archive.groups.len() == 1 {
             String::new()
         } else {
-            let root = &group.last().unwrap().root;
+            let root = &group.entries.last().unwrap().root;
             let name = safe_name(&ui::name(root));
             let mut unique = name.clone();
             for number in 2.. {
@@ -301,19 +367,29 @@ fn write_archive<W>(
             }
             format!("{unique}/")
         };
-        entries.extend(
-            final_files(worker, group)?
-                .into_iter()
-                .map(|(path, file)| (format!("{prefix}{path}"), file)),
-        );
+        // Keep repository paths through the merge and only project the final archive names.
+        for (path, file) in final_files(worker, &group.entries)? {
+            let name = archive_path(&prefix, path, group.worktree.as_deref())?;
+            match entries.entry(name) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(file);
+                }
+                std::collections::btree_map::Entry::Occupied(slot) => {
+                    return Err(path_collision(slot.key()).into());
+                }
+            }
+        }
     }
-    if matches!(entries.get(DELETED_FILES), Some(FinalFile::Content(..)))
-        && entries
-            .values()
-            .any(|entry| matches!(entry, FinalFile::Deleted))
-    {
-        return Err("DELETED_FILES.txt is already a file in the selected revisions".into());
-    }
+    let has_deletions = entries
+        .values()
+        .any(|file| matches!(file, FinalFile::Deleted));
+    validate_archive_files(
+        entries
+            .iter()
+            .filter(|(_, file)| matches!(file, FinalFile::Content(..)))
+            .map(|(name, _)| name.as_str())
+            .chain(has_deletions.then_some(DELETED_FILES)),
+    )?;
     let (mut files, mut deleted) = (0, Vec::new());
     let mut temp =
         tempfile::NamedTempFile::new_in(dest.parent().ok_or("The ZIP destination has no parent")?)?;
@@ -333,7 +409,9 @@ fn write_archive<W>(
     if !deleted.is_empty() {
         zip.start_file(
             DELETED_FILES,
-            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated),
+            SimpleFileOptions::default()
+                .compression_method(CompressionMethod::Deflated)
+                .last_modified_time(zip_timestamp(None)),
         )?;
         for path in &deleted {
             writeln!(zip, "{path}")?;
@@ -368,5 +446,51 @@ mod tests {
             assert!(relative_name(path).is_err(), "{path:?}");
         }
         assert_eq!(safe_name("a/b"), "a-b");
+    }
+
+    #[test]
+    fn archive_paths_follow_the_working_copy_prefix_and_detect_collisions() {
+        let info = xml::Info {
+            repository: "svn://host/hsd".into(),
+            url: "svn://host/hsd/ghhy/api".into(),
+            uuid: "hsd".into(),
+            revision: 493,
+            file: false,
+        };
+        let worktree = revisions::working_copy_prefix(&info);
+        let local = "/ghhy/api/app/中文.txt";
+        assert_eq!(
+            archive_path("", local, worktree.as_deref()).unwrap(),
+            "app/中文.txt"
+        );
+        assert_eq!(
+            archive_path("api/", local, worktree.as_deref()).unwrap(),
+            "api/app/中文.txt"
+        );
+        assert_eq!(
+            archive_path("", "/ghhy/api-other/app/file", worktree.as_deref()).unwrap(),
+            "ghhy/api-other/app/file"
+        );
+        let outside = archive_path("", "/app/中文.txt", worktree.as_deref()).unwrap();
+        let inside = archive_path("", local, worktree.as_deref()).unwrap();
+        assert!(validate_archive_files([inside.as_str(), outside.as_str()]).is_err());
+        assert!(validate_archive_files(["app", "app/file.txt"]).is_err());
+        assert!(validate_archive_files([DELETED_FILES, "deleted_files.txt/child"]).is_err());
+        assert!(validate_archive_files(["api/app/中文.txt", "admin/app/中文.txt"]).is_ok());
+    }
+
+    #[test]
+    fn zip_timestamps_use_revision_time_or_the_current_time() {
+        let revision = "2024-03-14T12:24:37.123456Z";
+        let stored = zip_timestamp(Some(revision));
+        assert_eq!(
+            stored.to_string(),
+            local_date("2024-03-14T12:24:36Z", "%Y-%m-%d %H:%M:%S")
+        );
+        for date in [None, Some("not an SVN date")] {
+            let stored = zip_timestamp(date);
+            assert_ne!(stored, zip::DateTime::default());
+            assert!(i32::from(stored.year()).abs_diff(Local::now().year()) <= 1);
+        }
     }
 }
