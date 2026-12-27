@@ -171,6 +171,9 @@ fn draw_item(
     let p = &*app.palette;
     let (rect, area) = (place.rect, place.clip);
     let (size, small) = (app.fonts.ui, app.fonts.ui_small);
+    let group_header =
+        item.expandable && item.icon.is_none() && item.mark.is_none() && item.count.is_some();
+    let text_size = if group_header { small } else { size };
 
     // 有查找胶囊的行从胶囊左侧开始排，避免盖住名称、说明和状态标记。
     let covered = look
@@ -204,7 +207,7 @@ fn draw_item(
     };
     let offset = if item.checked.is_some() { 18.0 } else { 0.0 };
     let label_x = label_x + offset;
-    let label_end = label_x + frame.measure(Font::ui(size), &item.text);
+    let label_end = label_x + frame.measure(Font::ui(text_size), &item.text);
     let overflows = look.flush && label_overflows(rect, label_end);
     let limit = match marked {
         true => end - END_GAP,
@@ -274,17 +277,26 @@ fn draw_item(
     let color = match item.mark {
         Some(FileMark::Change(change)) => git_color(p, change),
         Some(FileMark::Ignored) => p.text_dim,
+        None if group_header => p.text_muted,
         None => p.text,
     };
     let clip = Rect::new(area.x, area.y, (right - area.x).max(0.0), area.h).intersect(area);
-    ui_text(frame, app, label_x, rect, &item.text, color, clip);
+    label(
+        frame,
+        app,
+        text_size,
+        (label_x, rect),
+        &item.text,
+        color,
+        clip,
+    );
     if cut {
         place.fade_end(app, frame, (right, NAME_FADE), (paint.base, fill));
     }
     draw_matches(
         app,
         frame,
-        (&item.text, look.matches.0, size),
+        (&item.text, look.matches.0, text_size),
         (label_x, rect),
         clip,
     );
