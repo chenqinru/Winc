@@ -323,16 +323,13 @@ impl<W: Write + 'static> Workspace<W> {
                     menu.extend([
                         item("diff", self.tr("Compare with BASE", "与 BASE 对比")),
                         item("revert", self.tr("Revert", "还原")),
-                        item(
-                            "changelist",
-                            self.tr("Move to Changelist", "移入 Changelist"),
-                        ),
+                        item("changelist", self.tr("Move to changelist", "移入变更列表")),
                         item("delete", self.tr("Schedule deletion", "标记删除")),
                     ]);
                     if change.changelist.is_some() {
                         menu.push(item(
                             "unchangelist",
-                            self.tr("Remove from Changelist", "移出 Changelist"),
+                            self.tr("Remove from changelist", "移出变更列表"),
                         ));
                     }
                 }
@@ -424,7 +421,7 @@ impl<W: Write + 'static> Workspace<W> {
                     "revert-repo",
                     self.tr("Revert all local changes…", "还原全部本地改动…"),
                 ),
-                item("edit-ignore", self.tr("Edit svn:ignore", "编辑 svn:ignore")),
+                item("edit-ignore", self.tr("Edit ignore rules", "编辑忽略规则")),
                 item("remove-repo", self.tr("Remove from list", "从列表移除")),
             ];
             if repo
@@ -613,7 +610,7 @@ impl<W: Write + 'static> Workspace<W> {
             self.tr("SVN output", "SVN 输出"),
             self.tr("Remove a working copy from the list", "从列表移除工作副本"),
             self.tr("Check incoming", "检查远端更新"),
-            self.tr("Edit svn:ignore", "编辑 svn:ignore"),
+            self.tr("Edit ignore rules", "编辑忽略规则"),
             Operation::Switch.title(self),
             Operation::Copy.title(self),
             Operation::Merge.title(self),
@@ -637,12 +634,21 @@ impl<W: Write + 'static> Workspace<W> {
                     })
                     .cloned()
                     .collect();
-                if !external.is_empty()
-                    && let Some(index) = self.client.pick(
-                        self.tr("SVN externals", "SVN 外链"),
-                        external.iter().map(|path| path.to_string_lossy()),
-                    )?
-                    && let Some(path) = external.get(index)
+                if external.is_empty() {
+                    self.notice(
+                        self.tr(
+                            "There are no external working copies to add",
+                            "没有可添加的外链工作副本",
+                        ),
+                        false,
+                    );
+                } else if let Some(index) = self.client.pick(
+                    self.tr(
+                        "Choose an external working copy",
+                        "选择要独立管理的外链工作副本",
+                    ),
+                    external.iter().map(|path| path.to_string_lossy()),
+                )? && let Some(path) = external.get(index)
                 {
                     self.preferences.manual.insert(path.clone());
                     self.preferences.hidden.remove(path);
@@ -671,7 +677,7 @@ impl<W: Write + 'static> Workspace<W> {
             Some(8) => self.check_incoming(self.roots()),
             Some(9) => {
                 if let Some(root) =
-                    self.pick_working_copy(self.tr("Edit svn:ignore", "编辑 svn:ignore"))?
+                    self.pick_working_copy(self.tr("Edit ignore rules", "编辑忽略规则"))?
                 {
                     self.edit_ignore(&root)?;
                 }
@@ -745,17 +751,22 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     fn add_repo(&mut self) -> Result<(), String> {
-        let title = self.tr(
-            "Absolute path of the SVN working copy",
-            "SVN 工作副本绝对路径",
-        );
         let default = self
             .root
             .as_deref()
             .and_then(Path::to_str)
             .unwrap_or("")
             .to_owned();
-        let Some(text) = self.client.input(title, &default, false)? else {
+        let Some(text) = self.client.input(
+            self.tr("Add SVN working copy", "添加 SVN 工作副本"),
+            self.tr("Working copy path", "工作副本路径"),
+            self.tr(
+                "Enter the absolute path to the working copy",
+                "请输入工作副本的绝对路径",
+            ),
+            &default,
+        )?
+        else {
             return Ok(());
         };
         let path = PathBuf::from(text.trim());
@@ -778,9 +789,15 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     fn checkout(&mut self) -> Result<(), String> {
-        let Some(url) =
-            self.client
-                .input(self.tr("SVN repository URL", "SVN 仓库 URL"), "", false)?
+        let Some(url) = self.client.input(
+            self.tr("Check out from SVN", "从 SVN 检出"),
+            self.tr("Repository URL", "仓库地址"),
+            self.tr(
+                "e.g. https://svn.example.com/repo/trunk",
+                "例如 https://svn.example.com/repo/trunk",
+            ),
+            "",
+        )?
         else {
             return Ok(());
         };
@@ -797,7 +814,7 @@ impl<W: Write + 'static> Workspace<W> {
             return Err(self
                 .tr(
                     "Enter an SVN URL without credentials",
-                    "请输入不含凭据的 SVN URL",
+                    "请输入不含用户名或密码的 SVN 仓库地址",
                 )
                 .into());
         }
@@ -808,9 +825,13 @@ impl<W: Write + 'static> Workspace<W> {
             .unwrap_or("")
             .to_owned();
         let Some(destination) = self.client.input(
-            self.tr("Absolute checkout destination", "检出目录绝对路径"),
+            self.tr("Choose checkout directory", "选择检出目录"),
+            self.tr("Destination directory", "目标目录"),
+            self.tr(
+                "Enter an absolute path to a new or empty directory",
+                "请输入新目录或空目录的绝对路径",
+            ),
             &default,
-            false,
         )?
         else {
             return Ok(());
@@ -1323,17 +1344,34 @@ impl<W: Write + 'static> Workspace<W> {
             }
             "changelist" => {
                 let Some(list) = self.client.input(
-                    self.tr("SVN Changelist", "SVN Changelist"),
+                    self.tr("Changelist", "变更列表"),
+                    self.tr("Name", "名称"),
+                    self.tr(
+                        "Enter a name, or leave blank to remove from the changelist",
+                        "输入名称，留空则移出变更列表",
+                    ),
                     changelist.as_deref().unwrap_or(""),
-                    false,
                 )?
                 else {
                     return Ok(());
                 };
-                if list.trim().is_empty() || list.starts_with('-') {
-                    return Ok(());
+                let list = list.trim();
+                if list.is_empty() {
+                    if changelist.is_none() {
+                        return Ok(());
+                    }
+                    args(&["changelist", "--remove"], operands)
+                } else {
+                    if list.starts_with('-') {
+                        return Err(self
+                            .tr(
+                                "A changelist name cannot start with a hyphen",
+                                "变更列表名称不能以连字符（-）开头",
+                            )
+                            .into());
+                    }
+                    args(&["changelist", list], operands)
                 }
-                args(&["changelist", &list], operands)
             }
             "unchangelist" => args(&["changelist", "--remove"], operands),
             "ignore" => return self.ignore_path(&root, path),

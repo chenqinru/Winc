@@ -68,6 +68,66 @@ fn stopping_the_process_dismisses_its_input_prompt() {
 }
 
 #[test]
+fn input_prompt_uses_an_optional_label_and_keeps_default_labels() {
+    use winc_config::plugin::InputType;
+
+    let dir = sample_folder("settings-plugin-input-label");
+    let mut app = app_with_plugin(&dir);
+    for (label, password, expected, kind) in [
+        (
+            None,
+            false,
+            t!("plugin-input-value").to_owned(),
+            InputType::Text,
+        ),
+        (
+            Some(text(" \n ")),
+            true,
+            t!("plugin-input-password").to_owned(),
+            InputType::Secret,
+        ),
+        (
+            Some(text("  SVN\n用户名  ")),
+            false,
+            "SVN 用户名".to_owned(),
+            InputType::Text,
+        ),
+        (
+            Some(text(&"名".repeat(110))),
+            true,
+            "名".repeat(80),
+            InputType::Secret,
+        ),
+    ] {
+        let params = Json::object(
+            [
+                ("title", text("Sign in")),
+                ("placeholder", text("Enter credentials")),
+                ("password", Json::Bool(password)),
+            ]
+            .into_iter()
+            .chain(label.map(|label| ("label", label))),
+        );
+        app.code_interacted("acme.a");
+        app.code_message("acme.a", &request(text("input"), "winc/showInput", params));
+        let field = &app.overlays.plugin_input.as_ref().unwrap().fields[0].spec;
+        assert_eq!(field.title, expected);
+        assert_eq!(field.kind, kind);
+        assert_eq!(field.placeholder, "Enter credentials");
+        app.close_plugin_input();
+        app.code_tick(Instant::now());
+    }
+    let params = Json::object([("title", text("Sign in")), ("label", Json::Bool(true))]);
+    app.code_interacted("acme.a");
+    app.code_message(
+        "acme.a",
+        &request(text("bad-label"), "winc/showInput", params),
+    );
+    assert!(app.overlays.plugin_input.is_none());
+    delete_for_test(&dir).unwrap();
+}
+
+#[test]
 fn old_plugin_input_composition_does_not_write_into_a_new_dialog() {
     use winit::event::Ime;
     let dir = sample_folder("settings-plugin-input-composition-owner");

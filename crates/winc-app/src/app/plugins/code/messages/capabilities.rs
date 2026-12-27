@@ -516,7 +516,7 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                     "platform bindings bindings.command bindings.title bindings.keys bindings.when vim vim.leader vim.mappings vim.mappings.mode vim.mappings.keys vim.mappings.to",
                 ),
                 ("winc/showPick", "items.detail placeholder selected"),
-                ("winc/showInput", "value placeholder password"),
+                ("winc/showInput", "label value placeholder password"),
                 (
                     "winc/generateCommitMessage",
                     "changes branch recentCommits message",

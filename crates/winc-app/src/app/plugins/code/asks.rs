@@ -106,6 +106,8 @@ pub(super) struct PickRequest {
 pub(super) struct InputRequest {
     /// 标题。
     title: String,
+    /// 字段标签，空串表示使用默认标签。
+    label: String,
     /// 起初的文字。
     value: String,
     /// 输入框的提示。
@@ -299,6 +301,9 @@ pub(super) fn save_file(params: &Json) -> Result<Request, Reason> {
 pub(super) fn show_input(params: &Json) -> Result<Request, Reason> {
     let method = "winc/showInput";
     let title = title(params, method)?;
+    let label = optional_text(params, "label", MAX_TITLE, method)?
+        .trim()
+        .to_owned();
     let value = match params.get("value") {
         None | Some(Json::Null) => String::new(),
         Some(Json::String(text)) => super::messages::editable_line(text, MAX_FIELD_TEXT),
@@ -313,6 +318,7 @@ pub(super) fn show_input(params: &Json) -> Result<Request, Reason> {
     let password = messages::optional_bool(params, method, "password")?.unwrap_or(false);
     Ok(Request::Ask(Ask::Input(InputRequest {
         title,
+        label,
         value,
         placeholder,
         password,
@@ -482,13 +488,17 @@ impl App {
 
     /// 用插件输入对话框显示插件 `plugin` 请求的输入框，`token` 为请求的序号。
     fn code_open_input(&mut self, plugin: &str, token: u64, request: InputRequest) {
-        let (kind, title) = match request.password {
+        let (kind, default_label) = match request.password {
             true => (InputType::Secret, t!("plugin-input-password")),
             false => (InputType::Text, t!("plugin-input-value")),
         };
         let spec = Input {
             key: "value".to_owned(),
-            title: title.to_owned(),
+            title: if request.label.is_empty() {
+                default_label.to_owned()
+            } else {
+                request.label
+            },
             description: String::new(),
             kind,
             default: None,

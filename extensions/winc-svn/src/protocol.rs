@@ -154,12 +154,13 @@ impl<W: Write> Client<W> {
     pub fn input(
         &mut self,
         title: &str,
+        label: &str,
+        placeholder: &str,
         value: &str,
-        password: bool,
     ) -> Result<Option<String>, String> {
         Ok(self.call(
             "winc/showInput",
-            json!({"title":title,"value":value,"password":password}),
+            input_params(title, label, placeholder, value, false),
         )?["value"]
             .as_str()
             .map(str::to_owned))
@@ -180,6 +181,22 @@ impl<W: Write> Client<W> {
                 .and_then(|n| usize::try_from(n).ok()),
         )
     }
+}
+
+pub fn input_params(
+    title: &str,
+    label: &str,
+    placeholder: &str,
+    value: &str,
+    password: bool,
+) -> Value {
+    json!({
+        "title": title,
+        "label": label,
+        "placeholder": placeholder,
+        "value": value,
+        "password": password
+    })
 }
 
 pub fn listen(on_exit: impl Fn() + Send + 'static) -> Receiver<Value> {

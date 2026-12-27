@@ -532,12 +532,22 @@ fn svnserve_authentication_retries_without_logging_the_password() {
     .unwrap();
     protocol::notify(&mut input, "winc/action", json!({"action":"checkout"})).unwrap();
     let ask = read("winc/showInput");
+    assert_input_prompt(
+        &ask,
+        "Repository URL",
+        "e.g. https://svn.example.com/repo/trunk",
+    );
     answer(
         &mut input,
         &ask,
         json!({"value":format!("svn://{address}/repo")}),
     );
     let ask = read("winc/showInput");
+    assert_input_prompt(
+        &ask,
+        "Destination directory",
+        "Enter an absolute path to a new or empty directory",
+    );
     answer(&mut input, &ask, json!({"value":copy}));
     let ask = read("winc/showInput");
     assert_eq!(ask["params"]["title"], "SVN username · 127.0.0.1");
@@ -1142,10 +1152,12 @@ fn authenticate(plugin: &mut Plugin, repository: &str, prefilled: &str, password
         format!("SVN username · {repository}")
     );
     assert_eq!(user["params"]["value"], prefilled);
+    assert_input_prompt(&user, "Username", "Enter your SVN username");
     plugin.answer(&user, json!({"value":"fixture"}));
     let ask = plugin.next("winc/showInput");
     assert_eq!(ask["params"]["password"], true);
     assert_eq!(ask["params"]["value"], "");
+    assert_input_prompt(&ask, "Password", "Enter your SVN password");
     plugin.answer(&ask, json!({"value":password}));
     let remember = plugin.next("winc/showPick");
     plugin.answer(&remember, json!({"index":0}));
@@ -1462,8 +1474,18 @@ fn svn_http_403_is_reported_without_asking_for_credentials() {
     let temp = tempfile::tempdir().unwrap();
     let mut plugin = Plugin::start(temp.path(), &temp.path().join("state"));
     plugin.click("changes", "checkout");
-    enter(&mut plugin, &format!("http://{address}/restricted"));
-    enter(&mut plugin, temp.path().join("checkout").to_str().unwrap());
+    enter(
+        &mut plugin,
+        &format!("http://{address}/restricted"),
+        "Repository URL",
+        "e.g. https://svn.example.com/repo/trunk",
+    );
+    enter(
+        &mut plugin,
+        temp.path().join("checkout").to_str().unwrap(),
+        "Destination directory",
+        "Enter an absolute path to a new or empty directory",
+    );
     let error = auth_notice(&plugin, "SVN access forbidden · 127.0.0.1");
     assert_eq!(error["params"]["level"], "error");
     peer.join().unwrap();
@@ -2302,6 +2324,7 @@ fn grouped_actions_and_ignore_editor_update_the_working_copy() {
     let edit = plugin.next("winc/showPick");
     plugin.answer(&edit, json!({"index":1}));
     let pattern = plugin.next("winc/showInput");
+    assert_input_prompt(&pattern, "Ignore rule", "e.g. *.log or build");
     plugin.answer(&pattern, json!({"value":"*.cache"}));
     let edit = plugin.next("winc/showPick");
     plugin.answer(&edit, json!({"index":2}));
@@ -2335,6 +2358,50 @@ fn grouped_actions_and_ignore_editor_update_the_working_copy() {
         svn(&copy, "svn", &["propget", "svn:ignore", "."]).trim(),
         "*.bak\nold.tmp"
     );
+    plugin.finish();
+}
+
+#[test]
+fn changelist_prompt_in_chinese_can_remove_membership_with_an_empty_name() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let file = copy.join("work.txt");
+    fs::write(&file, "base\n").unwrap();
+    svn(&copy, "svn", &["add", "work.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "seed"]);
+    svn(&copy, "svn", &["changelist", "review", "work.txt"]);
+    fs::write(file, "draft\n").unwrap();
+
+    let mut plugin = Plugin::start_localized(&copy, &temp.path().join("state"), "zh-CN");
+    let initial = plugin.open_changes();
+    let row = &group(first_repo(&initial), "review")["items"][0];
+    plugin.row_action(row, "changelist");
+    let edit = plugin.next("winc/showInput");
+    assert_eq!(edit["params"]["title"], "变更列表");
+    assert_eq!(edit["params"]["value"], "review");
+    assert_input_prompt(&edit, "名称", "输入名称，留空则移出变更列表");
+    plugin.answer(&edit, json!({"value":null}));
+
+    plugin.row_action(row, "changelist");
+    let edit = plugin.next("winc/showInput");
+    assert_eq!(edit["params"]["value"], "review");
+    assert!(svn(&copy, "svn", &["status", "--xml"]).contains("name=\"review\""));
+    plugin.answer(&edit, json!({"value":""}));
+    plugin.until(|frame| {
+        frame["method"] == "winc/render"
+            && frame["params"]["page"] == "changes"
+            && find_node(&frame["params"]["nodes"], "changes-tree").is_some()
+            && !first_repo(frame)["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["text"] == "review")
+    });
+    assert!(!svn(&copy, "svn", &["status", "--xml"]).contains("<changelist"));
     plugin.finish();
 }
 
@@ -2607,8 +2674,14 @@ fn pick_label(plugin: &mut Plugin, label: &str) {
     plugin.answer(&pick, json!({"index":index}));
 }
 
-fn enter(plugin: &mut Plugin, value: &str) {
+fn assert_input_prompt(input: &Value, label: &str, placeholder: &str) {
+    assert_eq!(input["params"]["label"], label);
+    assert_eq!(input["params"]["placeholder"], placeholder);
+}
+
+fn enter(plugin: &mut Plugin, value: &str, label: &str, placeholder: &str) {
     let input = plugin.next("winc/showInput");
+    assert_input_prompt(&input, label, placeholder);
     plugin.answer(&input, json!({"value":value}));
 }
 
@@ -3474,8 +3547,18 @@ fn branch_copy_switch_and_tag_work_on_a_real_repository() {
 
     plugin.row_action(first_repo(&rendered), "branch-copy");
     pick_label(&mut plugin, "Branch under branches/");
-    enter(&mut plugin, "feature @测试");
-    enter(&mut plugin, "create feature branch");
+    enter(
+        &mut plugin,
+        "feature @测试",
+        "Branch name",
+        "e.g. feature-login",
+    );
+    enter(
+        &mut plugin,
+        "create feature branch",
+        "Commit message",
+        "Briefly explain why you are creating it",
+    );
     pick_label(&mut plugin, "Switch now");
     let dirty = plugin.next("winc/showPick");
     assert!(
@@ -3503,8 +3586,13 @@ fn branch_copy_switch_and_tag_work_on_a_real_repository() {
     plugin.click("changes", "manage");
     pick_label(&mut plugin, "Create branch / tag");
     pick_label(&mut plugin, "Tag under tags/");
-    enter(&mut plugin, "v1");
-    enter(&mut plugin, "tag release v1");
+    enter(&mut plugin, "v1", "Tag name", "e.g. v1.2.0");
+    enter(
+        &mut plugin,
+        "tag release v1",
+        "Commit message",
+        "Briefly explain why you are creating it",
+    );
     pick_label(&mut plugin, "Keep current working copy");
     let branch = plugin.settled("changes");
     assert_eq!(first_repo(&branch)["detail"], "branches/feature @测试");
@@ -3546,7 +3634,12 @@ fn branch_copy_switch_and_tag_work_on_a_real_repository() {
     plugin.click("changes", "manage");
     pick_label(&mut plugin, "Switch branch / tag");
     pick_label(&mut plugin, "Enter URL manually…");
-    enter(&mut plugin, &format!("{url}/tags/v1"));
+    enter(
+        &mut plugin,
+        &format!("{url}/tags/v1"),
+        "Repository URL",
+        "e.g. https://svn.example.com/repo/trunk",
+    );
     confirm(&mut plugin);
     notice_text(&plugin, "Working copy switched");
     let log = plugin.settled("history");
@@ -3601,10 +3694,10 @@ fn merge_preview_preserves_the_working_copy_and_conflict_opens_native_merge() {
     let rendered = plugin.open_changes();
     plugin.row_action(first_repo(&rendered), "branch-merge");
     pick_label(&mut plugin, "branches/feature");
-    pick_label(&mut plugin, "Specify revisions (-c)…");
+    pick_label(&mut plugin, "Specify revisions…");
     let revision: u64 = revision.trim().parse().unwrap();
     let range = format!("{revision}-{}", revision + 1);
-    enter(&mut plugin, &range);
+    enter(&mut plugin, &range, "Revisions", "e.g. 123,125 or 120-125");
     let confirm_merge = plugin.next("winc/showPick");
     assert!(
         confirm_merge["params"]["items"][1]["label"]

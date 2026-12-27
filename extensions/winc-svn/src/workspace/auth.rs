@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    protocol::CallError,
+    protocol::{CallError, input_params},
     svn::runner::{reported_fingerprint, reported_realm},
 };
 
@@ -221,12 +221,14 @@ fn endpoint(
 fn prompt_input(
     call: &mut impl FnMut(&'static str, Value) -> Result<Value, CallError>,
     title: String,
+    label: &str,
+    placeholder: &str,
     value: &str,
     password: bool,
 ) -> Result<String, AuthError> {
     call(
         "winc/showInput",
-        json!({"title":title,"value":value,"password":password}),
+        input_params(&title, label, placeholder, value, password),
     )?["value"]
         .as_str()
         .map(str::to_owned)
@@ -362,14 +364,22 @@ impl Session {
                     let username = prompt_input(
                         &mut call,
                         title(tr("SVN username", "SVN 用户名")),
+                        tr("Username", "用户名"),
+                        tr("Enter your SVN username", "请输入 SVN 用户名"),
                         default,
                         false,
                     )?;
                     if let Some(key) = realm.as_ref() {
                         self.usernames.insert(key.clone(), username.clone());
                     }
-                    let password =
-                        prompt_input(&mut call, title(tr("SVN password", "SVN 密码")), "", true)?;
+                    let password = prompt_input(
+                        &mut call,
+                        title(tr("SVN password", "SVN 密码")),
+                        tr("Password", "密码"),
+                        tr("Enter your SVN password", "请输入 SVN 密码"),
+                        "",
+                        true,
+                    )?;
                     let remember = prompt_pick(
                         &mut call,
                         title(tr("SVN credentials", "SVN 凭据")),
@@ -477,7 +487,14 @@ mod tests {
         }
         let mut cancelled = |_, _| Ok(json!({"value":null}));
         assert!(matches!(
-            prompt_input(&mut cancelled, "SVN username".into(), "", false),
+            prompt_input(
+                &mut cancelled,
+                "SVN username".into(),
+                "Username",
+                "Enter your SVN username",
+                "",
+                false
+            ),
             Err(AuthError::Declined)
         ));
         assert!(matches!(

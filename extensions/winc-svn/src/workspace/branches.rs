@@ -226,7 +226,7 @@ impl<W: Write + 'static> Workspace<W> {
                 "winc:diff",
             ),
             Pending::SwitchAfterCopy { .. } => (
-                self.tr("SVN copy completed", "SVN 创建完成"),
+                self.tr("Branch or tag created", "分支或标签已创建"),
                 self.tr("Switch…", "立即切换…"),
                 "winc:sync",
             ),
@@ -251,15 +251,15 @@ impl<W: Write + 'static> Workspace<W> {
                 ..
             } if *operation != Operation::Copy => self.client.pick(
                 operation.title(self),
-                std::iter::once(self.tr("Enter URL manually…", "手动输入 URL…"))
+                std::iter::once(self.tr("Enter URL manually…", "手动输入仓库地址…"))
                     .chain(candidates.iter().map(|(label, _)| label.as_str())),
             ),
             Pending::Choose { operation, .. } => self.client.pick(
                 operation.title(self),
                 [
-                    self.tr("Branch under branches/", "创建到 branches/"),
-                    self.tr("Tag under tags/", "创建到 tags/"),
-                    self.tr("Custom URL…", "自定义 URL…"),
+                    self.tr("Branch under branches/", "创建分支（branches/）"),
+                    self.tr("Tag under tags/", "创建标签（tags/）"),
+                    self.tr("Custom URL…", "自定义仓库地址…"),
                 ],
             ),
             Pending::Preview { summary, .. } => self.client.pick(
@@ -271,7 +271,7 @@ impl<W: Write + 'static> Workspace<W> {
                 ],
             ),
             Pending::SwitchAfterCopy { .. } => self.client.pick(
-                self.tr("SVN copy completed", "SVN 创建完成"),
+                self.tr("Branch or tag created", "分支或标签已创建"),
                 [
                     self.tr("Keep current working copy", "保持当前工作副本"),
                     self.tr("Switch now", "立即切换"),
@@ -333,9 +333,15 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     fn prompt_url(&mut self, default: &str) -> Result<Option<String>, String> {
-        let value = self
-            .client
-            .input(self.tr("SVN URL", "SVN URL"), default, false)?;
+        let value = self.client.input(
+            self.tr("Enter repository URL", "输入仓库地址"),
+            self.tr("Repository URL", "仓库地址"),
+            self.tr(
+                "e.g. https://svn.example.com/repo/trunk",
+                "例如 https://svn.example.com/repo/trunk",
+            ),
+            default,
+        )?;
         value
             .map(|text| {
                 let url = text.trim();
@@ -345,7 +351,7 @@ impl<W: Write + 'static> Workspace<W> {
                     Err(self
                         .tr(
                             "Enter an SVN URL without credentials",
-                            "请输入不含凭据的 SVN URL",
+                            "请输入不含用户名或密码的 SVN 仓库地址",
                         )
                         .into())
                 }
@@ -413,12 +419,20 @@ impl<W: Write + 'static> Workspace<W> {
     fn copy_branch(&mut self, root: PathBuf, info: xml::Info, index: usize) -> Result<(), String> {
         let url = if index < 2 {
             let area = ["branches", "tags"][index];
-            let Some(label) = self.client.input(
-                self.tr("New branch or tag name", "新分支或标签名称"),
-                "",
-                false,
-            )?
-            else {
+            let (title, label, placeholder) = if index == 0 {
+                (
+                    self.tr("Name the new branch", "为新分支命名"),
+                    self.tr("Branch name", "分支名称"),
+                    self.tr("e.g. feature-login", "例如 feature-login"),
+                )
+            } else {
+                (
+                    self.tr("Name the new tag", "为新标签命名"),
+                    self.tr("Tag name", "标签名称"),
+                    self.tr("e.g. v1.2.0", "例如 v1.2.0"),
+                )
+            };
+            let Some(label) = self.client.input(title, label, placeholder, "")? else {
                 return Ok(());
             };
             let label = label.trim();
@@ -442,9 +456,13 @@ impl<W: Write + 'static> Workspace<W> {
             url
         };
         let Some(message) = self.client.input(
-            self.tr("SVN copy commit message", "创建分支的提交说明"),
+            self.tr("Describe this change", "填写提交说明"),
+            self.tr("Commit message", "提交说明"),
+            self.tr(
+                "Briefly explain why you are creating it",
+                "简要说明创建原因",
+            ),
             "",
-            false,
         )?
         else {
             return Ok(());
@@ -457,6 +475,10 @@ impl<W: Write + 'static> Workspace<W> {
             [format!("{}@HEAD", info.url), svn::peg(&url)],
         );
         let started = Instant::now();
+        let already_exists = self.tr(
+            "The destination already exists. Choose a new branch or tag URL.",
+            "目标地址已存在，请为分支或标签选择新地址。",
+        );
         self.start_job(
             self.tr("Creating branch or tag", "正在创建分支或标签"),
             move |worker| {
@@ -465,9 +487,7 @@ impl<W: Write + 'static> Workspace<W> {
                     &args(&["info", "--xml", "-r", "HEAD"], [format!("{url}@HEAD")]),
                 );
                 let result = match result {
-                    Ok(_) => Err(
-                        "The destination already exists. Choose a new branch or tag URL.".into(),
-                    ),
+                    Ok(_) => Err(already_exists.into()),
                     Err(error)
                         if ["W170000", "E170000", "W160013", "E160013"]
                             .iter()
@@ -501,30 +521,28 @@ impl<W: Write + 'static> Workspace<W> {
                 .into());
         }
         let mode = self.client.pick(
-            self.tr("SVN merge revisions", "SVN 合并修订"),
+            self.tr("Choose revisions to merge", "选择要合并的修订"),
             [
                 self.tr("All eligible revisions", "合并全部未合入修订"),
-                self.tr("Specify revisions (-c)…", "指定修订号 (-c)…"),
+                self.tr("Specify revisions…", "指定修订号…"),
             ],
         )?;
         let changes = match mode {
             Some(0) => None,
             Some(1) => {
                 let Some(text) = self.client.input(
-                    self.tr(
-                        "Revisions (e.g. 123,125 or 120-125)",
-                        "修订号（例如 123,125 或 120-125）",
-                    ),
+                    self.tr("Revisions to merge", "要合并的修订"),
+                    self.tr("Revisions", "修订号"),
+                    self.tr("e.g. 123,125 or 120-125", "例如 123,125 或 120-125"),
                     "",
-                    false,
                 )?
                 else {
                     return Ok(());
                 };
                 Some(merge_revisions(&text).ok_or_else(|| {
                     self.tr(
-                        "Enter positive revisions or ascending ranges",
-                        "请输入正修订号或升序范围",
+                        "Enter revision numbers greater than zero, or ranges like 120-125",
+                        "请输入大于 0 的修订号，或像 120-125 这样的范围",
                     )
                     .to_owned()
                 })?)

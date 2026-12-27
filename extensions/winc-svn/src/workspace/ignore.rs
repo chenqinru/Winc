@@ -33,7 +33,11 @@ impl<W: Write + 'static> Workspace<W> {
         const FIRST_RULE: usize = 3;
         let original = self.ignore_rules(root, root)?;
         let mut rules = original.clone();
-        let title = format!("svn:ignore · {}", name(root));
+        let title = format!(
+            "{} · {}",
+            self.tr("Edit ignore rules", "编辑忽略规则"),
+            name(root)
+        );
         loop {
             let mut options = vec![
                 self.tr("Cancel", "取消").to_owned(),
@@ -49,9 +53,10 @@ impl<W: Write + 'static> Workspace<W> {
             match self.client.pick(&title, options)? {
                 Some(1) => {
                     if let Some(rule) = self.client.input(
-                        self.tr("New svn:ignore pattern", "新建 svn:ignore 规则"),
+                        self.tr("Add ignore rule", "添加忽略规则"),
+                        self.tr("Ignore rule", "忽略规则"),
+                        self.tr("e.g. *.log or build", "例如 *.log 或 build"),
                         "",
-                        false,
                     )? {
                         if rule.trim().is_empty() || rule.contains(['\r', '\n', '\0']) {
                             self.notice(
@@ -72,8 +77,8 @@ impl<W: Write + 'static> Workspace<W> {
                         if self.ignore_rules(root, root)? != original {
                             return Err(self
                                 .tr(
-                                    "svn:ignore changed on disk. Reopen the editor to continue.",
-                                    "磁盘上的 svn:ignore 已变化，请重新打开编辑器。",
+                                    "The ignore rules changed while this dialog was open. Reopen it to try again.",
+                                    "编辑期间忽略规则已被修改。请重新打开此窗口后再试。",
                                 )
                                 .into());
                         }
