@@ -1,3 +1,4 @@
+mod review;
 mod revisions;
 
 use super::{
@@ -15,7 +16,7 @@ pub(super) struct History {
     initialized: bool,
     streams: Vec<Stream>,
     entries: Vec<Entry>,
-    selected: Option<usize>,
+    selected: BTreeSet<usize>,
     filter: String,
     base: Option<revisions::Revision>,
     extra: Option<revisions::Extra>,
@@ -39,14 +40,23 @@ impl History {
     fn ensure_selection(&mut self) {
         let filter = self.filter.trim().to_lowercase();
         let visible = |entry: &Entry| matches_filter(&entry.commit, &filter);
-        if !self
-            .selected
-            .and_then(|index| self.entries.get(index))
-            .is_some_and(visible)
-        {
-            self.selected = self.entries.iter().position(visible);
+        let count = self.selected.len();
+        self.selected
+            .retain(|&index| self.entries.get(index).is_some_and(visible));
+        if self.selected.is_empty() {
+            self.selected.extend(self.entries.iter().position(visible));
+        }
+        if self.selected.len() != count || self.selected.len() != 1 {
             self.extra = None;
         }
+    }
+
+    fn single_selection(&self) -> Option<usize> {
+        (self.selected.len() == 1).then(|| *self.selected.first().unwrap())
+    }
+
+    fn select_only(&mut self, index: usize) {
+        self.selected = BTreeSet::from([index]);
     }
 }
 
@@ -239,21 +249,31 @@ impl<W: Write + 'static> Workspace<W> {
                 if !completed {
                     return Ok(());
                 }
-                let selected = match requested {
-                    Some(revision) => entries
+                let selected = if let Some(revision) = requested {
+                    entries
                         .iter()
-                        .position(|entry| entry.commit.revision == revision),
-                    None if target == app.history.target => app
+                        .position(|entry| entry.commit.revision == revision)
+                        .into_iter()
+                        .collect()
+                } else if target == app.history.target {
+                    let previous: BTreeSet<_> = app
                         .history
                         .selected
-                        .and_then(|index| app.history.entries.get(index))
-                        .and_then(|old| {
-                            entries.iter().position(|entry| {
-                                entry.info.uuid == old.info.uuid
-                                    && entry.commit.revision == old.commit.revision
-                            })
-                        }),
-                    None => None,
+                        .iter()
+                        .filter_map(|&index| app.history.entries.get(index))
+                        .map(|entry| (entry.info.uuid.as_str(), entry.commit.revision))
+                        .collect();
+                    entries
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(index, entry)| {
+                            previous
+                                .contains(&(entry.info.uuid.as_str(), entry.commit.revision))
+                                .then_some(index)
+                        })
+                        .collect()
+                } else {
+                    BTreeSet::new()
                 };
                 let filter = if requested.is_some() {
                     String::new()
@@ -387,17 +407,23 @@ impl<W: Write + 'static> Workspace<W> {
                     "detail":format!("{} · {} · {}",commit.author,local_date(&commit.date,"%Y-%m-%d"),names[entry.root.as_path()]),
                     "menu":self.revision_menu(entry)})
             }).collect();
-        let has_selected = self
+        let selected: Vec<_> = self
             .history
             .selected
+            .iter()
+            .copied()
             .map(revision_id)
-            .filter(|selected| rows.iter().any(|row| row["id"].as_str() == Some(selected)));
+            .filter(|id| rows.iter().any(|row| row["id"].as_str() == Some(id)))
+            .collect();
         let mut list = if rows.is_empty() {
             vec![
                 json!({"type":"text","muted":true,"text": self.tr("No matching revisions", "没有匹配的修订")}),
             ]
         } else {
-            vec![json!({"type":"tree","id":"log-entries","items":rows,"selected":has_selected})]
+            vec![
+                json!({"type":"tree","id":"log-entries","items":rows,"multiSelect":true,
+                "selected":selected.first().filter(|_| selected.len() == 1), "selectedItems":selected}),
+            ]
         };
         if self.history.has_more() {
             list.push(
@@ -405,22 +431,29 @@ impl<W: Write + 'static> Workspace<W> {
             );
         }
 
-        let detail = has_selected.and(self.history.selected).map_or_else(
-            || {
-                vec![json!({"type":"text","muted":true,"text":self.tr(
-                    "Select a revision to see its details.", "选择一条修订查看详情。"
-                )})]
-            },
-            |index| match self
-                .history
-                .extra
-                .as_ref()
-                .filter(|extra| extra.index() == index)
-            {
-                Some(extra) => self.revision_extra_nodes(extra),
-                None => self.history_details(index),
-            },
-        );
+        let detail = if selected.len() > 1 {
+            self.review_details()
+        } else {
+            self.history
+                .single_selection()
+                .filter(|_| !selected.is_empty())
+                .map_or_else(
+                    || {
+                        vec![json!({"type":"text","muted":true,"text":self.tr(
+                            "Select a revision to see its details.", "选择一条修订查看详情。"
+                        )})]
+                    },
+                    |index| match self
+                        .history
+                        .extra
+                        .as_ref()
+                        .filter(|extra| extra.index() == index)
+                    {
+                        Some(extra) => self.revision_extra_nodes(extra),
+                        None => self.history_details(index),
+                    },
+                )
+        };
         let mut card =
             json!({"type":"box","id":"log-detail","style":"card","gap":4,"children":detail});
         if self.history_size.split() {
@@ -442,7 +475,36 @@ impl<W: Write + 'static> Workspace<W> {
     fn history_details(&self, index: usize) -> Vec<Value> {
         let entry = &self.history.entries[index];
         let commit = &entry.commit;
-        let info = if entry.scope == entry.root {
+        let prefix = self
+            .history_worktree_info(entry)
+            .and_then(revisions::working_copy_prefix);
+        let files = commit.changes.iter().filter(|change| change.file).count();
+        let items: Vec<_> = commit
+            .changes
+            .iter()
+            .enumerate()
+            .map(|(i, change)| {
+                let path = revisions::display_path(&change.path, prefix.as_deref());
+                let mut row = revisions::change_row(format!("change:{index}:{i}"), change, path);
+                if change.file {
+                    row.node["menu"] = self.history_file_menu(change.action == 'D');
+                }
+                row
+            })
+            .collect();
+        let items = revisions::file_rows(items, self.history.tree_paths, prefix.as_deref());
+        vec![
+            json!({"type":"heading","text":format!("r{}", commit.revision)}),
+            json!({"type":"text","muted":true,"text":format!("{} · {}",commit.author,local_date(&commit.date,"%Y-%m-%d %H:%M"))}),
+            json!({"type":"text","text":commit.message}),
+            json!({"type":"separator"}),
+            self.history_files_header(files, true),
+            json!({"type":"tree","id":"log-changes","items":items}),
+        ]
+    }
+
+    fn history_worktree_info<'a>(&'a self, entry: &'a Entry) -> Option<&'a xml::Info> {
+        if entry.scope == entry.root {
             Some(&entry.info)
         } else {
             // A file or folder log uses that item's URL for SVN queries. The tree still starts at the WC root.
@@ -451,35 +513,32 @@ impl<W: Write + 'static> Workspace<W> {
                 .and_then(|repo| repo.branch.info())
                 .map(|(info, _)| info)
                 .filter(|info| info.uuid == entry.info.uuid)
-        };
-        let prefix = info.and_then(revisions::working_copy_prefix);
-        let files = commit.changes.iter().filter(|change| change.file).count();
+        }
+    }
+
+    fn history_file_menu(&self, deleted: bool) -> Value {
+        json!([
+            {"id":"log-diff","title":self.tr("Show revision diff","查看修订差异")},
+            {"id":"log-local","title":self.tr("Compare with working copy","与工作副本对比"),"disabled":deleted},
+            {"id":"log-restore","title":self.tr("Restore contents to working file","恢复到工作文件"),"disabled":deleted},
+        ])
+    }
+
+    fn history_files_header(&self, files: usize, patch: bool) -> Value {
         let caption = format!("{} ({files})", self.tr("Changed files", "更改的文件"));
-        let items: Vec<_> = commit.changes.iter().enumerate().map(|(i,change)| {
-            let path = revisions::display_path(&change.path, prefix.as_deref());
-            let mut row = revisions::change_row(format!("change:{index}:{i}"), change, path);
-            if change.file {
-                row.node["menu"] = json!([
-                    {"id":"log-diff","title":self.tr("Show revision diff","查看修订差异")},
-                    {"id":"log-local","title":self.tr("Compare with working copy","与工作副本对比"),"disabled":change.action == 'D'},
-                    {"id":"log-restore","title":self.tr("Restore contents to working file","恢复到工作文件"),"disabled":change.action == 'D'},
-                ]);
-            }
-            row
-        }).collect();
-        let items = revisions::file_rows(items, self.history.tree_paths, prefix.as_deref());
-        vec![
-            json!({"type":"heading","text":format!("r{}", commit.revision)}),
-            json!({"type":"text","muted":true,"text":format!("{} · {}",commit.author,local_date(&commit.date,"%Y-%m-%d %H:%M"))}),
-            json!({"type":"text","text":commit.message}),
-            json!({"type":"separator"}),
-            json!({"type":"box","id":"log-files-header","direction":"row","gap":4,"children":[
-                {"type":"text","text":caption,"muted":true},
-                self.history_paths_button(),
-                icon_button("log-detail-patch", self.tr("View commit patch", "查看提交补丁"), "winc:diff", self.job.is_some())
-            ]}),
-            json!({"type":"tree","id":"log-changes","items":items}),
-        ]
+        let mut children = vec![
+            json!({"type":"text","text":caption,"muted":true}),
+            self.history_paths_button(),
+        ];
+        if patch {
+            children.push(icon_button(
+                "log-detail-patch",
+                self.tr("View commit patch", "查看提交补丁"),
+                "winc:diff",
+                self.job.is_some(),
+            ));
+        }
+        json!({"type":"box","id":"log-files-header","direction":"row","gap":4,"children":children})
     }
 
     fn history_paths_button(&self) -> Value {
@@ -501,12 +560,23 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn select_revision(&mut self, item: Option<&str>) {
-        let index = item
-            .and_then(|id| id.strip_prefix("rev:"))
-            .and_then(|id| id.parse::<usize>().ok())
-            .filter(|index| self.history.entries.get(*index).is_some());
-        if self.history.selected != index {
-            self.history.selected = index;
+        self.select_history_items(item);
+    }
+
+    pub(super) fn select_history_items<'a>(&mut self, items: impl IntoIterator<Item = &'a str>) {
+        let filter = self.history.filter.trim().to_lowercase();
+        let selection = items
+            .into_iter()
+            .filter_map(|id| id.strip_prefix("rev:")?.parse::<usize>().ok())
+            .filter(|&index| {
+                self.history
+                    .entries
+                    .get(index)
+                    .is_some_and(|entry| matches_filter(&entry.commit, &filter))
+            })
+            .collect::<BTreeSet<_>>();
+        if self.history.selected != selection {
+            self.history.selected = selection;
             self.history.extra = None;
             self.render_history();
         }
@@ -531,7 +601,7 @@ impl<W: Write + 'static> Workspace<W> {
             "log-detail-patch" => {
                 return self
                     .history
-                    .selected
+                    .single_selection()
                     .map_or(Ok(()), |index| self.open_revision_patch(index));
             }
             "log-patch-previous" | "log-patch-next" => {
@@ -546,12 +616,15 @@ impl<W: Write + 'static> Workspace<W> {
         if params["id"] == "log-comparison" {
             return self.compare_file(item);
         }
+        if params["id"] == "log-review-files" {
+            return self.review_file_action(item, action);
+        }
         if let Some((revision, file)) = item
             .strip_prefix("change:")
             .and_then(|id| id.split_once(':'))
             && let Some(index) = self
                 .history
-                .selected
+                .single_selection()
                 .filter(|index| revision.parse::<usize>() == Ok(*index))
             && let Some(entry) = self.history.entries.get(index).cloned()
             && let Some(file) = file
@@ -562,93 +635,117 @@ impl<W: Write + 'static> Workspace<W> {
                 .cloned()
         {
             let revision = entry.commit.revision;
-            let local = self.local_history_file(&entry, &file);
-            match action {
-                "log-restore" => {
-                    let local = local.filter(|path| path.is_file()).ok_or_else(|| {
-                        self.tr(
-                            "No working file at this repository path",
-                            "工作副本中没有这个文件",
-                        )
-                        .to_owned()
-                    })?;
-                    let title = format!(
-                        "{} · r{revision}",
-                        self.tr(
-                            "Overwrite working file with revision",
-                            "用历史修订覆盖工作文件"
-                        )
-                    );
-                    if !self.confirmed(&title)? {
-                        return Ok(());
-                    }
-                    if self
-                        .documents
-                        .values()
-                        .any(|doc| doc.path == local && doc.modified)
-                    {
-                        return Err(self
-                            .tr(
-                                "Save the editor buffer before restoring",
-                                "请先保存编辑器中的文件",
-                            )
-                            .into());
-                    }
-                    let text = self.cat_revision(&entry, &file.path, revision)?;
-                    let parent = local.parent().ok_or("Invalid path")?;
-                    let mut temp = tempfile::NamedTempFile::new_in(parent)
-                        .map_err(|error| error.to_string())?;
-                    temp.write_all(text.as_bytes())
-                        .map_err(|error| error.to_string())?;
-                    let mode = std::fs::metadata(&local)
-                        .map_err(|error| error.to_string())?
-                        .permissions();
-                    std::fs::set_permissions(temp.path(), mode)
-                        .map_err(|error| error.to_string())?;
-                    temp.persist(&local).map_err(|error| error.to_string())?;
-                    self.schedule_refresh(false);
-                }
-                "log-local" => {
-                    let local = local.filter(|path| path.is_file()).ok_or_else(|| {
-                        self.tr(
-                            "No working file at this repository path",
-                            "工作副本中没有这个文件",
-                        )
-                        .to_owned()
-                    })?;
-                    let text = self.cat_revision(&entry, &file.path, revision)?;
-                    let previous = format!("r{revision}");
-                    let working_copy = self.tr("Working copy", "本地");
-                    self.client.call("winc/showDiff",json!({"title":diff_title(&file.path, &previous, working_copy),
-                        "left":{"text":text,"title":previous},"right":{"path":local,"title":working_copy}}))?;
-                }
-                _ => {
-                    let previous = revision.saturating_sub(1);
-                    let (old_path, old_revision) = file
-                        .copy
-                        .as_ref()
-                        .map_or((file.path.as_str(), previous), |(source, n)| {
-                            (source.as_str(), *n)
-                        });
-                    let left = if file.action == 'A' && file.copy.is_none() {
-                        String::new()
-                    } else {
-                        self.cat_revision(&entry, old_path, old_revision)?
-                    };
-                    let right = if file.action == 'D' {
-                        String::new()
-                    } else {
-                        self.cat_revision(&entry, &file.path, revision)?
-                    };
-                    let old = format!("r{old_revision}");
-                    let new = format!("r{revision}");
-                    self.client.call(
-                        "winc/showDiff",
-                        json!({"title":diff_title(&file.path, &old, &new),
-                        "left":{"text":left,"title":old},"right":{"text":right,"title":new}}),
-                    )?;
-                }
+            if matches!(action, "log-local" | "log-restore") {
+                let local = self.local_history_file(&entry, &file);
+                return self.review_local_action(action, &entry, &file, revision, local);
             }
+            let previous = revision.saturating_sub(1);
+            let (old_path, old_revision) = file
+                .copy
+                .as_ref()
+                .map_or((file.path.as_str(), previous), |(source, n)| {
+                    (source.as_str(), *n)
+                });
+            let left = if file.action == 'A' && file.copy.is_none() {
+                String::new()
+            } else {
+                self.cat_revision(&entry, old_path, old_revision)?
+            };
+            let right = if file.action == 'D' {
+                String::new()
+            } else {
+                self.cat_revision(&entry, &file.path, revision)?
+            };
+            self.show_revision_diff(&file.path, old_revision, revision, left, right)?;
+        }
+        Ok(())
+    }
+
+    fn show_revision_diff(
+        &mut self,
+        path: &str,
+        old_revision: u64,
+        revision: u64,
+        left: String,
+        right: String,
+    ) -> Result<(), String> {
+        let old = format!("r{old_revision}");
+        let new = format!("r{revision}");
+        self.client.call(
+            "winc/showDiff",
+            json!({"title":diff_title(path, &old, &new),
+            "left":{"text":left,"title":old},"right":{"text":right,"title":new}}),
+        )?;
+        Ok(())
+    }
+
+    fn review_local_action(
+        &mut self,
+        action: &str,
+        entry: &Entry,
+        file: &xml::LogChange,
+        revision: u64,
+        local: Option<PathBuf>,
+    ) -> Result<(), String> {
+        match action {
+            "log-restore" => {
+                let local = local.filter(|path| path.is_file()).ok_or_else(|| {
+                    self.tr(
+                        "No working file at this repository path",
+                        "工作副本中没有这个文件",
+                    )
+                    .to_owned()
+                })?;
+                let title = format!(
+                    "{} · r{revision}",
+                    self.tr(
+                        "Overwrite working file with revision",
+                        "用历史修订覆盖工作文件"
+                    )
+                );
+                if !self.confirmed(&title)? {
+                    return Ok(());
+                }
+                if self
+                    .documents
+                    .values()
+                    .any(|doc| doc.path == local && doc.modified)
+                {
+                    return Err(self
+                        .tr(
+                            "Save the editor buffer before restoring",
+                            "请先保存编辑器中的文件",
+                        )
+                        .into());
+                }
+                let text = self.cat_revision(entry, &file.path, revision)?;
+                let parent = local.parent().ok_or("Invalid path")?;
+                let mut temp =
+                    tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+                temp.write_all(text.as_bytes())
+                    .map_err(|error| error.to_string())?;
+                let mode = std::fs::metadata(&local)
+                    .map_err(|error| error.to_string())?
+                    .permissions();
+                std::fs::set_permissions(temp.path(), mode).map_err(|error| error.to_string())?;
+                temp.persist(&local).map_err(|error| error.to_string())?;
+                self.schedule_refresh(false);
+            }
+            "log-local" => {
+                let local = local.filter(|path| path.is_file()).ok_or_else(|| {
+                    self.tr(
+                        "No working file at this repository path",
+                        "工作副本中没有这个文件",
+                    )
+                    .to_owned()
+                })?;
+                let text = self.cat_revision(entry, &file.path, revision)?;
+                let previous = format!("r{revision}");
+                let working_copy = self.tr("Working copy", "本地");
+                self.client.call("winc/showDiff",json!({"title":diff_title(&file.path, &previous, working_copy),
+                        "left":{"text":text,"title":previous},"right":{"path":local,"title":working_copy}}))?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -966,7 +1063,7 @@ mod tests {
             height: 290.0,
         };
         app.history.ensure_selection();
-        assert_eq!(app.history.selected, Some(0));
+        assert_eq!(app.history.single_selection(), Some(0));
         app.history.set_filter("author:tester");
 
         let wide = app.history_nodes();
@@ -1028,7 +1125,7 @@ mod tests {
         app.chinese = false;
 
         app.history.set_filter("not in this revision");
-        assert_eq!(app.history.selected, None);
+        assert!(app.history.selected.is_empty());
         assert!(
             app.history_nodes()
                 .iter()

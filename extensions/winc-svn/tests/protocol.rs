@@ -3042,3 +3042,163 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
     );
     plugin.finish();
 }
+
+#[test]
+fn history_multi_selection_reviews_real_revision_ranges_per_repository() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("work");
+    let alpha = workspace.join("alpha");
+    let beta = workspace.join("beta");
+    create_copy(temp.path(), "repo-alpha", &alpha);
+    create_copy(temp.path(), "repo-beta", &beta);
+    let folder = "src/api";
+    let edited = "src/api/edit.txt";
+    fs::create_dir_all(alpha.join(folder)).unwrap();
+    fs::write(alpha.join(edited), "initial\n").unwrap();
+    fs::write(alpha.join("delete.txt"), "will be deleted\n").unwrap();
+    svn(&alpha, "svn", &["add", "src", "delete.txt"]);
+    svn(&alpha, "svn", &["commit", "-m", "alpha base"]);
+    fs::write(alpha.join(edited), "second revision\n").unwrap();
+    fs::write(alpha.join("added.txt"), "new file\n").unwrap();
+    svn(&alpha, "svn", &["add", "added.txt"]);
+    svn(&alpha, "svn", &["commit", "-m", "alpha second"]);
+    fs::write(alpha.join("unselected.txt"), "intervening\n").unwrap();
+    svn(&alpha, "svn", &["add", "unselected.txt"]);
+    svn(&alpha, "svn", &["commit", "-m", "alpha third"]);
+    fs::write(alpha.join(edited), "fourth revision\n").unwrap();
+    svn(&alpha, "svn", &["delete", "delete.txt"]);
+    svn(&alpha, "svn", &["commit", "-m", "alpha fourth"]);
+    fs::write(beta.join("added.txt"), "same name, other repository\n").unwrap();
+    svn(&beta, "svn", &["add", "added.txt"]);
+    svn(&beta, "svn", &["commit", "-m", "beta first"]);
+    let mut plugin = Plugin::start(&workspace, &temp.path().join("state"));
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":800,"height":500}),
+    );
+    let log = plugin.settled("history");
+    let list = page_node(&log, "log-entries");
+    assert_eq!(list["multiSelect"], true);
+    assert_eq!(list["selectedItems"].as_array().unwrap().len(), 1);
+    let id = |title: &str| group(list, title)["id"].clone();
+    let r2 = id("r2 · alpha second");
+    let r3 = id("r3 · alpha third");
+    let r4 = id("r4 · alpha fourth");
+    let beta_first = id("r1 · beta first");
+    let select = |plugin: &mut Plugin, ids: Value| {
+        plugin.notify(
+            "winc/change",
+            json!({"page":"history","id":"log-entries","property":"selectedItems","value":ids}),
+        );
+        plugin.until(|frame| {
+            find_node(&frame["params"]["nodes"], "log-entries").is_some_and(|tree| {
+                let items = tree["selectedItems"].as_array().unwrap();
+                items.len() == ids.as_array().unwrap().len()
+                    && items
+                        .iter()
+                        .all(|item| ids.as_array().unwrap().contains(item))
+            })
+        })
+    };
+    let contiguous = select(&mut plugin, json!([r2, r3, r4]));
+    assert_eq!(
+        page_node(&contiguous, "log-detail")["children"][1]["text"],
+        "r2–r4"
+    );
+    let review = select(&mut plugin, json!([r2, r4]));
+    assert_eq!(
+        page_node(&review, "log-detail")["children"][0]["text"],
+        "2 revisions selected"
+    );
+    assert_eq!(
+        page_node(&review, "log-detail")["children"][1]["text"],
+        "r2, r4"
+    );
+    assert_eq!(
+        page_node(&review, "log-review-revisions")["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        page_node(&review, "log-files-header")["children"][0]["text"],
+        "Changed files (3)"
+    );
+    let files = page_node(&review, "log-review-files");
+    assert!(
+        files["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["text"] != "unselected.txt")
+    );
+    assert_eq!(group(files, "edit.txt")["detail"], folder);
+    plugin.click("history", "log-path-layout");
+    let tree = plugin.settled("history");
+    let files = page_node(&tree, "log-review-files");
+    let edit = group(group(files, folder), "edit.txt");
+    let click = |plugin: &mut Plugin, row: &Value| {
+        plugin.notify(
+            "winc/click",
+            json!({"page":"history","id":"log-review-files","item":row["id"]}),
+        );
+        plugin.next("winc/showDiff")
+    };
+    for (row, left, right) in [
+        (edit, "initial\n", "fourth revision\n"),
+        (group(files, "added.txt"), "", "new file\n"),
+        (group(files, "delete.txt"), "will be deleted\n", ""),
+    ] {
+        let diff = click(&mut plugin, row);
+        assert_eq!(
+            diff["params"]["title"],
+            format!("{} · r1 ↔ r4", row["text"].as_str().unwrap())
+        );
+        assert_eq!(diff["params"]["left"]["text"], left);
+        assert_eq!(diff["params"]["right"]["text"], right);
+        plugin.answer(&diff, json!({}));
+    }
+
+    fs::write(alpha.join(edited), "local draft\n").unwrap();
+    let menu = |plugin: &mut Plugin, row: &Value, action: &str| {
+        plugin.notify(
+            "winc/treeAction",
+            json!({"page":"history","id":"log-review-files","item":row["id"],"action":action}),
+        );
+    };
+    menu(&mut plugin, edit, "log-local");
+    let diff = plugin.next("winc/showDiff");
+    assert_eq!(diff["params"]["title"], "edit.txt · r4 ↔ Working copy");
+    assert_eq!(diff["params"]["left"]["text"], "fourth revision\n");
+    plugin.answer(&diff, json!({}));
+    menu(&mut plugin, edit, "log-restore");
+    confirm(&mut plugin);
+    plugin.next("winc/setFileMarks");
+    assert_eq!(
+        fs::read_to_string(alpha.join(edited)).unwrap(),
+        "fourth revision\n"
+    );
+
+    let across = select(&mut plugin, json!([r2, r4, beta_first]));
+    let range = &page_node(&across, "log-detail")["children"][1]["text"];
+    assert!(range.as_str().unwrap().contains("alpha · r2, r4"));
+    assert!(range.as_str().unwrap().contains("beta · r1"));
+    let repos = page_node(&across, "log-review-files");
+    let other = group(group(repos, "beta"), "added.txt");
+    assert_ne!(other["id"], group(group(repos, "alpha"), "added.txt")["id"]);
+    let diff = click(&mut plugin, other);
+    assert_eq!(diff["params"]["title"], "added.txt · r0 ↔ r1");
+    assert_eq!(
+        diff["params"]["right"]["text"],
+        "same name, other repository\n"
+    );
+    plugin.answer(&diff, json!({}));
+    let single = select(&mut plugin, json!([r4]));
+    assert_eq!(page_node(&single, "log-entries")["selected"], r4);
+    assert!(find_node(&single["params"]["nodes"], "log-changes").is_some());
+    plugin.finish();
+}

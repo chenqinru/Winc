@@ -114,16 +114,13 @@ impl<W: Write + 'static> Workspace<W> {
                     move |app, (result, cancelled)| {
                         if !cancelled {
                             app.history.extra = Some(Extra::Compare(result?));
-                            app.history.selected = Some(index);
+                            app.history.select_only(index);
                         }
                         Ok(())
                     },
                 )
             }
-            _ => {
-                self.select_revision(Some(item));
-                Ok(())
-            }
+            _ => Ok(()),
         }
     }
 
@@ -150,7 +147,7 @@ impl<W: Write + 'static> Workspace<W> {
                         text: result?,
                         page: 0,
                     });
-                    app.history.selected = Some(index);
+                    app.history.select_only(index);
                 }
                 Ok(())
             },

@@ -28,6 +28,24 @@ pub(super) fn read(item: &Json, reader: &mut Reader<'_>) -> Option<ItemTree> {
         Some(Json::Null) => Some(None),
         Some(value) => Some(Some(Arc::from(value.as_str()?))),
     };
+    let multi_select = flag(item, "multiSelect");
+    let selected_items = if multi_select && let Some(value) = item.get("selectedItems") {
+        Some(
+            value
+                .as_array()?
+                .iter()
+                .take(crate::app::plugins::pages::MAX_TREE_ITEMS)
+                .map(|id| {
+                    id.as_str()
+                        .filter(|id| !id.is_empty() && id.chars().nth(MAX_ITEM_ID).is_none())
+                        .map(Arc::from)
+                })
+                .collect::<Option<Vec<Arc<str>>>>()?
+                .into(),
+        )
+    } else {
+        None
+    };
     let mut items = Items {
         room: reader.metadata,
         reader,
@@ -41,6 +59,8 @@ pub(super) fn read(item: &Json, reader: &mut Reader<'_>) -> Option<ItemTree> {
         items: items.items.into(),
         icons: items.icons.into(),
         selected,
+        multi_select,
+        selected_items,
     })
 }
 

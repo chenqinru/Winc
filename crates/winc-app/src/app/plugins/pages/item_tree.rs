@@ -2,9 +2,10 @@
 //!
 //! 各项按显示顺序平铺在一个数组中，每项记录其下各级子项的结尾，收起时整段跳过。
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use winit::keyboard::ModifiersState;
 
 use super::super::code::FileMark;
 use super::{ButtonImage, NodeKind, PageState, PluginPage};
@@ -76,6 +77,8 @@ pub(crate) struct ItemTree {
     pub icons: Arc<[ButtonImage]>,
     /// 插件给出的选中项的标识，内层为 `None` 时不选中任何项。没有给出时为 `None`。
     pub selected: Option<Option<Arc<str>>>,
+    pub multi_select: bool,
+    pub selected_items: Option<Arc<[Arc<str>]>>,
 }
 
 impl ItemTree {
@@ -137,7 +140,15 @@ impl ItemTree {
             })
             .sum();
         let selected = self.selected.iter().flatten().map(|id| shared(id));
-        items + selected.sum::<usize>() + self.icons.iter().map(ButtonImage::bytes).sum::<usize>()
+        items
+            + selected.sum::<usize>()
+            + self
+                .selected_items
+                .iter()
+                .flat_map(|ids| ids.iter())
+                .map(|id| shared(id))
+                .sum::<usize>()
+            + self.icons.iter().map(ButtonImage::bytes).sum::<usize>()
     }
 }
 
@@ -148,6 +159,33 @@ struct Fold {
     given: Option<bool>,
     /// 是否展开。
     open: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum TreeSelection {
+    Single,
+    Range,
+    Toggle,
+}
+
+impl TreeSelection {
+    fn from_modifiers(modifiers: ModifiersState) -> Self {
+        if modifiers.shift_key() {
+            Self::Range
+        } else if modifiers.super_key() || modifiers.control_key() || modifiers.alt_key() {
+            Self::Toggle
+        } else {
+            Self::Single
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct MultiSelection {
+    given: Option<Arc<[Arc<str>]>>,
+    ids: BTreeSet<Arc<str>>,
+    anchor: Option<Arc<str>>,
+    told: VecDeque<(BTreeSet<Arc<str>>, Instant)>,
 }
 
 /// 树形列表在一个标签中的状态。
@@ -165,6 +203,7 @@ pub(crate) struct TreeState {
     selected: Vec<Arc<str>>,
     /// 近期告知插件的选中项。
     told: Vec<(Arc<str>, Instant)>,
+    multi: Option<MultiSelection>,
     /// 可以展开的项和插件给出过取值的项的展开状态。
     folds: HashMap<Arc<str>, Fold>,
     /// 展开状态的版本号，布局据此判断是否重排。
@@ -204,6 +243,9 @@ impl TreeState {
 
     /// 显示出来的项 `item` 是否标为选中：它就是选中项，或选中项在它收起的子项之下。
     pub(crate) fn marks(&self, item: &TreeItem) -> bool {
+        if let Some(multi) = &self.multi {
+            return multi.ids.contains(&item.id);
+        }
         self.selected.first() == Some(&item.id)
             || !self.is_open(item) && self.selected.contains(&item.id)
     }
@@ -226,6 +268,76 @@ impl TreeState {
         self.selected = path;
         self.tell();
         true
+    }
+
+    pub(crate) fn select_items(
+        &mut self,
+        tree: &ItemTree,
+        at: usize,
+        modifiers: ModifiersState,
+    ) -> Option<Vec<Arc<str>>> {
+        let gesture = TreeSelection::from_modifiers(modifiers);
+        let id = Arc::clone(&tree.items.get(at)?.id);
+        let range = if matches!(gesture, TreeSelection::Range) {
+            let rows = self.shown(tree);
+            let end = rows.iter().position(|&row| row as usize == at)?;
+            let start = self
+                .multi
+                .as_ref()
+                .and_then(|multi| multi.anchor.as_ref())
+                .and_then(|anchor| {
+                    rows.iter()
+                        .position(|&row| tree.items[row as usize].id == *anchor)
+                })
+                .or_else(|| self.row(tree, &rows))
+                .unwrap_or(end);
+            Some((
+                Arc::clone(&tree.items[rows[start] as usize].id),
+                rows[start.min(end)..=start.max(end)]
+                    .iter()
+                    .map(|&row| Arc::clone(&tree.items[row as usize].id))
+                    .collect(),
+            ))
+        } else {
+            None
+        };
+        let multi = self.multi.as_mut()?;
+        let mut ids = BTreeSet::new();
+        if let Some((anchor, range)) = range {
+            multi.anchor = Some(anchor);
+            ids = range;
+        } else {
+            multi.anchor = Some(Arc::clone(&id));
+            if matches!(gesture, TreeSelection::Toggle) {
+                ids.clone_from(&multi.ids);
+            }
+            if !ids.remove(&id) {
+                ids.insert(id);
+            }
+        }
+        self.selected = tree.lineage(at);
+        if multi.ids == ids {
+            return None;
+        }
+        multi.ids = ids;
+        multi.told.retain(|(_, at)| at.elapsed() < ECHO);
+        multi.told.push_back((multi.ids.clone(), Instant::now()));
+        if multi.told.len() > 8 {
+            multi.told.pop_front();
+        }
+        Some(
+            tree.items
+                .iter()
+                .filter(|item| multi.ids.contains(&item.id))
+                .map(|item| Arc::clone(&item.id))
+                .collect(),
+        )
+    }
+
+    pub(crate) fn has_selection(&self) -> bool {
+        self.multi
+            .as_ref()
+            .map_or_else(|| self.selected().is_some(), |multi| !multi.ids.is_empty())
     }
 
     /// 切换项 `item` 的展开状态，返回是否展开。
@@ -251,6 +363,18 @@ impl TreeState {
     /// 选中项消失后改选仍在的最近的上级，与文件树相同。
     fn sync(&mut self, tree: &ItemTree) -> bool {
         let same = (self.items.as_ref()).is_some_and(|old| Arc::ptr_eq(old, &tree.items));
+        if tree.multi_select {
+            if !same {
+                self.items = Some(Arc::clone(&tree.items));
+                self.sync_folds(tree);
+            }
+            self.sync_multi(tree, same);
+            return false;
+        }
+        if self.multi.take().is_some() {
+            self.given = None;
+            self.selected.clear();
+        }
         if same && tree.selected == self.given {
             return false;
         }
@@ -282,6 +406,54 @@ impl TreeState {
             self.tell();
         }
         moved
+    }
+
+    fn sync_multi(&mut self, tree: &ItemTree, same: bool) {
+        let given = tree.selected_items.clone().or_else(|| {
+            tree.selected
+                .as_ref()
+                .map(|item| item.iter().cloned().collect::<Vec<_>>().into())
+        });
+        let multi = self.multi.get_or_insert_with(MultiSelection::default);
+        if same && given == multi.given {
+            return;
+        }
+        if given != multi.given {
+            if let Some(ids) = &given {
+                let ids: BTreeSet<_> = ids.iter().cloned().collect();
+                if !multi
+                    .told
+                    .iter()
+                    .any(|(told, at)| *told == ids && at.elapsed() < ECHO)
+                {
+                    multi.ids = ids;
+                    self.selected.clear();
+                    multi.anchor = None;
+                }
+            }
+            multi.given = given;
+        }
+        if !same {
+            let known: BTreeSet<_> = tree.items.iter().map(|item| &item.id).collect();
+            multi.ids.retain(|id| known.contains(id));
+        }
+        let cursor = self
+            .selected
+            .iter()
+            .find_map(|id| tree.find(id))
+            .or_else(|| {
+                tree.items
+                    .iter()
+                    .position(|item| multi.ids.contains(&item.id))
+            });
+        self.selected = cursor.map_or_else(Vec::new, |at| tree.lineage(at));
+        if multi
+            .anchor
+            .as_ref()
+            .is_none_or(|id| tree.find(id).is_none())
+        {
+            multi.anchor = self.selected.first().cloned();
+        }
     }
 
     /// 采用插件新给出的展开状态，不再记录已不在内容中的项。
@@ -342,5 +514,101 @@ impl PluginPage {
             self.view.trees.insert(Arc::clone(id), state);
         }
         moved
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree(multi_select: bool) -> ItemTree {
+        let items = ["a", "hidden", "c", "d"]
+            .into_iter()
+            .enumerate()
+            .map(|(at, id)| TreeItem {
+                id: Arc::from(id),
+                text: id.into(),
+                detail: "".into(),
+                icon: None,
+                mark: None,
+                count: None,
+                tip: None,
+                depth: u8::from(at == 1),
+                parent: (at == 1).then_some(0),
+                end: if at == 0 { 2 } else { at as u32 + 1 },
+                expandable: at == 0,
+                expanded: None,
+                checked: None,
+                menu: Arc::from([]),
+            })
+            .collect::<Vec<_>>();
+        ItemTree {
+            items: items.into(),
+            icons: Arc::from([]),
+            selected: Some(Some(Arc::from("a"))),
+            multi_select,
+            selected_items: None,
+        }
+    }
+
+    #[test]
+    fn multi_selection_uses_visible_order_and_keeps_its_anchor() {
+        let tree = tree(true);
+        let mut state = TreeState::default();
+        state.sync(&tree);
+        let select = |state: &mut TreeState, at, modifiers| {
+            state
+                .select_items(&tree, at, modifiers)
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            select(&mut state, 3, ModifiersState::SHIFT),
+            ["a", "c", "d"]
+        );
+        assert_eq!(select(&mut state, 2, ModifiersState::SHIFT), ["a", "c"]);
+        assert!(state.marks(&tree.items[0]) && state.marks(&tree.items[2]));
+        assert!(!state.marks(&tree.items[1]) && !state.marks(&tree.items[3]));
+        for shortcut in [
+            ModifiersState::SUPER,
+            ModifiersState::CONTROL,
+            ModifiersState::ALT,
+        ] {
+            assert_eq!(select(&mut state, 3, shortcut), ["a", "c", "d"]);
+            assert_eq!(select(&mut state, 3, shortcut), ["a", "c"]);
+        }
+        assert_eq!(select(&mut state, 3, ModifiersState::empty()), ["d"]);
+        assert_eq!(
+            select(&mut state, 3, ModifiersState::SUPER),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn single_selection_and_plugin_supplied_multi_selection_are_compatible() {
+        let mut tree = tree(false);
+        let mut state = TreeState::default();
+        state.sync(&tree);
+        assert_eq!(state.selected().map(AsRef::as_ref), Some("a"));
+        assert!(state.select(&tree, 2));
+        assert!(!state.marks(&tree.items[0]));
+        tree.multi_select = true;
+        tree.selected_items = Some(
+            [
+                Arc::from("c"),
+                Arc::from("d"),
+                Arc::from("d"),
+                Arc::from("missing"),
+            ]
+            .into(),
+        );
+        state.sync(&tree);
+        assert!(state.marks(&tree.items[2]) && state.marks(&tree.items[3]));
+        assert!(!state.marks(&tree.items[0]));
+        tree.multi_select = false;
+        state.sync(&tree);
+        assert_eq!(state.selected().map(AsRef::as_ref), Some("a"));
     }
 }

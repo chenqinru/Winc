@@ -367,7 +367,7 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                 ("tabs", "id kind titles children selected"),
                 (
                     "tree",
-                    "id selected items items.id items.text items.detail items.icon items.file items.mark items.count items.tooltip items.expanded items.expandable items.items",
+                    "id selected multiSelect selectedItems items items.id items.text items.detail items.icon items.file items.mark items.count items.tooltip items.expanded items.expandable items.checked items.menu items.items",
                 ),
             ]),
         ),
@@ -379,7 +379,7 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                 ("slider", "value"),
                 ("play", "value playing repeat"),
                 ("tabs", "selected"),
-                ("tree", "selected expanded"),
+                ("tree", "selected selectedItems expanded checked"),
             ]),
         ),
         (

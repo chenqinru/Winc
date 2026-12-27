@@ -370,6 +370,12 @@ impl<W: Write + 'static> Workspace<W> {
                 self.select_revision(p["value"].as_str());
                 Ok(())
             }
+            "winc/change" if p["id"] == "log-entries" && p["property"] == "selectedItems" => {
+                if let Some(items) = p["value"].as_array() {
+                    self.select_history_items(items.iter().filter_map(Value::as_str));
+                }
+                Ok(())
+            }
             "winc/change" => {
                 self.change(p);
                 Ok(())

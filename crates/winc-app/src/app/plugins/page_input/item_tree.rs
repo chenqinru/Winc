@@ -3,6 +3,7 @@
 
 use winc_config::Json;
 use winc_theme::TREE_ROW;
+use winit::keyboard::ModifiersState;
 
 use super::super::pages::{ItemTree, TreeState};
 use super::*;
@@ -56,7 +57,7 @@ impl App {
         if let Some(page) = self.plugin_page_mut(*doc) {
             page.view.selection = None;
         }
-        self.select_tree_item(*doc, id, &tree, at);
+        self.select_tree_item(*doc, id, &tree, at, self.pointer.modifiers);
         self.report_page_focus();
     }
 
@@ -70,7 +71,9 @@ impl App {
             return;
         };
         let item = &tree.items[at];
-        self.select_tree_item(doc, id, &tree, at);
+        if !tree.multi_select {
+            self.select_tree_item(doc, id, &tree, at, ModifiersState::empty());
+        }
         if item.expandable {
             self.toggle_tree_item(doc, id, &tree, at);
         }
@@ -127,20 +130,36 @@ impl App {
     }
 
     /// 选中 `tree` 中的第 `at` 项，键盘焦点移到列表。选中项改变时告知插件。
-    fn select_tree_item(&mut self, doc: DocumentId, id: &str, tree: &ItemTree, at: usize) {
+    fn select_tree_item(
+        &mut self,
+        doc: DocumentId,
+        id: &str,
+        tree: &ItemTree,
+        at: usize,
+        modifiers: ModifiersState,
+    ) {
         let Some(page) = self.plugin_page_mut(doc) else {
             return;
         };
         page.focus = Some(id.to_owned());
         let plugin = (!page.detached()).then(|| page.plugin.clone());
-        let changed = page
-            .view
-            .trees
-            .get_mut(id)
-            .is_some_and(|state| state.select(tree, at));
-        if changed {
-            let item = Json::String(tree.items[at].id.to_string());
-            self.queue_page_selection(doc, Arc::from(id), item);
+        let Some(state) = page.view.trees.get_mut(id) else {
+            return;
+        };
+        let change = if tree.multi_select {
+            state.select_items(tree, at, modifiers).map(|ids| {
+                (
+                    "selectedItems",
+                    Json::Array(ids.iter().map(|id| Json::String(id.to_string())).collect()),
+                )
+            })
+        } else {
+            state
+                .select(tree, at)
+                .then(|| ("selected", Json::String(tree.items[at].id.to_string())))
+        };
+        if let Some((property, value)) = change {
+            self.queue_tree_selection(doc, Arc::from(id), property, value);
             if let Some(plugin) = plugin {
                 self.code_interacted(&plugin);
             }
@@ -150,6 +169,16 @@ impl App {
 
     /// 把节点 `id` 的选中项 `value` 留待以 `winc/change` 合并发送，属性为 `selected`。
     pub(super) fn queue_page_selection(&mut self, doc: DocumentId, id: Arc<str>, value: Json) {
+        self.queue_tree_selection(doc, id, "selected", value);
+    }
+
+    fn queue_tree_selection(
+        &mut self,
+        doc: DocumentId,
+        id: Arc<str>,
+        property: &'static str,
+        value: Json,
+    ) {
         let Some(plugins) = self.plugins.as_mut() else {
             return;
         };
@@ -157,7 +186,7 @@ impl App {
             .pages
             .get(doc)
             .is_some_and(|page| page.editing.persists(&id, false));
-        plugins.pages.queue_change(doc, id, "selected", value);
+        plugins.pages.queue_change(doc, id, property, value);
         if persistent {
             if let Some(page) = plugins.pages.get_mut(doc) {
                 page.local_revision += 1;
@@ -272,7 +301,12 @@ impl App {
             _ => return false,
         };
         if current != Some(next) {
-            self.select_tree_item(doc, &id, &tree, rows[next] as usize);
+            let modifiers = if matches!(key, Key::Named(NamedKey::ArrowUp | NamedKey::ArrowDown)) {
+                self.pointer.modifiers & ModifiersState::SHIFT
+            } else {
+                ModifiersState::empty()
+            };
+            self.select_tree_item(doc, &id, &tree, rows[next] as usize, modifiers);
         }
         self.reveal_page_focus(doc, &id);
         true

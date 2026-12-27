@@ -47,7 +47,7 @@ pub(super) fn draw(
         .plugin_page_mut(paint.doc)
         .and_then(|page| page.view.trees.get_mut(id))
     {
-        ringed &= state.selected().is_none();
+        ringed &= !state.has_selection();
         if !paint.background {
             state.view_h = area.h;
         }
