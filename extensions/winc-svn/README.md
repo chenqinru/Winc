@@ -9,10 +9,11 @@
   - 侧栏状态徽标、按仓库与变更列表（changelist）分组、勾选部分文件提交、支持平铺与目录树视图切换及一键全部折叠/展开。
   - 支持 `⌘↩` / `Ctrl+Enter` 快捷键提交，以及复用 Winc AI 模型与密钥设置的 **AI 生成提交说明**。
   - 支持 `svn update`、检查远端更新（`svn status -u`）、清理（`svn cleanup`）、还原、删除、忽略规则编辑（`svn:ignore`）与文件对比。
-- **日志审查与快速查找**：
-  - 底部停靠面板（SVN 日志）支持筛选作者/版本号/关键字、多选修订（`Shift` / `⌘` / `Ctrl`）聚合查看变更文件，并可一键移至编辑区标签页或移回底栏。
-  - 变更文件详情支持 JetBrains 风格快速键入查找与高亮。
-- **原生冲突合并**：文本冲突接入 Winc 原生三窗格合并编辑器，「完成合并」后自动保存结果并执行 `svn resolved`；树冲突支持常见传入编辑/删除处理或手动调整后标记已解决。
+- **日志审查、快速查找与增量导出**：
+  - 全宽停靠面板（SVN 日志与紧凑单行 SVN 输出）支持筛选作者/版本号/关键字、轻量分页加载、多选修订（`Shift` / `⌘` / `Ctrl`）聚合查看变更文件，并可一键移至编辑区标签页或移回底栏。
+  - 变更文件详情支持目录树自动折叠单链目录，以及 JetBrains 风格快速键入查找与高亮。
+  - 支持将单条或多选修订的变更文件**按目录结构导出为 `.zip` 压缩包**（弹出系统原生「另存为」对话框，直接从 SVN 历史修订读取真实内容并按工作副本相对路径打包，跨多仓库自动按仓库分顶层目录；含删除文件时自动在包根目录生成 `DELETED_FILES.txt`）。
+- **原生冲突合并**：文本冲突（含同时存在文本冲突与属性冲突 `.prej` 的文件）接入 Winc 原生三窗格合并编辑器，「完成合并」后自动保存结果并执行 `svn resolved`；树冲突、纯属性冲突与二进制冲突弹窗明确标明冲突类型，支持常见传入编辑/删除处理或手动调整后标记已解决。
 - **状态栏与认证**：状态栏显示当前活动文件所属 SVN 仓库的分支/修订号、本地改动与远端更新摘要；HTTPS 仓库支持证书信任确认与 SVN 本地凭据缓存。
 
 ## 环境要求与安装提示
@@ -49,8 +50,12 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 
 独立工作流位于 [.github/workflows/svn-release.yml](../../.github/workflows/svn-release.yml)（未修改官方 `release*.yml`，保持与上游零冲突），无需配置任何签名密钥即可在 GitHub Actions 上自动构建 macOS（arm64 / x64）、Windows（x64，可选 arm64）和 Linux（x64，可选 arm64）安装包：
 
-- **打标签自动发布 Release**：推送形如 `v0.3.1030-svn.1` 的标签（匹配 `v*-svn*`）即可自动构建并创建 GitHub Release 与 `SHA256SUMS.txt`：
+- **推送代码并打标签自动发布 Release**：推送形如 `v0.3.1030-svn.1` 的标签（匹配 `v*-svn*`）即可自动构建并创建 GitHub Release 与 `SHA256SUMS.txt`：
   ```sh
+  # 1. 推送代码到个人 fork
+  git push origin dev
+
+  # 2. 打标签并推送，自动触发三端构建与 Release 发布
   git tag v0.3.1030-svn.1
   git push origin v0.3.1030-svn.1
   ```
@@ -65,8 +70,8 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 | P1 内置加载和授权 | 插件目录、目录枚举、贡献收集、进程激活和插件设置 |
 | P2 文件监听 | `workspace/watch.rs` 的事件筛选 |
 | P3 原生合并 | Code Plugin 的 `winc/openMerge` 与 `winc/mergeResolved`，以及 `app/git/merge/external.rs` 的外部合并入口 |
-| P4 页面显隐、徽标与导航 | 侧栏 `winc/setPageVisible` / `winc/setBadge`、状态栏图标与活动编辑器事件、编辑区/停靠页互转、切项目关闭停靠页 |
-| P5 树控件与快捷交互 | 协议节点、树行布局、快速键入查找与高亮、`winc/submit` 提交快捷键、鼠标与键盘事件、原生菜单、AI 提交说明协议 |
+| P4 页面显隐、徽标与导航 | 侧栏 `winc/setPageVisible` / `winc/setBadge`、状态栏图标与活动编辑器事件、编辑区/停靠页互转、切项目关闭停靠页、全宽页面 `width: "full"` 与横排 `center: true` 垂直居中 |
+| P5 树控件与快捷交互 | 协议节点、树行布局、快速键入查找与高亮、`winc/submit` 提交快捷键、鼠标与键盘事件、原生菜单、`winc/saveFile` 另存为弹窗、`winc/showInput` 可选 `label`、AI 提交说明协议 |
 | P6 应用打包 | macOS 应用包、Windows 便携包和两个安装器（NSIS / WiX）、Linux 发布工作流及安装包 |
 
 上线前建议在各系统打开含两个 SVN 工作副本和一个 Git 仓库的工作区，检查内置启动、侧栏显隐、外部更新、中文路径、提交、AI 生成提交说明和历史日志。对 HTTPS SVN 测试证书确认和 SVN 自身缓存，对文本冲突检查「完成合并」保存结果并清除 SVN 冲突状态。目录结构冲突可保留当前结构或标记已解决；常见的更新冲突支持采用传入的删除或编辑，其他结构变动由用户先调整实际文件再标记已解决。
