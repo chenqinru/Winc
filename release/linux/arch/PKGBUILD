@@ -13,7 +13,9 @@ options=('!strip' '!debug')
 package() {
   install -Dm755 "$startdir/winc" "$pkgdir/usr/bin/winc"
   install -Dm755 "$startdir/winc-pty" "$pkgdir/usr/bin/winc-pty"
-  cp -a "$startdir/bundled-plugins" "$pkgdir/usr/bin/"
+  if [[ -d "$startdir/bundled-plugins" ]]; then
+    cp -a "$startdir/bundled-plugins" "$pkgdir/usr/bin/"
+  fi
   install -Dm644 "$startdir/winc.desktop" "$pkgdir/usr/share/applications/winc.desktop"
   # Opens winc:// links; hidden from application menus.
   install -Dm644 "$startdir/winc-url-handler.desktop" "$pkgdir/usr/share/applications/winc-url-handler.desktop"

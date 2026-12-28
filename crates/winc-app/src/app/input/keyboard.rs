@@ -73,6 +73,7 @@ impl App {
         let composed = ime::composed_with_space(event, self.pointer.modifiers);
         let event = composed.as_ref().unwrap_or(event);
         self.key_pressed(event);
+        self.sweep_ghost_text();
         self.settle_tree();
         if self.plugins.is_some()
             && event.state == ElementState::Pressed
@@ -222,6 +223,10 @@ impl App {
             || matches!(event.logical_key, Key::Named(NamedKey::Escape))
                 && self.dismiss_editor_completion_on_escape()
         {
+            return;
+        }
+        // 幽灵文本可见时由编辑器接管 Tab 接受、Esc 取消。
+        if self.ghost_key(&event.logical_key) {
             return;
         }
         // 插件树里的文字和正在查找时的移动键直接交给当前树。
@@ -1022,6 +1027,9 @@ impl App {
 
     /// 处理对话框自身响应的按键（见 [`App::on_key_dialog`]）；按键须交给名称输入框时返回 `false`。
     pub(in crate::app) fn dialog_key(&mut self, key: &Key, base: &str, cmd: bool) -> bool {
+        if self.branch_suggestion_key(key) {
+            return true;
+        }
         let on_name = self.dialog_text_focused();
         // 交互式变基的信息框是多行的：回车换行，⌘回车开始变基。
         let multiline = on_name

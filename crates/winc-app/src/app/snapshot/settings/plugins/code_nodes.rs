@@ -65,8 +65,11 @@ fn horizontal_box_center_aligns_children_without_changing_column_centering() {
         )
     };
     let (button, caption) = measure(&mut app, &horizontal(false));
-    assert_eq!(button[1], caption[1]);
     assert!(button[3] > caption[3]);
+    assert_eq!(
+        caption[1] - button[1],
+        ((button[3] - caption[3]) / 2.0).round()
+    );
     let (centered_button, centered_caption) = measure(&mut app, &horizontal(true));
     assert_eq!(button, centered_button);
     assert_eq!(caption[0], centered_caption[0]);
@@ -81,11 +84,12 @@ fn horizontal_box_center_aligns_children_without_changing_column_centering() {
             horizontal(center)
         )
     };
-    let (before, before_caption) = measure(&mut app, &nested(false));
     let (after, after_caption) = measure(&mut app, &nested(true));
-    assert!(before[0] > button[0]);
-    assert_eq!(before[0], after[0]);
-    assert_eq!(before_caption[0], after_caption[0]);
+    assert!(after[0] > centered_button[0]);
+    assert_eq!(
+        after_caption[0] - after[0],
+        centered_caption[0] - centered_button[0]
+    );
     assert_eq!(
         after[1] + after[3] / 2.0,
         after_caption[1] + after_caption[3] / 2.0

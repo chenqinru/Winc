@@ -15,7 +15,9 @@ trap 'rm -rf -- "$workdir"' EXIT
 files="$workdir/files"
 mkdir -p "$files"
 install -m755 "$release_dir/winc" "$release_dir/winc-pty" -t "$files"
-cp -a "$release_dir/bundle/bundled-plugins" "$files/"
+if [[ -d "$release_dir/bundle/bundled-plugins" ]]; then
+  cp -a "$release_dir/bundle/bundled-plugins" "$files/"
+fi
 install -m644 release/linux/winc.desktop release/linux/winc-url-handler.desktop release/linux/winc.xml \
   crates/winc-app/assets/file-icons/project.svg "$release_dir/bundle/icons/winc.png" LICENSE NOTICE \
   -t "$files"
@@ -29,7 +31,10 @@ image=fedora:42
 package="Winc-$version-$platform.rpm"
 docker run --rm --volume "$workdir:/work" "$image" bash -euc '
   dnf -y -q install rpm-build >/dev/null
+  bundled_plugins=0
+  if [[ -d /work/files/bundled-plugins ]]; then bundled_plugins=1; fi
   rpmbuild -bb --define "_topdir /tmp/rpmbuild" --define "winc_version $1" \
+    --define "winc_bundled_plugins $bundled_plugins" \
     --define "winc_files /work/files" /work/winc.spec
   built=(/tmp/rpmbuild/RPMS/"$4"/winc-*.rpm)
   ((${#built[@]} == 1)) || { echo "expected one RPM, found ${#built[@]}" >&2; exit 1; }
@@ -43,7 +48,10 @@ for system in "$image" almalinux:8; do
     test "$(rpm -q --qf "%{VERSION}" winc)" = "$2"
     test "$(winc --version)" = "winc $3"
     test -x /usr/bin/winc-pty
-    test -x /usr/bin/bundled-plugins/winc.svn/winc-svn
+    if [[ -d /work/files/bundled-plugins/winc.svn ]]; then
+      test -x /usr/bin/bundled-plugins/winc.svn/winc-svn
+      test -f /usr/bin/bundled-plugins/winc.svn/plugin.json
+    fi
     test -f /usr/share/kio/servicemenus/winc-open-folder.desktop
     grep -qx "MimeType=x-scheme-handler/winc;" /usr/share/applications/winc-url-handler.desktop
     test -f /usr/share/mime/packages/winc.xml

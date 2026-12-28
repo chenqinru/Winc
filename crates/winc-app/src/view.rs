@@ -159,6 +159,7 @@ fn draw_tab_drop(app: &App, frame: &mut Frame<'_>) {
 /// 绘制顺序为：先绘制底色（[`base`]）和侧栏、顶栏、编辑区、状态栏，再绘制查找条、跳转条、
 /// 快速打开卡片、提示条等浮层；设置浮层打开时覆盖整个窗口并直接返回，其余情况最后绘制悬停提示。
 pub fn draw(app: &mut App, frame: &mut Frame<'_>) {
+    app.sweep_ghost_text();
     draw_contents(app, frame);
     draw_linux_window_border(app, frame);
 }
@@ -268,8 +269,12 @@ fn draw_contents(app: &mut App, frame: &mut Frame<'_>) {
 
     // 拆分后最后画前台窗格：浮层和各区域记下的位置都是它的。
     app.draw_panes(|app, front| draw_pane(app, frame, front));
-    plugin_page::draw_plugin_panel(app, frame);
-    app.finish_page_frame();
+    if !partial || frame.damaged(layout.plugin_panel) {
+        plugin_page::draw_plugin_panel(app, frame);
+    }
+    if !partial {
+        app.finish_page_frame();
+    }
     draw_pane_dividers(app, frame);
     // 窗格增减后，变化之前的画面在新布局上淡出。
     app.draw_pane_motion(frame);
@@ -485,7 +490,7 @@ fn round_island(app: &App, frame: &mut Frame<'_>, rect: Rect) {
 }
 
 /// 返回文本在 `rect` 内垂直居中时的基线 y 坐标（逻辑像素，取整）。
-fn baseline_in(rect: Rect, ascent: f32, descent: f32) -> f32 {
+pub(crate) fn baseline_in(rect: Rect, ascent: f32, descent: f32) -> f32 {
     (rect.y + (rect.h - (ascent + descent)) / 2.0 + ascent).round()
 }
 

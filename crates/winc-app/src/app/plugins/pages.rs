@@ -35,9 +35,9 @@ pub(crate) use shown::{
     title_mark,
 };
 pub(crate) use tree::{
-    MAX_CODE_INPUTS, MAX_CONTROLS, MAX_DEPTH, MAX_INPUTS, MAX_METADATA, MAX_NODES, MAX_PAGE_TEXT,
-    MAX_VIEWS, NodeKind, Nodes, PageNode, PageTree, PageWidth, RichText, Span, SpanColor,
-    SpanStyle, TextTarget, Tone, tabs_key,
+    CodeAction, MAX_CODE_INPUTS, MAX_CONTROLS, MAX_DEPTH, MAX_INPUTS, MAX_METADATA, MAX_NODES,
+    MAX_PAGE_TEXT, MAX_VIEWS, NodeKind, Nodes, PageNode, PageTree, PageWidth, RichText, Span,
+    SpanColor, SpanStyle, TextTarget, Tone, tabs_key,
 };
 pub(super) use typeset::record_controls;
 pub(crate) use typeset::{
@@ -312,6 +312,8 @@ pub(crate) struct PageField {
     pub revision: u64,
     /// 禁用时保留文字和撤销记录。
     pub disabled: bool,
+    /// 多行输入框默认最少显示的行数。
+    pub min_lines: u8,
 }
 
 impl PageField {
@@ -333,7 +335,7 @@ impl PageField {
         id: &str,
         value: &Arc<String>,
         chars: usize,
-        multiline: bool,
+        (multiline, min_lines): (bool, u8),
         kind: InputKind,
         disabled: bool,
         language: Option<&Arc<str>>,
@@ -355,6 +357,7 @@ impl PageField {
             revision: instance,
             kind,
             disabled,
+            min_lines: min_lines.clamp(1, 12),
             changed: false,
             local: false,
         }

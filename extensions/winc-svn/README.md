@@ -19,7 +19,7 @@
 ## 环境要求与安装提示
 
 - 本机需安装 **Subversion 1.10 或更新版本**。插件默认从系统 `PATH` 查找 `svn`，也可在插件设置中指定绝对路径；macOS 会额外查找常见 Homebrew 与 MacPorts 安装目录。
-- 本分支的预构建安装包**不启用官方自动更新通道**（未注入 `WINC_UPDATE_CHANNELS` / `WINC_UPDATE_PUBLIC_KEY`），避免被上游官方包覆盖；更新请从本仓库 Releases 下载。
+- 本分支的预构建安装包**不启用官方自动更新通道**（未注入 `WINC_UPDATE_CHANNELS` / `WINC_UPDATE_PUBLIC_KEY`），更新请从本仓库 Releases 下载。独立发布工作流也关闭了官方遥测地址。
 - **macOS 首次启动**：预构建 `.dmg` 使用 ad-hoc 签名、未经 Apple 公证，如系统提示“已损坏”或无法验证开发者，可在拖入 `/Applications` 后执行：
   ```sh
   xattr -dr com.apple.quarantine /Applications/Winc.app
@@ -50,30 +50,33 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 
 独立工作流位于 [.github/workflows/svn-release.yml](../../.github/workflows/svn-release.yml)（未修改官方 `release*.yml`，保持与上游零冲突），无需配置任何签名密钥即可在 GitHub Actions 上自动构建 macOS（arm64 / x64）、Windows（x64，可选 arm64）和 Linux（x64，可选 arm64）安装包：
 
-- **推送代码并打标签自动发布 Release**：推送形如 `v0.3.1030-svn.1` 的标签（匹配 `v*-svn*`）即可自动构建并创建 GitHub Release 与 `SHA256SUMS.txt`：
+- **推送代码并打标签自动发布 Release**：推送形如 `v0.4.0-svn.1` 的标签（匹配 `v*-svn*`）即可自动构建并创建 GitHub Release 与 `SHA256SUMS.txt`：
   ```sh
   # 1. 推送代码到个人 fork
   git push origin dev
 
   # 2. 打标签并推送，自动触发三端构建与 Release 发布
-  git tag v0.3.1030-svn.1
-  git push origin v0.3.1030-svn.1
+  git tag v0.4.0-svn.1
+  git push origin v0.4.0-svn.1
   ```
 - **手动触发试构建**：在 GitHub Actions 中手动运行 `SVN Fork Release` 工作流，可按需选择构建平台与是否包含 Linux/Windows arm64 架构；分支触发仅上传构建产物（Artifacts），不创建 Release。
 
 ## 同步上游
 
-已配置 `upstream` 指向官方仓库时，可用 `git fetch upstream` 拉取上游更新；更新前保留 `extensions/winc-svn`，核对根 `Cargo.toml` / `Cargo.lock` 保持零差异，按以下入口核对或重放宿主补丁后运行全部测试：
+已配置 `upstream` 指向官方仓库时，可用 `git fetch upstream` 拉取更新，再在 `dev` 上运行 `git merge upstream/dev`。按以下入口核对宿主补丁和测试，并用 `git diff upstream/dev -- Cargo.toml Cargo.lock VERSION LICENSE NOTICE` 确认这些文件与上游一致。
 
 | 补丁 | 同步位置 |
 | --- | --- |
 | P1 内置加载和授权 | 插件目录、目录枚举、贡献收集、进程激活和插件设置 |
 | P2 文件监听 | `workspace/watch.rs` 的事件筛选 |
 | P3 原生合并 | Code Plugin 的 `winc/openMerge` 与 `winc/mergeResolved`，以及 `app/git/merge/external.rs` 的外部合并入口 |
-| P4 页面显隐、徽标与导航 | 侧栏 `winc/setPageVisible` / `winc/setBadge`、状态栏图标与活动编辑器事件、编辑区/停靠页互转、切项目关闭停靠页、全宽页面 `width: "full"` 与横排 `center: true` 垂直居中 |
-| P5 树控件与快捷交互 | 协议节点、树行布局、快速键入查找与高亮、`winc/submit` 提交快捷键、鼠标与键盘事件、原生菜单、`winc/saveFile` 另存为弹窗、`winc/showInput` 可选 `label`、AI 提交说明协议 |
+| P4 页面显隐、徽标与导航 | 侧栏 `winc/setPageVisible`、上游原生 `winc/setBadge`、状态栏图标与活动编辑器事件、编辑区/停靠页互转、切项目关闭停靠页、全宽页面 `width: "full"` 与横排 `center: true` 垂直居中 |
+| P5 树控件与快捷交互 | 协议节点、树行布局、快速键入查找与高亮、`winc/submit` 提交快捷键、鼠标与键盘事件、原生菜单、插件页局部重绘的命中区保护、`winc/saveFile` 另存为弹窗、`winc/showInput` 可选 `label`、AI 提交说明协议 |
 | P6 应用打包 | macOS 应用包、Windows 便携包和两个安装器（NSIS / WiX）、Linux 发布工作流及安装包 |
 
 上线前建议在各系统打开含两个 SVN 工作副本和一个 Git 仓库的工作区，检查内置启动、侧栏显隐、外部更新、中文路径、提交、AI 生成提交说明和历史日志。对 HTTPS SVN 测试证书确认和 SVN 自身缓存，对文本冲突检查「完成合并」保存结果并清除 SVN 冲突状态。目录结构冲突可保留当前结构或标记已解决；常见的更新冲突支持采用传入的删除或编辑，其他结构变动由用户先调整实际文件再标记已解决。
 
-历史演练记录：曾用上游 `dev` 的 `cd67936` 在临时检出中演练应用补丁，上游在 `hidden.rs` 补充了插件市场封禁判断并与 P1 上下文重叠，合并时保留上游判断并在其前面接入安装目录内置插件的授权分支；其他已跟踪文件的补丁可直接应用，根 Cargo 文件无需改动。
+同步记录
+
+- `0.4.0`（上游 `9ca0249d6`，125 个新提交）。合并解决了 10 个宿主冲突文件，共用上游的控件、图片菜单、幽灵文本、可关闭标签页和面板边距，并保留日志全宽、显式整行居中、树菜单和键入查找。三端独立发布继续使用上游的源提交校验和 Linux glibc 基线，校验实际打包的 `plugin.json`。Windows 验证覆盖两个安装器和便携包中的 SVN 文件，Linux 打包脚本从暂存目录读取内置插件，官方工作流与上游一致。
+- `cd67936` 临时检出演练。合并 `hidden.rs` 时同时保留了上游插件市场封禁判断及内置目录授权逻辑。

@@ -22,6 +22,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # The fork does not use the official release configuration or its telemetry endpoint.
+  WINC_TELEMETRY_ENDPOINT: "off"
+
 concurrency:
   group: svn-release-${{ github.ref_name }}
   cancel-in-progress: false
@@ -159,7 +163,7 @@ jobs:
         run: |
           plugin_dir="target/$TARGET/release/bundle/macos/winc.app/Contents/Resources/plugins/winc.svn"
           test -x "$plugin_dir/winc-svn"
-          test -f "$plugin_dir/manifest.json"
+          test -f "$plugin_dir/plugin.json"
           if [[ "$ARCH" == "arm64" ]]; then
             "target/$TARGET/release/winc" plugin check "$plugin_dir"
           fi
@@ -209,15 +213,15 @@ jobs:
           source-sha: ${{ github.sha }}
       - name: Write unsigned build config
         run: |
-          node --input-type=module -e '
-            import { writeFileSync } from "node:fs";
-            import { msiVersion, version } from "./release/common/config.mjs";
-            const v = version();
-            writeFileSync(
-              `${process.env.RUNNER_TEMP}/build-config.json`,
-              `${JSON.stringify({ version: v, msiVersion: msiVersion(v) })}\n`,
-            );
-          '
+          node --input-type=module <<'NODE'
+          import { writeFileSync } from "node:fs";
+          import { msiVersion, version } from "./release/common/config.mjs";
+          const v = version();
+          writeFileSync(
+            `${process.env.RUNNER_TEMP}/build-config.json`,
+            `${JSON.stringify({ version: v, msiVersion: msiVersion(v) })}\n`,
+          );
+          NODE
       - name: Download remote servers
         uses: actions/download-artifact@v8
         with:
@@ -249,12 +253,12 @@ jobs:
         run: |
           $pluginDir = "target/$env:TARGET/release/bundle/stage/bundled-plugins/winc.svn"
           if (-not (Test-Path "$pluginDir/winc-svn.exe")) { throw "missing winc-svn.exe" }
-          if (-not (Test-Path "$pluginDir/manifest.json")) { throw "missing manifest.json" }
+          if (-not (Test-Path "$pluginDir/plugin.json")) { throw "missing plugin.json" }
           & "target/$env:TARGET/release/winc.exe" plugin check $pluginDir
           if ($LASTEXITCODE -ne 0) { throw "winc plugin check failed with $LASTEXITCODE" }
       - name: Verify installers and portable package
         shell: pwsh
-        run: ./release/windows/verify.ps1 -Target $env:TARGET
+        run: ./release/windows/verify.ps1 -Target $env:TARGET -RequireSvn
       - name: Stage Windows release assets
         run: |
           mkdir -p "$RUNNER_TEMP/release-assets"
@@ -345,10 +349,11 @@ jobs:
           trap 'rm -rf "$workdir"' EXIT
           (cd "$workdir" && "$GITHUB_WORKSPACE/${images[0]}" --appimage-extract >/dev/null 2>&1)
           test -x "$workdir/squashfs-root/usr/bin/bundled-plugins/winc.svn/winc-svn"
-          test -f "$workdir/squashfs-root/usr/bin/bundled-plugins/winc.svn/manifest.json"
+          test -f "$workdir/squashfs-root/usr/bin/bundled-plugins/winc.svn/plugin.json"
           dpkg-deb --contents target/"$TARGET"/release/bundle/deb/*.deb | tee "$RUNNER_TEMP/deb-contents"
           grep -q ./usr/bin/winc "$RUNNER_TEMP/deb-contents"
           grep -q ./usr/bin/bundled-plugins/winc.svn/winc-svn "$RUNNER_TEMP/deb-contents"
+          grep -q ./usr/bin/bundled-plugins/winc.svn/plugin.json "$RUNNER_TEMP/deb-contents"
       - name: Stage Linux release assets
         run: |
           shopt -s nullglob
@@ -389,7 +394,7 @@ jobs:
       - name: Generate SHA256SUMS
         run: |
           cd release-assets
-          LC_ALL=C sha256sum * | sort -k2 > SHA256SUMS.txt
+          LC_ALL=C sha256sum -- * | sort -k2 > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Create or update GitHub Release
         env:

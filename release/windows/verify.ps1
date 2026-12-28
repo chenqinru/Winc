@@ -1,4 +1,4 @@
-param([string]$Target = 'x86_64-pc-windows-msvc')
+param([string]$Target = 'x86_64-pc-windows-msvc', [switch]$RequireSvn)
 $ErrorActionPreference = 'Stop'
 $platform, $wslServer = switch ($Target) {
     'x86_64-pc-windows-msvc'  { 'windows-x64', 'winc-server-Linux-x86_64' }
@@ -12,6 +12,16 @@ $bundle = "$root/target/$Target/release/bundle"
 $work = Join-Path $env:RUNNER_TEMP 'winc-installer-verification'
 New-Item -ItemType Directory -Force $work | Out-Null
 $update = "$root/crates/winc-app/src/updates/installer/update.ps1"
+function Test-SvnBundle([string]$Directory) {
+    if (-not $RequireSvn) { return }
+    $plugin = "$Directory/bundled-plugins/winc.svn"
+    $required = @('winc-svn.exe', 'plugin.json')
+    $required += Get-ChildItem "$root/extensions/winc-svn/icons/*.svg" | ForEach-Object { "icons/$($_.Name)" }
+    $required += Get-ChildItem "$root/extensions/winc-svn/locales/*.json" | ForEach-Object { "locales/$($_.Name)" }
+    foreach ($file in $required) {
+        if (-not (Test-Path -LiteralPath "$plugin/$file" -PathType Leaf)) { throw "${Directory}: missing SVN plugin file $file" }
+    }
+}
 # The NSIS installer changes the user's Path and the MSI changes the machine's.
 function Get-CommandPath([string]$Kind) {
     $scope = if ($Kind -eq 'nsis') { 'User' } else { 'Machine' }
@@ -53,6 +63,7 @@ foreach ($kind in @('nsis', 'msi')) {
         foreach ($file in @('winc.exe', 'winc-pty.exe', 'conpty.dll', 'OpenConsole.exe', 'winc-installation', $wslServer, 'bin/winc', 'bin/winc.cmd')) {
             if (-not (Test-Path "$directory/$file")) { throw "${kind}: missing $file" }
         }
+        Test-SvnBundle $directory
         if (Test-Path "$directory/winc-watch") { throw "${kind}: legacy winc-watch is installed" }
         # Only the matching-architecture Linux server is bundled for offline WSL support.
         $servers = @(Get-ChildItem -LiteralPath $directory -Filter 'winc-server-*' -File | Select-Object -ExpandProperty Name)
@@ -224,6 +235,7 @@ foreach ($kind in @('nsis', 'msi')) {
     if ((Get-CommandPath $kind) -contains "$directory\bin") { throw "${kind}: uninstall left bin on the Path" }
     if (Test-Path -LiteralPath "$classes\winc.JSON") { throw "${kind}: uninstall left the file type behind" }
     if (Test-Path "$directory/icons") { throw "${kind}: uninstall left the icons behind" }
+    if ($RequireSvn -and (Test-Path "$directory/bundled-plugins/winc.svn")) { throw "${kind}: uninstall left the SVN plugin behind" }
     if (Test-Path -LiteralPath "$classes\Applications\winc.exe") { throw "${kind}: uninstall left the application behind" }
     foreach ($key in @('*', 'SystemFileAssociations\.json', 'Directory', 'Directory\Background')) {
         if (Test-Path -LiteralPath "$classes\$key\shell\winc") { throw "${kind}: uninstall left the context menu under $key" }
@@ -233,5 +245,6 @@ foreach ($kind in @('nsis', 'msi')) {
     if (Test-Path -LiteralPath (Join-Path $menu 'Winc.lnk')) { throw "${kind}: uninstall left the Start menu shortcut behind" }
 }
 Expand-Archive "$bundle/portable/Winc-$version-$platform-portable.zip" "$work/portable" -Force
+Test-SvnBundle "$work/portable"
 $portableServers = @(Get-ChildItem -LiteralPath "$work/portable" -Filter 'winc-server-*' -File | Select-Object -ExpandProperty Name)
 if ((Test-Path "$work/portable/winc-installation") -or -not (Test-Path "$work/portable/winc-pty.exe") -or -not (Test-Path "$work/portable/conpty.dll") -or -not (Test-Path "$work/portable/OpenConsole.exe") -or -not (Test-Path "$work/portable/bin/winc") -or (Test-Path "$work/portable/winc-watch") -or $portableServers.Count -ne 1 -or $portableServers[0] -ne $wslServer -or -not (Test-Path "$work/portable/data/README.txt")) { throw 'invalid portable layout' }

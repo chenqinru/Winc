@@ -593,7 +593,7 @@ fn svn_metadata_bypasses_hidden_filter() {
     let db = root.join("copy/.svn/wc.db");
     let svn = root.join("copy/.svn");
     let mut pending = Pending::default();
-    pending.add_paths(root, [svn.clone(), db.clone()].into_iter());
+    pending.add_paths(root, [svn.clone(), db.clone()]);
     assert!(pending.paths.contains(&svn));
     assert!(pending.paths.contains(&db));
     assert!(pending.git.is_none());

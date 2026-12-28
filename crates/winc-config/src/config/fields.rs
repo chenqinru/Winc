@@ -153,6 +153,7 @@ pub(super) static SECTIONS: &[(&str, &[Field])] = &[
     ("markdown", MARKDOWN),
     ("latex", LATEX),
     ("update", UPDATE),
+    ("telemetry", TELEMETRY),
     ("terminal", TERMINAL),
     ("vim", VIM),
     ("git", GIT),
@@ -317,6 +318,7 @@ const TREE: &[Field] = &[
             config.tree_sort_order = match value.as_str() {
                 Some("name") => Some(TreeSortOrder::Name),
                 Some("modified") => Some(TreeSortOrder::Modified),
+                Some("type") => Some(TreeSortOrder::Type),
                 _ => {
                     problems.push(t!("config-tree-sort-order-invalid", name = name));
                     None
@@ -327,6 +329,7 @@ const TREE: &[Field] = &[
             let value = match config.tree_sort_order? {
                 TreeSortOrder::Name => "name",
                 TreeSortOrder::Modified => "modified",
+                TreeSortOrder::Type => "type",
             };
             Some(Json::String(value.to_owned()))
         },
@@ -418,6 +421,9 @@ const LATEX: &[Field] = &[
 
 /// `update` 一节。
 const UPDATE: &[Field] = &[bool_field!("autoCheck", update_auto_check)];
+
+/// `telemetry` 一节。
+const TELEMETRY: &[Field] = &[bool_field!("enabled", telemetry_enabled)];
 
 /// `vim` 一节。
 const VIM: &[Field] = &[
