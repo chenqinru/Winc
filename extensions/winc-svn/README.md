@@ -72,7 +72,7 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 | P2 文件监听 | `workspace/watch.rs` 的事件筛选 |
 | P3 原生合并 | Code Plugin 的 `winc/openMerge` 与 `winc/mergeResolved`，以及 `app/git/merge/external.rs` 的外部合并入口 |
 | P4 页面显隐、徽标与导航 | 侧栏 `winc/setPageVisible`、上游原生 `winc/setBadge`、状态栏图标与活动编辑器事件、编辑区/停靠页互转、切项目关闭停靠页、全宽页面 `width: "full"` 与横排 `center: true` 垂直居中 |
-| P5 树控件与快捷交互 | 协议节点、树行布局、快速键入查找与高亮、`winc/submit` 提交快捷键、鼠标与键盘事件、原生菜单、插件页局部重绘的命中区保护、`winc/saveFile` 另存为弹窗、`winc/showInput` 可选 `label`、AI 提交说明协议 |
+| P5 树控件与快捷交互 | 协议节点、树行布局、快速键入查找与高亮、`winc/submit` 提交快捷键、鼠标与键盘事件、原生菜单、插件页局部重绘的命中区保护、`winc/saveFile` 另存为弹窗、`winc/showInput` 可选 `label`、AI 提交说明协议。通用插件树的箭头、勾选框与图标按原生 Git 提交面板对齐。 |
 | P6 应用打包 | macOS 应用包、Windows 便携包和两个安装器（NSIS / WiX）、Linux 发布工作流及安装包 |
 | P7 编辑器版本标记 | `winc/setLineMarks` 可选 `baseline: {text, title}`，按文档和插件保存。字段缺省时保留原基准，`null` 清空。宿主通过 `capabilities.limits.lineBaselineBytes` 公布支持和上限，并在 `app/git/changes.rs` 用基准计算原生改动浮窗和概览标尺。仅传 `marks` 继续显示原有色条。已有插件行标记或当前行有插件行尾文字时，`app/git/blame.rs` 隐藏 Git 行尾追溯。 |
 | P8 通用确认框 | `winc/showConfirm` 复用宿主提示框，支持多行 `detail`、自定义 `confirm` 按钮和 `destructive` 样式。回复为 `{confirmed: boolean}`。与现有插件询问共用交互授权和占用检查，取消请求或插件结束时关闭对应确认框。SVN 通过 `capabilities.requests` 检测支持，旧宿主回退到 `winc/showPick`。 |

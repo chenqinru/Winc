@@ -7,7 +7,7 @@ use crate::app::plugins::code::FileMark;
 use crate::app::plugins::pages::{ItemIcon, TreeItem};
 use crate::plugin_page::TreeRows;
 use crate::view::workspace::sidebar::row::{
-    RowIcon, RowMark, TreeRow, label_overflows, tree_label_x, tree_row_pill,
+    RowMark, TreeRow, label_overflows, tree_label_x, tree_row_pill,
 };
 use crate::view::workspace::sidebar::{NAME_FADE, git_color};
 
@@ -25,6 +25,11 @@ const DETAIL_GAP: f32 = 8.0;
 const NAME_MIN: f32 = 48.0;
 /// 剩下的宽度小于这个值（逻辑像素）时不再截短说明，直接略去。
 const DETAIL_MIN: f32 = 24.0;
+/// 箭头到勾选框中心、勾选框中心到图标左缘、图标右缘到文字的距离，与 Git 提交面板一致。
+const ARROW_TO_CHECK: f32 = 16.0;
+const CHECK_TO_ICON: f32 = 12.0;
+const LABEL_GAP: f32 = 5.0;
+const CHECK_HIT_WIDTH: f32 = 16.0;
 
 /// 在 `slot` 中绘制标识为 `id` 的列表的各行 `rows`。
 pub(super) fn draw(
@@ -108,7 +113,8 @@ pub(super) fn draw(
                 }),
             capsule: capsule.as_ref().map(|capsule| capsule.rect),
         };
-        let cut = draw_item(app, frame, paint, rows, (item, place), look);
+        let lead = RowLead::new(place, item.checked.is_some(), item.icon.is_some());
+        let cut = draw_item(app, frame, paint, rows, (item, place, lead), look);
 
         let hit = PageHit {
             stamp: paint.stamp,
@@ -122,9 +128,11 @@ pub(super) fn draw(
             true => place.rect,
             false => Rect::new(slot.x, y, slot.w, TREE_ROW),
         };
-        let check = item
-            .checked
-            .map(|_| check_rect(app, place).intersect(bounds).intersect(area));
+        let check = item.checked.map(|_| {
+            lead.check_rect(place.rect)
+                .intersect(bounds)
+                .intersect(area)
+        });
         app.hits.page_items.push((Arc::clone(&item.id), cut, check));
         app.hits.plugin_page.push((bounds.intersect(area), hit));
     }
@@ -133,9 +141,51 @@ pub(super) fn draw(
     }
 }
 
-fn check_rect(app: &App, place: TreeRow) -> Rect {
-    let (x, _) = place.icon_at(app);
-    Rect::new(x, place.rect.y, 18.0, place.rect.h)
+#[derive(Clone, Copy)]
+struct RowLead {
+    arrow_x: f32,
+    check_x: f32,
+    icon_x: f32,
+    label_x: f32,
+    cy: f32,
+}
+
+impl RowLead {
+    fn new(place: TreeRow, has_check: bool, has_icon: bool) -> Self {
+        let icon_and_gap = icons::FOLDER_WIDTH + LABEL_GAP;
+        let base = tree_label_x(place.rect, place.depth, place.shift) - icon_and_gap;
+        // 箭头沿用文件树缩进参考线的横坐标，勾选框放在箭头和图标之间。
+        let arrow_x = base - 10.0;
+        let check_x = arrow_x + ARROW_TO_CHECK;
+        let icon_x = if has_check {
+            check_x + CHECK_TO_ICON
+        } else {
+            base
+        };
+        let label_x = if has_icon {
+            icon_x + icon_and_gap
+        } else {
+            icon_x
+        };
+        // 勾选框的边缘本身会取整，先统一取整行中心，使其与其他图标同轴。
+        let cy = (place.rect.y + place.rect.h / 2.0).round();
+        Self {
+            arrow_x,
+            check_x,
+            icon_x,
+            label_x,
+            cy,
+        }
+    }
+
+    fn check_rect(self, rect: Rect) -> Rect {
+        Rect::new(
+            self.check_x - CHECK_HIT_WIDTH / 2.0,
+            rect.y,
+            CHECK_HIT_WIDTH,
+            rect.h,
+        )
+    }
 }
 
 /// 一行的显示状态。
@@ -165,7 +215,7 @@ fn draw_item(
     frame: &mut Frame<'_>,
     paint: &mut RowPaint,
     rows: &TreeRows,
-    (item, place): (&TreeItem, TreeRow),
+    (item, place, lead): (&TreeItem, TreeRow, RowLead),
     look: Look<'_>,
 ) -> bool {
     let p = &*app.palette;
@@ -188,7 +238,7 @@ fn draw_item(
     let mark = change.map(|change| {
         let mark = RowMark::new(app, frame, change, item.expandable);
         end -= mark.width;
-        (mark, end)
+        (mark, end, change)
     });
     let count = item.count.map(|count| {
         let text = count.to_string();
@@ -200,13 +250,13 @@ fn draw_item(
     });
     let marked = mark.is_some() || count.is_some();
 
-    // 没有图标时名称从图标的位置起。
-    let label_x = match item.icon {
-        Some(_) => tree_label_x(rect, place.depth, place.shift),
-        None => place.icon_at(app).0,
-    };
-    let offset = if item.checked.is_some() { 18.0 } else { 0.0 };
-    let label_x = label_x + offset;
+    let RowLead {
+        arrow_x,
+        check_x,
+        icon_x,
+        label_x,
+        cy,
+    } = lead;
     let label_end = label_x + frame.measure(Font::ui(text_size), &item.text);
     let overflows = look.flush && label_overflows(rect, label_end);
     let limit = match marked {
@@ -229,49 +279,41 @@ fn draw_item(
         super::super::dialog::focus_outline(frame, pill, RADIUS_ROW, p.accent, paint.ring);
     }
 
-    let arrow = item.expandable.then_some(f32::from(u8::from(look.open)));
-    let icon = match &item.icon {
-        Some(ItemIcon::File(name)) => Some(RowIcon::File(name)),
-        Some(ItemIcon::Folder) => Some(RowIcon::Folder(look.open)),
-        Some(ItemIcon::Image(_)) | None => None,
-    };
-    place.draw_lead(
-        app,
-        frame,
-        arrow,
-        if item.checked.is_none() { icon } else { None },
-    );
-    let icon_place = TreeRow {
-        shift: place.shift + offset,
-        ..place
-    };
+    place.draw_lead(app, frame, None, None);
+    if item.expandable {
+        let turn = if look.open {
+            std::f32::consts::FRAC_PI_2
+        } else {
+            0.0
+        };
+        icons::chevron_turned(frame, (arrow_x, cy), 6.0, turn, p.text_dim, area);
+    }
     if let Some(checked) = item.checked {
-        let (x, cy) = icon_place.icon_at(app);
-        match icon {
-            Some(RowIcon::Folder(open)) => {
-                icons::folder(frame, (x, (cy - 6.0).round()), open, p.folder, area);
-            }
-            Some(RowIcon::File(name)) => {
-                draw_file_icon(frame, app, (x + 1.5, cy), name, area);
-            }
-            None => {}
-        }
         icons::checkbox(
             frame,
-            center(check_rect(app, place)),
+            (check_x, cy),
             checked.then_some(true),
             p.accent,
-            p.text_dim,
+            p.text_dim.alpha(0.55),
             p.text_on_accent,
             area,
         );
     }
-    if let Some(ItemIcon::Image(at)) = item.icon
-        && let Some(icon) = rows.tree.icons.get(usize::from(at))
-    {
-        let (x, cy) = icon_place.icon_at(app);
-        let center = (x + icons::FOLDER_WIDTH / 2.0, cy);
-        draw_coloured_icon(app, frame, icon, p.text_muted, area, |_| center);
+    match &item.icon {
+        Some(ItemIcon::Folder) => {
+            icons::folder(frame, (icon_x, cy - 6.0), look.open, p.folder, area);
+        }
+        Some(ItemIcon::File(name)) => {
+            let inset = (icons::FOLDER_WIDTH - icons::FILE_WIDTH) / 2.0;
+            draw_file_icon(frame, app, (icon_x + inset, cy), name, area);
+        }
+        Some(ItemIcon::Image(at)) => {
+            if let Some(icon) = rows.tree.icons.get(usize::from(*at)) {
+                let center = (icon_x + icons::FOLDER_WIDTH / 2.0, cy);
+                draw_coloured_icon(app, frame, icon, p.text_muted, area, |_| center);
+            }
+        }
+        None => {}
     }
 
     let color = match item.mark {
@@ -328,8 +370,14 @@ fn draw_item(
     if let Some((text, x)) = &count {
         ui_text_small(frame, app, *x, rect, text, p.text_dim, area);
     }
-    if let Some((mark, x)) = &mark {
-        mark.draw(app, frame, *x, &place);
+    if let Some((mark, x, change)) = mark {
+        if item.expandable {
+            let radius = mark.width / 2.0;
+            let dot = Rect::new(x, cy - radius, mark.width, mark.width);
+            frame.rect_clipped(dot, radius, git_color(p, change), area);
+        } else {
+            mark.draw(app, frame, x, &place);
+        }
     }
     shortened
 }
@@ -429,5 +477,58 @@ impl Capsule {
             count,
             clip,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_lead_matches_commit_spacing_and_keeps_the_arrow_outside_the_checkbox() {
+        let rect = Rect::new(20.0, 48.0, 220.0, TREE_ROW);
+        let place = TreeRow {
+            rect,
+            clip: rect,
+            depth: 2,
+            shift: -3.0,
+        };
+        let lead = RowLead::new(place, true, true);
+        assert_eq!(lead.arrow_x, rect.x + 18.0 + 2.0 * TREE_INDENT - 3.0);
+        assert_eq!(lead.check_x - lead.arrow_x, 16.0);
+        assert_eq!(lead.icon_x - lead.check_x, 12.0);
+        assert_eq!(lead.label_x - lead.icon_x - icons::FOLDER_WIDTH, 5.0);
+        assert_eq!(lead.cy, rect.y + rect.h / 2.0);
+
+        let hit = lead.check_rect(rect);
+        assert_eq!(hit, Rect::new(lead.check_x - 8.0, rect.y, 16.0, rect.h));
+        assert!(hit.contains(lead.check_x - 6.0, lead.cy));
+        assert!(hit.contains(lead.check_x + 6.0, lead.cy));
+        assert!(!hit.contains(lead.arrow_x + 3.0, lead.cy));
+
+        let group = RowLead::new(place, true, false);
+        assert_eq!(group.label_x - lead.check_x, 12.0);
+        assert_eq!(group.cy, lead.cy);
+        let unchecked = RowLead::new(place, false, true);
+        assert_eq!(
+            unchecked.label_x,
+            tree_label_x(rect, place.depth, place.shift)
+        );
+        assert_eq!(unchecked.cy, lead.cy);
+    }
+
+    #[test]
+    fn tree_lead_snaps_the_shared_center_on_fractional_rows() {
+        let rect = Rect::new(20.0, 48.5, 220.0, TREE_ROW);
+        let place = TreeRow {
+            rect,
+            clip: rect,
+            depth: 0,
+            shift: 0.0,
+        };
+        let lead = RowLead::new(place, true, true);
+        assert_eq!(lead.cy, 49.0 + rect.h / 2.0);
+        assert_eq!(lead.cy - 6.0, (rect.y + rect.h / 2.0 - 6.0).round());
+        assert!(lead.check_rect(rect).contains(lead.check_x, lead.cy));
     }
 }
