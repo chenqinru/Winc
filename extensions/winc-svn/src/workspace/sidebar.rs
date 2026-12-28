@@ -86,7 +86,10 @@ fn apply_folds(
         {
             apply_folds(children, previous, current);
             let id = row["id"].as_str().unwrap().to_owned();
-            let open = previous.get(&id).copied().unwrap_or(true);
+            let open = previous
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| row["expanded"].as_bool().unwrap_or(true));
             row["expanded"] = open.into();
             current.insert(id, open);
         } else if let Some(row) = row.as_object_mut() {
@@ -111,9 +114,15 @@ fn omit_expanded(rows: &mut [Value]) {
 fn only_branches_keep_fold_state_and_reset_payload_keeps_ids() {
     let mut rows = vec![json!({"id":"repo","items":[
         {"id":"group","items":[{"id":"dir","items":[{"id":"file","checked":true}]}]},
+        {"id":"closed","expanded":false,"items":[{"id":"leaf"}]},
+        {"id":"opened","expanded":false,"items":[{"id":"other-leaf"}]},
         {"id":"empty","expanded":true,"items":[]}
     ]})];
-    let previous = BTreeMap::from([("group".into(), false), ("stale".into(), false)]);
+    let previous = BTreeMap::from([
+        ("group".into(), false),
+        ("opened".into(), true),
+        ("stale".into(), false),
+    ]);
     let mut current = BTreeMap::new();
     apply_folds(&mut rows, &previous, &mut current);
     assert_eq!(
@@ -121,17 +130,175 @@ fn only_branches_keep_fold_state_and_reset_payload_keeps_ids() {
         BTreeMap::from([
             ("repo".into(), true),
             ("group".into(), false),
+            ("closed".into(), false),
+            ("opened".into(), true),
             ("dir".into(), true)
         ])
     );
     assert_eq!(rows[0]["items"][0]["expanded"], false);
-    assert!(rows[0]["items"][1].get("expanded").is_none());
+    assert_eq!(rows[0]["items"][1]["expanded"], false);
+    assert_eq!(rows[0]["items"][2]["expanded"], true);
+    assert!(rows[0]["items"][3].get("expanded").is_none());
     omit_expanded(&mut rows);
     let dir = &rows[0]["items"][0]["items"][0];
     assert_eq!(dir["id"], "dir");
     assert_eq!(dir["items"][0]["checked"], true);
     assert!(dir.get("expanded").is_none());
     assert!(rows[0]["items"][0].get("expanded").is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn quiet_repositories_group_only_in_the_mixed_sidebar() {
+    use std::io::BufReader;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let quiet = fixture.path().join("a-quiet");
+    let changed = quiet.join("b-changes");
+    let failed = fixture.path().join("c-error");
+    let incoming = fixture.path().join("d-incoming");
+    let other_quiet = fixture.path().join("z-quiet");
+    let file = changed.join("file.txt");
+    let change = Change {
+        path: file.clone(),
+        item: "modified".into(),
+        props: "none".into(),
+        changelist: None,
+        tree_conflict: false,
+        copied: false,
+    };
+
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let mut output = BufReader::new(log.reopen().unwrap());
+    let (_, input) = std::sync::mpsc::channel();
+    let mut app = Workspace::new(Client::new(log.reopen().unwrap(), input));
+    for root in [&quiet, &changed, &failed, &incoming, &other_quiet] {
+        app.repositories.insert(root.clone(), Repository::default());
+    }
+    // The parent can still have a cached status for a file owned by the nested working copy.
+    app.repositories
+        .get_mut(&quiet)
+        .unwrap()
+        .changes
+        .insert(file.clone(), change.clone());
+    app.repositories
+        .get_mut(&changed)
+        .unwrap()
+        .changes
+        .insert(file, change);
+    app.repositories.get_mut(&failed).unwrap().error = Some("SVN error".into());
+    app.repositories
+        .get_mut(&incoming)
+        .unwrap()
+        .incoming
+        .insert(incoming.join("remote.txt"), xml::Incoming::Modified);
+    app.open.insert("changes".into());
+
+    let render_items = |output: &mut BufReader<std::fs::File>| {
+        loop {
+            let event = crate::protocol::read(output).unwrap().unwrap();
+            if event["method"] == "winc/render" {
+                let scroll = event["params"]["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|node| node["id"] == "changes-scroll")
+                    .unwrap();
+                let tree = scroll["children"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|node| node["id"] == "changes-tree")
+                    .unwrap();
+                break tree["items"].as_array().unwrap().clone();
+            }
+        }
+    };
+    let texts = |rows: &[Value]| {
+        rows.iter()
+            .map(|row| row["text"].clone())
+            .collect::<Vec<_>>()
+    };
+    let fold = |expanded| {
+        json!({"id":"changes-tree","property":"expanded",
+        "item":"quiet-repositories","value":expanded})
+    };
+    assert!(!app.clean_sidebar());
+    app.render_changes();
+    let rows = render_items(&mut output);
+    assert_eq!(
+        texts(&rows),
+        [
+            "b-changes",
+            "c-error",
+            "d-incoming",
+            "Repositories without changes"
+        ]
+    );
+    assert_eq!(rows[0]["checked"], false);
+    assert_eq!(rows[1]["detail"], "SVN error");
+    assert_eq!(rows[2]["detail"], "↓ 1");
+    let group = &rows[3];
+    assert_eq!(group["id"], "quiet-repositories");
+    assert_eq!(group["count"], 2);
+    assert_eq!(group["expanded"], false);
+    assert!(group.get("checked").is_none());
+    let quiet_rows = group["items"].as_array().unwrap();
+    assert_eq!(texts(quiet_rows), ["a-quiet", "z-quiet"]);
+    for (row, root) in quiet_rows.iter().zip([&quiet, &other_quiet]) {
+        assert_eq!(row["icon"], "winc:folder");
+        assert_eq!(
+            row["menu"],
+            json!(app.repository_menu(root, &app.repositories[root]))
+        );
+        assert!(row.get("checked").is_none());
+        assert!(row.get("count").is_none());
+        assert!(row.get("expanded").is_none());
+        assert!(matches!(
+            app.actions.get(row["id"].as_str().unwrap()),
+            Some(Row::Repo(path)) if path == root
+        ));
+    }
+    assert!(!app.actions.contains_key("quiet-repositories"));
+
+    for open in [true, false] {
+        app.change(&fold(open));
+        app.render_changes();
+        assert_eq!(render_items(&mut output)[3]["expanded"], open);
+    }
+    for open in [false, true] {
+        app.toggle_fold_all();
+        let rows = render_items(&mut output);
+        assert_eq!(rows[0]["expanded"], open);
+        assert_eq!(rows[3]["expanded"], open);
+    }
+
+    app.pick = Some(quiet.clone());
+    assert!(app.clean_sidebar());
+    app.render_changes();
+    assert_eq!(render_items(&mut output), [quiet_rows[0].clone()]);
+    app.pick = None;
+    app.repositories.get_mut(&changed).unwrap().changes.clear();
+    app.repositories.get_mut(&failed).unwrap().error = None;
+    app.repositories
+        .get_mut(&incoming)
+        .unwrap()
+        .incoming
+        .clear();
+    assert!(app.clean_sidebar());
+    app.render_changes();
+    let clean = render_items(&mut output);
+    assert_eq!(
+        texts(&clean),
+        ["a-quiet", "b-changes", "c-error", "d-incoming", "z-quiet"]
+    );
+    assert!(
+        clean
+            .iter()
+            .all(|row| row.get("count").is_none() && row.get("expanded").is_none())
+    );
+    assert!(app.changes_expanded.is_empty());
+    app.shutdown();
 }
 
 #[cfg(test)]
@@ -179,14 +346,18 @@ impl<W: Write + 'static> Workspace<W> {
 
     pub(super) fn clean_sidebar(&self) -> bool {
         !self.repositories.is_empty()
-            && self.sidebar_repositories().all(|(root, repo)| {
-                repo.error.is_none()
-                    && repo.incoming.is_empty()
-                    && !repo
-                        .changes
-                        .keys()
-                        .any(|path| self.owner(path) == Some(root.as_path()))
-            })
+            && self
+                .sidebar_repositories()
+                .all(|(root, repo)| self.repository_is_quiet(root, repo))
+    }
+
+    fn repository_is_quiet(&self, root: &Path, repo: &Repository) -> bool {
+        repo.error.is_none()
+            && repo.incoming.is_empty()
+            && !repo
+                .changes
+                .keys()
+                .any(|path| self.owner(path) == Some(root))
     }
 
     pub(super) fn roots(&self) -> Vec<PathBuf> {
@@ -322,6 +493,7 @@ impl<W: Write + 'static> Workspace<W> {
         let names = short_repo_names(self.repositories.keys().map(PathBuf::as_path));
         let mut actions = BTreeMap::new();
         let mut rows = Vec::new();
+        let mut quiet = Vec::new();
         for (root, repo) in self.sidebar_repositories() {
             let id = row_id("repo", root);
             actions.insert(id.clone(), Row::Repo(root.clone()));
@@ -473,15 +645,29 @@ impl<W: Write + 'static> Workspace<W> {
             let mut row = json!({
                 "id":id,"text":names[root.as_path()],"detail":detail,"tooltip":repo.error.as_ref().cloned()
                     .unwrap_or_else(||root.to_string_lossy().into_owned()),
-                "icon":"winc:folder","count":repo.changes.len(),"expanded":true,"items":children,"menu":menu
+                "icon":"winc:folder","expanded":true,"items":children,"menu":menu
             });
-            if count > 0 {
-                row["checked"] = checked.into();
+            if self.repository_is_quiet(root, repo) {
+                quiet.push(row);
+            } else {
+                row["count"] = repo.changes.len().into();
+                if count > 0 {
+                    row["checked"] = checked.into();
+                }
+                rows.push(row);
             }
-            rows.push(row);
         }
         let no_repositories = self.repositories.is_empty();
         let clean = self.clean_sidebar();
+        if rows.is_empty() {
+            rows = quiet;
+        } else if !quiet.is_empty() {
+            rows.push(json!({
+                "id":"quiet-repositories",
+                "text":self.tr("Repositories without changes", "没有更改的仓库"),
+                "count":quiet.len(),"expanded":false,"items":quiet
+            }));
+        }
         let mut content = Vec::new();
         if no_repositories || clean {
             let text = if no_repositories {

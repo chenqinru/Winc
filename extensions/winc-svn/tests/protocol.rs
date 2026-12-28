@@ -1949,6 +1949,21 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
     let left_name: std::path::PathBuf = ["left", "copy"].into_iter().collect();
     let right_name: std::path::PathBuf = ["right", "copy"].into_iter().collect();
     assert_eq!(labels, &[json!("All"), json!(left_name), json!(right_name)]);
+    let repos = page_node(&render, "changes-tree")["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(repos.len(), 2);
+    assert_eq!(repos[0]["text"], json!(left_name));
+    let quiet = &repos[1];
+    assert_eq!(quiet["id"], "quiet-repositories");
+    assert_eq!(quiet["text"], "Repositories without changes");
+    assert_eq!(quiet["count"], 1);
+    assert_eq!(quiet["expanded"], false);
+    assert!(quiet.get("checked").is_none());
+    let quiet_repo = &quiet["items"][0];
+    assert_eq!(quiet_repo["text"], json!(right_name));
+    assert_eq!(quiet_repo["icon"], "winc:folder");
+    assert!(quiet_repo.get("count").is_none());
     let message = page_node(&render, "message");
     assert_eq!(message["multiline"], true);
     assert_eq!(
@@ -1988,7 +2003,7 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
     plugin.click("changes", "repository-picker");
     pick_label(&mut plugin, right_name.to_str().unwrap());
     let picked = plugin.settled("changes");
-    assert_eq!(first_repo(&picked)["text"], json!(right_name));
+    assert_eq!(first_repo(&picked), quiet_repo);
     assert_eq!(
         page_node(&picked, "changes-tree")["items"]
             .as_array()
@@ -4323,6 +4338,9 @@ fn clean_sidebar_caches_recent_revisions_and_jumps_to_the_selected_log_entry() {
     assert_eq!(page_node(&clean, "clean-history")["icon"], "winc:history");
     assert_eq!(page_node(&clean, "path-layout")["disabled"], false);
     assert_eq!(page_node(&clean, "toggle-fold-all")["disabled"], true);
+    assert_eq!(first_repo(&clean)["text"], "copy");
+    assert_eq!(first_repo(&clean)["detail"], "trunk");
+    assert!(first_repo(&clean).get("count").is_none());
     let summary = plugin.until(|frame| {
         assert_ne!(
             frame["method"], "winc/notify",
