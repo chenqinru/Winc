@@ -868,12 +868,6 @@ pub fn valid_version(version: &str) -> bool {
     let identifier = |part: &str| {
         !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     };
-    let number = |part: &str| {
-        !part.is_empty()
-            && (part.len() == 1 || !part.starts_with('0'))
-            && part.bytes().all(|b| b.is_ascii_digit())
-            && part.parse::<u64>().is_ok()
-    };
     let (value, build) = version
         .split_once('+')
         .map_or((version, None), |(a, b)| (a, Some(b)));
@@ -881,7 +875,7 @@ pub fn valid_version(version: &str) -> bool {
         .split_once('-')
         .map_or((value, None), |(a, b)| (a, Some(b)));
     core.split('.').count() == 3
-        && core.split('.').all(number)
+        && core.split('.').all(version_number)
         && build.is_none_or(|build| build.split('.').all(identifier))
         && pre.is_none_or(|pre| {
             pre.split('.').all(|part| {
@@ -893,6 +887,13 @@ pub fn valid_version(version: &str) -> bool {
         })
 }
 
+fn version_number(part: &str) -> bool {
+    !part.is_empty()
+        && (part.len() == 1 || !part.starts_with('0'))
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && part.parse::<u64>().is_ok()
+}
+
 fn in_range(version: &str, range: &str) -> Option<bool> {
     use std::cmp::Ordering::{Equal, Greater, Less};
     let mut compatible = true;
@@ -902,7 +903,8 @@ fn in_range(version: &str, range: &str) -> Option<bool> {
             .into_iter()
             .find_map(|op| part.strip_prefix(op).map(|bound| (op, bound.trim())))
             .unwrap_or(("=", part));
-        if !valid_version(bound) {
+        let numeric_build = bound.split('.').count() == 4 && bound.split('.').all(version_number);
+        if !valid_version(bound) && !numeric_build {
             return None;
         }
         let order = compare_versions(version, bound);

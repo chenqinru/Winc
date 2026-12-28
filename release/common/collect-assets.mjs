@@ -36,7 +36,7 @@ export function releaseAssets(platform, version) {
     name: role === "feed" ? suffix : `Winc-${version}-${platform}${suffix}`,
   }));
   const archMachine = { "linux-x64": "x86_64", "linux-arm64": "aarch64" }[platform];
-  if (archMachine && /^\d+\.\d+\.\d+$/.test(version)) {
+  if (archMachine && /^\d+\.\d+\.\d+(?:\.\d+)?$/.test(version)) {
     assets.push({
       directory: "arch", extension: ".pkg.tar.zst", update: false, feed: false,
       name: `winc-${version}-1-${archMachine}.pkg.tar.zst`,

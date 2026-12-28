@@ -2,11 +2,20 @@
 import { appendFileSync, writeFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { publicKey, signingKey } from "./update-signing.mjs";
-import { workspaceVersion } from "./version.mjs";
+import { buildVersion } from "./version.mjs";
 
-export const version = () => workspaceVersion();
+export const version = () => buildVersion();
 
 export function msiVersion(version) {
+  const dotted = /^(\d+)\.(\d+)\.(\d+)\.(\d+)$/.exec(version);
+  if (dotted) {
+    const [major, minor, patch, revision] = dotted.slice(1).map(Number);
+    if (major > 255 || minor > 255 || patch > 255 || revision < 1 || revision > 255) {
+      throw new Error(`${version} exceeds the MSI limits for a four-part version (255.255.255.255, revision starts at 1)`);
+    }
+    // Windows Installer compares only three fields. Pack patch and revision into its 16-bit build field.
+    return `${major}.${minor}.${patch * 256 + revision}`;
+  }
   const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(version);
   if (!match) throw new Error(`not a semantic version: ${version}`);
   const [major, minor, patch] = match.slice(1, 4).map(Number);

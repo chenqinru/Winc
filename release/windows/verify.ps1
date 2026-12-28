@@ -7,7 +7,7 @@ $platform, $wslServer = switch ($Target) {
 }
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 $version = (& node "$PSScriptRoot/../common/version.mjs").Trim()
-if ($LASTEXITCODE -ne 0) { throw 'cannot read the VERSION file' }
+if ($LASTEXITCODE -ne 0) { throw 'cannot determine the build version' }
 $bundle = "$root/target/$Target/release/bundle"
 $work = Join-Path $env:RUNNER_TEMP 'winc-installer-verification'
 New-Item -ItemType Directory -Force $work | Out-Null

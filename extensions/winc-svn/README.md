@@ -20,7 +20,7 @@
 ## 环境要求与安装提示
 
 - 本机需安装 **Subversion 1.10 或更新版本**。插件默认从系统 `PATH` 查找 `svn`，也可在插件设置中指定绝对路径；macOS 会额外查找常见 Homebrew 与 MacPorts 安装目录。
-- 本分支的预构建安装包**不启用官方自动更新通道**（未注入 `WINC_UPDATE_CHANNELS` / `WINC_UPDATE_PUBLIC_KEY`），更新请从本仓库 Releases 下载。独立发布工作流也关闭了官方遥测地址。
+- 本分支的更新源只使用个人 fork 的 GitHub Releases。配置自有签名密钥后，macOS、Windows 安装版和 Linux AppImage 支持应用内更新。无密钥的构建可从本仓库 Releases 下载更新。独立发布工作流关闭了官方遥测地址。
 - **macOS 首次启动**：预构建 `.dmg` 使用 ad-hoc 签名、未经 Apple 公证，如系统提示“已损坏”或无法验证开发者，可在拖入 `/Applications` 后执行：
   ```sh
   xattr -dr com.apple.quarantine /Applications/Winc.app
@@ -51,20 +51,45 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 
 独立工作流位于 [.github/workflows/svn-release.yml](../../.github/workflows/svn-release.yml)（未修改官方 `release*.yml`，保持与上游零冲突），无需配置任何签名密钥即可在 GitHub Actions 上自动构建 macOS（arm64 / x64）、Windows（x64，可选 arm64）和 Linux（x64，可选 arm64）安装包：
 
-- **推送代码并打标签自动发布 Release**：推送形如 `v0.4.0-svn.1` 的标签（匹配 `v*-svn*`）即可自动构建并创建 GitHub Release 与 `SHA256SUMS.txt`：
+- **推送代码并打标签自动发布 Release**：推送形如 `v0.4.0-svn.3` 的标签即可自动构建并创建 GitHub Release 与 `SHA256SUMS.txt`：
   ```sh
   # 1. 推送代码到个人 fork
   git push origin dev
 
   # 2. 打标签并推送，自动触发三端构建与 Release 发布
-  git tag v0.4.0-svn.1
-  git push origin v0.4.0-svn.1
+  git tag v0.4.0-svn.3
+  git push origin v0.4.0-svn.3
   ```
 - **手动触发试构建**：在 GitHub Actions 中手动运行 `SVN Fork Release` 工作流，可按需选择构建平台与是否包含 Linux/Windows arm64 架构；分支触发仅上传构建产物（Artifacts），不创建 Release。
 
+### 用自有密钥启用应用内更新
+
+1. 在仓库外生成一份 Ed25519 签名种子。以下命令需要 Node.js 和 GitHub CLI，不需要 Apple Developer ID 或付费服务。请保管好密钥文件，以后的版本继续用同一把密钥签名。
+
+   ```sh
+   umask 077
+   key_dir="$HOME/.config/winc-fork"
+   mkdir -p "$key_dir"
+   (set -C; node --input-type=module -e 'import { randomBytes } from "node:crypto"; console.log(randomBytes(32).toString("base64"));' > "$key_dir/update-key")
+   ```
+
+2. 把这份文件设为**个人 fork** 的 Actions 仓库 Secret `WINC_UPDATE_PRIVATE_KEY`。可在 GitHub 的「Settings → Secrets and variables → Actions」添加，也可将下面的仓库名换成自己的 fork 后通过标准输入设置。
+
+   ```sh
+   gh secret set WINC_UPDATE_PRIVATE_KEY --repo OWNER/Winc < "$key_dir/update-key"
+   ```
+
+3. 推送新标签。工作流把 `v0.4.0-svn.3` 映射到 `WINC_BUILD_VERSION=0.4.0.3`，保留根 `VERSION`。标签修订号 `N` 从 1 到 255，前三段各不超过 255。版本按数字段递增，例如 `0.4.0 < 0.4.0.3 < 0.4.0.4 < 0.4.1.1`。Windows MSI 只比较三段，因此将第三段存为 `上游修订号 × 256 + N`。无标签的构建仍使用根 `VERSION`。
+
+4. 启用密钥后，发布会包含三端的 x64、arm64 安装包，以及对应的六份签名 appcast。客户端从 `https://github.com/OWNER/Winc/releases/latest/download` 查找 appcast，校验内置公钥对应的签名后再从该标签下载安装包。请确保签名发布处于本仓库的 Latest Release。macOS 首次安装仍按 Release 说明处理隔离属性，后续可直接在应用内升级。Windows 便携版与 Linux deb、RPM、Arch 包沿用下载或包管理器更新。
+
+启用更新的 Release 同时发布对应版本的 SSH 远端服务程序。应用从自己的标签下载服务程序，再按包内记录的哈希校验。
+
+分支试构建和未配置 Secret 的标签构建不产生 appcast，应用内更新也保持关闭。已发布且内置旧公钥的版本无法验证新密钥签出的更新。换密钥后需手动安装一版含新公钥的包。启用签名之前的旧版也需先手动升级一次。
+
 ## 同步上游
 
-已配置 `upstream` 指向官方仓库时，可用 `git fetch upstream` 拉取更新，再在 `dev` 上运行 `git merge upstream/dev`。按以下入口核对宿主补丁和测试，并用 `git diff upstream/dev -- Cargo.toml Cargo.lock VERSION LICENSE NOTICE` 确认这些文件与上游一致。
+已配置 `upstream` 指向官方仓库时，可用 `git fetch upstream` 拉取更新，再在 `dev` 上运行 `git merge upstream/dev`。按以下入口核对宿主补丁和测试，并用 `git diff upstream/dev -- Cargo.toml Cargo.lock VERSION LICENSE NOTICE '.github/workflows/release*.yml'` 确认这些文件与上游一致。
 
 | 补丁 | 同步位置 |
 | --- | --- |
@@ -76,6 +101,7 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 | P6 应用打包 | macOS 应用包、Windows 便携包和两个安装器（NSIS / WiX）、Linux 发布工作流及安装包 |
 | P7 编辑器版本标记 | `winc/setLineMarks` 可选 `baseline: {text, title}`，按文档和插件保存。字段缺省时保留原基准，`null` 清空。宿主通过 `capabilities.limits.lineBaselineBytes` 公布支持和上限，并在 `app/git/changes.rs` 用基准计算原生改动浮窗和概览标尺。仅传 `marks` 继续显示原有色条。已有插件行标记或当前行有插件行尾文字时，`app/git/blame.rs` 隐藏 Git 行尾追溯。 |
 | P8 通用确认框 | `winc/showConfirm` 复用宿主提示框，支持多行 `detail`、自定义 `confirm` 按钮和 `destructive` 样式。回复为 `{confirmed: boolean}`。与现有插件询问共用交互授权和占用检查，取消请求或插件结束时关闭对应确认框。SVN 通过 `capabilities.requests` 检测支持，旧宿主回退到 `winc/showPick`。 |
+| P9 独立更新发布 | `crates/winc-version` 和 `release/common/version.mjs` 支持 `WINC_BUILD_VERSION`。插件宿主版本范围兼容四段数字。通用更新器跟随 HTTP 跳转并可配置手动下载页。独立工作流和 `scripts/release-updates.mjs` 负责 fork 版本映射与 appcast 签名，复用原生 Sparkle、Windows 安装器和 Linux AppImage 更新机制。 |
 
 上线前建议在各系统打开含两个 SVN 工作副本和一个 Git 仓库的工作区，检查内置启动、侧栏显隐、外部更新、中文路径、提交、AI 生成提交说明和历史日志。对 HTTPS SVN 测试证书确认和 SVN 自身缓存，对文本冲突检查「完成合并」保存结果并清除 SVN 冲突状态。目录结构冲突可保留当前结构或标记已解决；常见的更新冲突支持采用传入的删除或编辑，其他结构变动由用户先调整实际文件再标记已解决。
 

@@ -44,10 +44,18 @@ pub(crate) fn url(locale: Locale) -> String {
 /// 返回语言 `locale` 的下载页地址：不由应用自己更新的安装从这里取得新版本。
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(crate) fn downloads(locale: Locale) -> &'static str {
+    if let Some(url) = configured_download_url() {
+        return url;
+    }
     match locale {
         Locale::ZhCn => "https://winc.si/zh-cn/downloads",
         Locale::EnUs => "https://winc.si/downloads",
     }
+}
+
+/// 构建指定了手动更新页时，从该页获取对应发行版的安装包。
+pub(crate) fn configured_download_url() -> Option<&'static str> {
+    option_env!("WINC_UPDATE_DOWNLOAD_URL").filter(|url| !url.is_empty())
 }
 
 /// 返回语言 `locale` 的、在浏览器中查看完整更新日志的页面地址。

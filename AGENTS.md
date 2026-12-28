@@ -11,10 +11,10 @@
 
 ## 2. 上游同步与发布边界
 
-- **远程配置**：`upstream` 指向 `https://github.com/DEEIX-AI/Winc.git`，`origin` 为个人 fork。同步上游前先核对 `extensions/winc-svn/README.md` 中的宿主补丁清单（P1–P8）。
+- **远程配置**：`upstream` 指向 `https://github.com/DEEIX-AI/Winc.git`，`origin` 为个人 fork。同步上游前先核对 `extensions/winc-svn/README.md` 中的宿主补丁清单（P1–P9）。
 - **禁止修改的上游文件**：不修改 `VERSION`、`LICENSE`、`NOTICE` 及官方 `.github/workflows/release*.yml`。
 - **文档边界**：根目录 `README.md` 与 `README.zh-CN.md` 仅保留顶部 1 行分支说明与链接；详细功能、构建和同步文档统一维护在 `extensions/winc-svn/README.md`。
-- **独立发布与更新关闭**：三端构建发布使用 `.github/workflows/svn-release.yml`（推送 `v*-svn*` 标签触发）。构建时**不要**设置 `WINC_UPDATE_CHANNELS` 或 `WINC_UPDATE_PUBLIC_KEY`，保持官方应用内自动更新关闭，防止上游官方包覆盖本分支。
+- **独立发布和更新**：三端使用 `.github/workflows/svn-release.yml` 发布 `v主.次.修订-svn.N` 标签。禁止从官方 `winc.si` 通道更新。只有个人 fork 的发布工作流配置了自己的 `WINC_UPDATE_PRIVATE_KEY` Secret，才为标签构建注入公钥和本仓库 GitHub Releases 通道。分支试构建和无密钥的标签构建默认关闭更新。私钥仅用于签名相关步骤，不得进入编译环境、日志或发布产物。
 
 ## 3. 打包与资源同步清单
 

@@ -1,5 +1,14 @@
 use super::*;
 
+#[test]
+fn four_part_host_versions_work_in_plugin_compatibility_ranges() {
+    assert_eq!(in_range("0.4.0.3", ">=0.4.0"), Some(true));
+    assert_eq!(in_range("0.4.0.4", ">=0.4.0.3,<0.4.1"), Some(true));
+    assert_eq!(in_range("0.4.0.3", ">=0.4.0.4"), Some(false));
+    assert_eq!(in_range("0.4.0.3", ">=0.4.0.03"), None);
+    assert!(!valid_version("0.4.0.3"));
+}
+
 mod discover;
 pub(crate) mod expect;
 mod flags;

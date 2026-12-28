@@ -5,7 +5,7 @@ target=${1:?缺少 Rust 目标平台}
 cd "$(dirname "$0")/../../.."
 source release/linux/target.sh
 version=$(node release/common/version.mjs)
-if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+if [[ ! $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
   echo "跳过非稳定版本 $version 的 Arch 打包"
   exit 0
 fi

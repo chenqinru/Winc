@@ -53,3 +53,15 @@ pub fn compare_versions(a: &str, b: &str) -> Ordering {
         }
     })
 }
+
+#[cfg(test)]
+#[test]
+fn numeric_build_revisions_increase_between_release_versions() {
+    let versions = [
+        "0.4.0", "0.4.0.3", "0.4.0.4", "0.4.0.10", "0.4.1", "0.4.1.1",
+    ];
+    for pair in versions.windows(2) {
+        assert_eq!(compare_versions(pair[0], pair[1]), Ordering::Less);
+    }
+    assert_eq!(compare_versions("0.4.0-svn.3", "0.4.0"), Ordering::Less);
+}

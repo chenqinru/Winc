@@ -16,7 +16,7 @@ use std::time::Duration;
 use ed25519_dalek::{Signature, VerifyingKey};
 use winc_i18n::t;
 
-use crate::web::{Failure, curl, fetch, wget};
+use crate::web::{Failure, curl_request, fetch, wget};
 use crate::winc::UpdateState;
 #[cfg(unix)]
 use appimage as platform;
@@ -144,6 +144,7 @@ pub fn start(
     let target = platform::locate();
     let delivery = match &target {
         Some(_) => Delivery::Install,
+        None if crate::release_notes::configured_download_url().is_some() => Delivery::Download,
         None if from_pacman() => Delivery::Pacman,
         None if cfg!(windows) && std::env::current_exe().is_ok_and(|exe| from_scoop(&exe)) => {
             Delivery::Scoop
@@ -444,11 +445,10 @@ pub fn signed_part<'a>(feed: &'a [u8], key: &VerifyingKey) -> Option<&'a [u8]> {
 /// 命令无法运行或下载失败时返回给用户看的原因。
 fn download(url: &str, path: &Path, length: u64, progress: &dyn Fn(u8)) -> Result<(), String> {
     let timeout = DOWNLOAD_TIMEOUT.to_string();
-    let mut curl = curl();
+    let mut curl = curl_request(&[], DOWNLOAD_TIMEOUT, None);
     let proxied = winc_editor::proxy::configured(&curl);
     let curl = curl
-        .args(["--fail", "--silent", "--show-error", "--location"])
-        .args(["--max-time", &timeout, "--output"])
+        .arg("--output")
         .arg(path)
         .arg(url)
         .stdin(Stdio::null())

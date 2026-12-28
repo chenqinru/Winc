@@ -2,6 +2,23 @@
 
 use super::*;
 
+#[test]
+fn servers_use_the_build_release_even_when_the_update_channel_moves() {
+    let base = "https://github.com/example/app/releases/download/v0.4.0-svn.3";
+    let channels = "stable=https://github.com/example/app/releases/latest/download";
+    let system = "Linux-x86_64";
+    let asset = format!("winc-server-{}-{system}", winc_version::VERSION);
+    assert_eq!(
+        server_url(Some(base), channels, system),
+        Some(format!("{base}/{asset}"))
+    );
+    assert_eq!(
+        server_url(Some(""), "stable=https://example.com/latest", system),
+        Some(format!("https://example.com/latest/{asset}"))
+    );
+    assert_eq!(server_url(None, "", system), None);
+}
+
 /// 安装位置或缓存中的程序要与清单相符才用：字节数和 SHA-256 都核对。
 #[test]
 fn a_program_is_used_only_when_it_matches_the_manifest() {

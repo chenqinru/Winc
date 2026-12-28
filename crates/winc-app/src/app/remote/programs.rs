@@ -227,8 +227,7 @@ fn fetch(
     let content = match download(listed, on_progress) {
         Ok(content) => content,
         Err(reason) => {
-            let channels = option_env!("WINC_UPDATE_CHANNELS").unwrap_or_default();
-            let url = server_url(channels, &listed.system);
+            let url = configured_server_url(&listed.system);
             if let Some(slot) = on_failure {
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(FailedDownload {
                     system: listed.system.clone(),
@@ -351,9 +350,8 @@ fn read(path: &Path, listed: &Listed) -> Option<Vec<u8>> {
 ///
 /// 这个构建没有更新通道、下载失败或内容不对时返回给用户看的原因。
 fn download(listed: &Listed, on_progress: Option<&Progress>) -> Result<Vec<u8>, String> {
-    let channels = option_env!("WINC_UPDATE_CHANNELS").unwrap_or_default();
     let url =
-        server_url(channels, &listed.system).ok_or_else(|| t!("workspace-remote-no-server"))?;
+        configured_server_url(&listed.system).ok_or_else(|| t!("workspace-remote-no-server"))?;
     let result = match on_progress {
         Some(on_progress) => {
             on_progress(0);
@@ -370,10 +368,20 @@ fn download(listed: &Listed, on_progress: Option<&Progress>) -> Result<Vec<u8>, 
     Ok(content)
 }
 
-/// 返回系统 `system` 的服务进程在更新通道中的地址：通道（`channels` 中的第一个，写法见
-/// `updates::feeds`）下的 `winc-server-<版本>-<系统>`。没有通道时返回 `None`。
-fn server_url(channels: &str, system: &str) -> Option<String> {
-    let (_, base) = channels.split_whitespace().next()?.split_once('=')?;
+fn configured_server_url(system: &str) -> Option<String> {
+    server_url(
+        option_env!("WINC_REMOTE_SERVERS_URL"),
+        option_env!("WINC_UPDATE_CHANNELS").unwrap_or_default(),
+        system,
+    )
+}
+
+/// 服务程序要与当前应用匹配，优先使用给定的发布地址，否则沿用第一个更新通道。
+fn server_url(release_base: Option<&str>, channels: &str, system: &str) -> Option<String> {
+    let base = match release_base.filter(|base| !base.is_empty()) {
+        Some(base) => base,
+        None => channels.split_whitespace().next()?.split_once('=')?.1,
+    };
     let base = base.trim_end_matches('/');
     let version = winc_version::VERSION;
     (!base.is_empty()).then(|| format!("{base}/{SERVER_PREFIX}{version}-{system}"))

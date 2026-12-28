@@ -2,7 +2,7 @@ name: SVN Fork Release
 
 # Standalone 3-platform release workflow for this SVN-enabled fork.
 # Kept separate from upstream `.github/workflows/release*.yml` so upstream syncs stay conflict-free.
-# Requires no signing secrets or update keys; in-app auto-updates remain disabled by default.
+# The optional fork signing key enables updates on tagged releases.
 on:
   push:
     tags:
@@ -41,16 +41,20 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       extra-arches: ${{ steps.matrix.outputs.extra_arches }}
+      build-version: ${{ steps.matrix.outputs.version }}
+      update-channels: ${{ steps.matrix.outputs.update_channels }}
+      update-public-key: ${{ steps.matrix.outputs.update_public_key }}
+      update-download-url: ${{ steps.matrix.outputs.update_download_url }}
+      remote-servers-url: ${{ steps.matrix.outputs.remote_servers_url }}
     steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
       - id: matrix
         env:
           INCLUDE_ARM64: ${{ inputs.include_arm64_linux_windows || false }}
-        run: |
-          if [[ "$INCLUDE_ARM64" == "true" ]]; then
-            echo 'extra_arches=["x64","arm64"]' >> "$GITHUB_OUTPUT"
-          else
-            echo 'extra_arches=["x64"]' >> "$GITHUB_OUTPUT"
-          fi
+          WINC_UPDATE_PRIVATE_KEY: ${{ github.ref_type == 'tag' && secrets.WINC_UPDATE_PRIVATE_KEY || '' }}
+        run: node extensions/winc-svn/scripts/release-updates.mjs prepare
 
   remote-servers:
     name: Remote servers (Linux & macOS)
@@ -126,7 +130,7 @@ jobs:
 
   macos:
     name: macOS (${{ matrix.arch }})
-    needs: [remote-servers, windows-servers]
+    needs: [prepare, remote-servers, windows-servers]
     if: >-
       github.ref_type == 'tag' || inputs.targets == ''
       || inputs.targets == 'all' || inputs.targets == 'macos'
@@ -139,6 +143,10 @@ jobs:
     env:
       CARGO_INCREMENTAL: 0
       SIGNING_MODE: adhoc
+      WINC_BUILD_VERSION: ${{ needs.prepare.outputs.build-version }}
+      WINC_UPDATE_CHANNELS: ${{ needs.prepare.outputs.update-channels }}
+      WINC_UPDATE_PUBLIC_KEY: ${{ needs.prepare.outputs.update-public-key }}
+      WINC_REMOTE_SERVERS_URL: ${{ needs.prepare.outputs.remote-servers-url }}
       ARCH: ${{ matrix.arch }}
       TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-apple-darwin' || 'x86_64-apple-darwin' }}
     defaults:
@@ -183,6 +191,11 @@ jobs:
           mkdir -p "$RUNNER_TEMP/release-assets"
           cp "target/$TARGET/release/bundle/dmg/"*.dmg "$RUNNER_TEMP/release-assets/"
           ls -lh "$RUNNER_TEMP/release-assets"
+      - name: Sign and verify macOS appcast
+        if: needs.prepare.outputs.update-channels != ''
+        env:
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
+        run: node extensions/winc-svn/scripts/release-updates.mjs sign "macos-$ARCH" "$RUNNER_TEMP/release-assets"
       - uses: actions/upload-artifact@v7
         with:
           name: svn-release-assets-macos-${{ matrix.arch }}
@@ -205,6 +218,11 @@ jobs:
         arch: ${{ fromJson(needs.prepare.outputs.extra-arches) }}
     env:
       CARGO_INCREMENTAL: 0
+      WINC_BUILD_VERSION: ${{ needs.prepare.outputs.build-version }}
+      WINC_UPDATE_CHANNELS: ${{ needs.prepare.outputs.update-channels }}
+      WINC_UPDATE_PUBLIC_KEY: ${{ needs.prepare.outputs.update-public-key }}
+      WINC_UPDATE_DOWNLOAD_URL: ${{ needs.prepare.outputs.update-download-url }}
+      WINC_REMOTE_SERVERS_URL: ${{ needs.prepare.outputs.remote-servers-url }}
       ARCH: ${{ matrix.arch }}
       TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-pc-windows-msvc' || 'x86_64-pc-windows-msvc' }}
     defaults:
@@ -279,6 +297,11 @@ jobs:
           cp "target/$TARGET/release/bundle/msi/"*.msi "$RUNNER_TEMP/release-assets/"
           cp "target/$TARGET/release/bundle/portable/"*-portable.zip "$RUNNER_TEMP/release-assets/"
           ls -lh "$RUNNER_TEMP/release-assets"
+      - name: Sign and verify Windows appcast
+        if: needs.prepare.outputs.update-channels != ''
+        env:
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
+        run: node extensions/winc-svn/scripts/release-updates.mjs sign "windows-$ARCH" "$RUNNER_TEMP/release-assets"
       - uses: actions/upload-artifact@v7
         with:
           name: svn-release-assets-windows-${{ matrix.arch }}
@@ -301,6 +324,11 @@ jobs:
         arch: ${{ fromJson(needs.prepare.outputs.extra-arches) }}
     env:
       CARGO_INCREMENTAL: 0
+      WINC_BUILD_VERSION: ${{ needs.prepare.outputs.build-version }}
+      WINC_UPDATE_CHANNELS: ${{ needs.prepare.outputs.update-channels }}
+      WINC_UPDATE_PUBLIC_KEY: ${{ needs.prepare.outputs.update-public-key }}
+      WINC_UPDATE_DOWNLOAD_URL: ${{ needs.prepare.outputs.update-download-url }}
+      WINC_REMOTE_SERVERS_URL: ${{ needs.prepare.outputs.remote-servers-url }}
       ARCH: ${{ matrix.arch }}
       TARGET: ${{ matrix.arch == 'arm64' && 'aarch64-unknown-linux-gnu' || 'x86_64-unknown-linux-gnu' }}
     defaults:
@@ -379,6 +407,11 @@ jobs:
             cp "${arch_pkgs[@]}" "$RUNNER_TEMP/release-assets/"
           fi
           ls -lh "$RUNNER_TEMP/release-assets"
+      - name: Sign and verify Linux appcast
+        if: needs.prepare.outputs.update-channels != ''
+        env:
+          WINC_UPDATE_PRIVATE_KEY: ${{ secrets.WINC_UPDATE_PRIVATE_KEY }}
+        run: node extensions/winc-svn/scripts/release-updates.mjs sign "linux-$ARCH" "$RUNNER_TEMP/release-assets"
       - uses: actions/upload-artifact@v7
         with:
           name: svn-release-assets-linux-${{ matrix.arch }}
@@ -389,7 +422,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [macos, windows, linux]
+    needs: [prepare, macos, windows, linux]
     if: github.ref_type == 'tag'
     runs-on: ubuntu-24.04
     permissions:
@@ -404,6 +437,18 @@ jobs:
           pattern: svn-release-assets-*
           path: release-assets
           merge-multiple: true
+      - name: Download matching remote servers
+        if: needs.prepare.outputs.update-channels != ''
+        uses: actions/download-artifact@v8
+        with:
+          pattern: svn-remote-servers*
+          merge-multiple: true
+          path: target/remote-server
+      - name: Stage remote servers for this release
+        if: needs.prepare.outputs.update-channels != ''
+        env:
+          WINC_BUILD_VERSION: ${{ needs.prepare.outputs.build-version }}
+        run: node release/common/servers.mjs stage --dir target/remote-server --out release-assets
       - name: Generate SHA256SUMS
         run: |
           cd release-assets
@@ -413,32 +458,43 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ github.ref_name }}
+          WINC_BUILD_VERSION: ${{ needs.prepare.outputs.build-version }}
+          WINC_UPDATE_CHANNELS: ${{ needs.prepare.outputs.update-channels }}
         run: |
-          base_version="$(cat VERSION | tr -d '[:space:]')"
+          if [[ -n "$WINC_UPDATE_CHANNELS" ]]; then
+            update_note="In-app updates from this fork are available on macOS, Windows (NSIS/MSI), and Linux (AppImage). Linux system packages and Windows portable builds use their normal update method."
+            mac_note="After the first installation, subsequent updates can be installed in the app."
+          else
+            update_note="In-app updates are disabled for this build. Download newer versions from this fork's Releases."
+            mac_note=""
+          fi
           notes_file="$RUNNER_TEMP/release-notes.md"
           cat > "$notes_file" <<EOF
-          Winc \`${base_version}\` with built-in Subversion (SVN) support (\`${TAG}\`).
+          Winc \`${WINC_BUILD_VERSION}\` with built-in Subversion (SVN) support (\`${TAG}\`).
 
           ### Notes
           - Requires local **Subversion 1.10+** (\`svn\` in \`PATH\` or configured in SVN plugin settings).
-          - In-app auto-updater is disabled in this fork so upstream official builds do not overwrite SVN support.
-          - **macOS (ad-hoc signed, not notarized)**: after dragging \`Winc.app\` to \`/Applications\`, run:
+          - ${update_note}
+          - **macOS (ad-hoc signed, not notarized)**: on first install, drag \`Winc.app\` to \`/Applications\` and run:
             \`\`\`sh
             xattr -dr com.apple.quarantine /Applications/Winc.app
             \`\`\`
+            ${mac_note}
 
           See [extensions/winc-svn/README.md](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/extensions/winc-svn/README.md) for full details.
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
+            if [[ -z "$WINC_UPDATE_CHANNELS" ]]; then
+              existing_feeds="$(gh release view "$TAG" --json assets --jq '.assets[].name | select(startswith("appcast-"))')"
+              if [[ -n "$existing_feeds" ]]; then
+                echo "::error::Restore the update signing key before replacing a release that already has signed feeds."
+                exit 1
+              fi
+            fi
             gh release upload "$TAG" release-assets/* --clobber
             gh release edit "$TAG" --notes-file "$notes_file"
           else
-            extra_args=()
-            if [[ "$TAG" == *-alpha* || "$TAG" == *-beta* || "$TAG" == *-rc* || "$TAG" == *-nightly* ]]; then
-              extra_args+=(--prerelease)
-            fi
-            gh release create "$TAG" release-assets/* \
+            gh release create "$TAG" release-assets/* --verify-tag \
               --title "Winc ${TAG}" \
-              --notes-file "$notes_file" \
-              "${extra_args[@]}"
+              --notes-file "$notes_file"
           fi

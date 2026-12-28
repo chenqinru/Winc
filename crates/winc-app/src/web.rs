@@ -269,7 +269,8 @@ pub(crate) fn fetch_compressed(url: &str, timeout: u64, limit: u64) -> Result<Ve
     request(url, &[], timeout, Some(limit), true, None)
 }
 
-fn curl_request(headers: &[&str], timeout: u64, limit: Option<u64>) -> Command {
+/// 构造跟随 HTTP 跳转的下载请求。
+pub(crate) fn curl_request(headers: &[&str], timeout: u64, limit: Option<u64>) -> Command {
     let mut curl = curl();
     curl.args([
         "--fail",

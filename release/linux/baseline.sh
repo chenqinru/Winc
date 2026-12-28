@@ -15,8 +15,8 @@ cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 rustup_home="${RUSTUP_HOME:-$HOME/.rustup}"
 # Only what the build reads is passed on; signing keys stay outside.
 passed=()
-for name in CARGO_INCREMENTAL RUSTUP_TOOLCHAIN TARGET WINC_UPDATE_CHANNELS WINC_UPDATE_PUBLIC_KEY \
-  WINC_REMOTE_SERVERS WINC_TELEMETRY_ENDPOINT; do
+for name in CARGO_INCREMENTAL RUSTUP_TOOLCHAIN TARGET WINC_BUILD_VERSION WINC_UPDATE_CHANNELS WINC_UPDATE_PUBLIC_KEY \
+  WINC_UPDATE_DOWNLOAD_URL WINC_REMOTE_SERVERS WINC_REMOTE_SERVERS_URL WINC_TELEMETRY_ENDPOINT; do
   [[ -n "${!name+set}" ]] && passed+=(--env "$name")
 done
 exec docker run --rm --user "$(id -u):$(id -g)" \
