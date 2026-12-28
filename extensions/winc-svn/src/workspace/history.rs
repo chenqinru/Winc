@@ -520,17 +520,10 @@ impl<W: Write + 'static> Workspace<W> {
             ),
         };
         let header_row = |children: Vec<Value>| json!({"type":"box","direction":"row","center":true,"gap":4,"children":children});
-        let search = json!({"type":"input","id":"log-filter","value":self.history.filter,
-            "placeholder":self.tr("Search · author:name · r123","搜索 · author:作者 · r123")});
-        let search = if split && path.is_some() {
-            // A bare input takes 200px in a row. Let it share the space with the path.
-            json!({"type":"box","children":[search]})
-        } else {
-            search
-        };
         let mut toolbar = vec![
             self.repository_select("log-repository", picked),
-            search,
+            json!({"type":"input","id":"log-filter","value":self.history.filter,
+                "placeholder":self.tr("Search · author:name · r123","搜索 · author:作者 · r123")}),
             self.refresh_or_cancel("log-refresh", self.tr("Refresh log", "刷新日志")),
             icon_button("log-move-view", label, icon, false),
         ];
@@ -1250,7 +1243,7 @@ mod tests {
         ] {
             app.chinese = chinese;
             app.history.target = target;
-            for (width, wide) in [(559.0, false), (560.0, true)] {
+            for (width, wide) in [(559.0, false), (560.0, true), (2200.0, true)] {
                 let nodes = app.history_nodes(
                     Page::Dock,
                     Size {
@@ -1260,17 +1253,17 @@ mod tests {
                 );
                 let rows = node(&nodes, "log-header")["children"].as_array().unwrap();
                 let toolbar = rows[0]["children"].as_array().unwrap();
+                assert_eq!(toolbar[1]["id"], "log-filter");
+                assert_eq!(toolbar[1]["type"], "input");
                 assert_eq!(toolbar[3]["id"], "log-move-view");
                 let filter = if wide {
                     assert_eq!(rows.len(), 1);
-                    assert_eq!(toolbar[1]["children"][0]["id"], "log-filter");
                     let panels = node(&nodes, "log-columns")["children"].as_array().unwrap();
                     assert!(panels.iter().all(|panel| panel["maxHeight"] == 260));
                     &toolbar[4..]
                 } else {
                     assert_eq!(rows.len(), 2);
                     assert_eq!(toolbar.len(), 4);
-                    assert_eq!(toolbar[1]["id"], "log-filter");
                     rows[1]["children"].as_array().unwrap()
                 };
                 assert_eq!(filter.len(), 2);
