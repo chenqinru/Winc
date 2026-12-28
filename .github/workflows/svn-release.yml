@@ -18,6 +18,11 @@ on:
         description: "Also build Linux arm64 and Windows arm64 (requires arm64 runners)"
         type: boolean
         default: false
+      macos_runner:
+        description: "Hosted runner for macOS jobs"
+        type: choice
+        options: [macos-15, macos-26, macos-15-intel]
+        default: macos-15
 
 permissions:
   contents: read
@@ -49,7 +54,7 @@ jobs:
 
   remote-servers:
     name: Remote servers (Linux & macOS)
-    runs-on: macos-26
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
@@ -74,7 +79,9 @@ jobs:
           darwin=target/remote-server/winc-server-Darwin
           file -b "$darwin-arm64" | grep -q 'Mach-O 64-bit executable arm64'
           file -b "$darwin-x86_64" | grep -q 'Mach-O 64-bit executable x86_64'
-          "$darwin-arm64" </dev/null
+          if [[ "$(uname -m)" == arm64 ]]; then
+            "$darwin-arm64" </dev/null
+          fi
       - uses: actions/upload-artifact@v7
         with:
           name: svn-remote-servers
@@ -123,7 +130,7 @@ jobs:
     if: >-
       github.ref_type == 'tag' || inputs.targets == ''
       || inputs.targets == 'all' || inputs.targets == 'macos'
-    runs-on: macos-26
+    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -164,7 +171,7 @@ jobs:
           plugin_dir="target/$TARGET/release/bundle/macos/winc.app/Contents/Resources/plugins/winc.svn"
           test -x "$plugin_dir/winc-svn"
           test -f "$plugin_dir/plugin.json"
-          if [[ "$ARCH" == "arm64" ]]; then
+          if [[ "$ARCH" == "arm64" && "$(uname -m)" == arm64 ]]; then
             "target/$TARGET/release/winc" plugin check "$plugin_dir"
           fi
       - name: Create DMG
