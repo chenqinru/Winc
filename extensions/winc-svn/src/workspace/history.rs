@@ -603,12 +603,12 @@ impl<W: Write + 'static> Workspace<W> {
             } else {
                 format!("Showing {shown} · ")
             };
-            list.push(
-                json!({"type":"text","id":"log-pagination","muted":true,"spans":[
+            list.push(json!({"type":"box","center":true,"children":[
+                {"type":"text","id":"log-pagination","muted":true,"spans":[
                     count,
                     {"text":self.tr("Load more","加载更多"),"link":"log-more"}
-                ]}),
-            );
+                ]}
+            ]}));
         }
 
         let detail = if selected.len() > 1 {
@@ -1350,13 +1350,16 @@ mod tests {
                 .contains("Select a revision")
         );
         assert!(stacked.iter().all(|node| node["id"] != "log-columns"));
-        let list = node(&stacked, "log-list")["children"].as_array().unwrap();
-        assert_eq!(
-            node(list, "log-pagination"),
-            &json!({"type":"text","id":"log-pagination","muted":true,"spans":[
-                "Showing 1 · ",
-                {"text":"Load more","link":"log-more"}
+        let pagination = |count, label| {
+            json!({"type":"box","center":true,"children":[
+                {"type":"text","id":"log-pagination","muted":true,"spans":[
+                    count, {"text":label,"link":"log-more"}
+                ]}
             ]})
+        };
+        assert_eq!(
+            node(&stacked, "log-list")["children"][1],
+            pagination("Showing 1 · ", "Load more")
         );
         let wide_size = Size {
             width: 560.0,
@@ -1384,6 +1387,10 @@ mod tests {
         let panels = columns["children"].as_array().unwrap();
         assert_eq!(panels[0]["maxHeight"], 250);
         assert_eq!(panels[1]["maxHeight"], 250);
+        assert_eq!(
+            panels[0]["children"][1],
+            pagination("Showing 1 · ", "Load more")
+        );
         // Both boxes share the available row width and keep independent scroll areas.
         let expanded = app.history_nodes(
             Page::Editor,
@@ -1473,10 +1480,7 @@ mod tests {
             .as_array()
             .unwrap();
         assert_eq!(list[0]["text"], "没有匹配的修订");
-        assert_eq!(
-            node(list, "log-pagination")["spans"],
-            json!(["已显示 0 条 · ", {"text":"加载更多","link":"log-more"}])
-        );
+        assert_eq!(list[1], pagination("已显示 0 条 · ", "加载更多"));
 
         app.history.streams[0].done = true;
         let finished = app.history_nodes(Page::Editor, wide_size);

@@ -3506,23 +3506,35 @@ fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
         "winc/pageOpened",
         json!({"page":"history","width":1500,"height":480}),
     );
+    let assert_pagination = |rendered: &Value, count| {
+        let list = page_node(rendered, "log-list")["children"]
+            .as_array()
+            .unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list[1],
+            json!({"type":"box","center":true,"children":[
+                {"type":"text","id":"log-pagination","muted":true,"spans":[
+                    count, {"text":"Load more","link":"log-more"}
+                ]}
+            ]})
+        );
+    };
     let first = plugin.settled("history");
-    let more = page_node(&first, "log-pagination");
-    assert_eq!(more["type"], "text");
-    assert_eq!(more["spans"][0], "Showing 40 · ");
-    assert_eq!(
-        more["spans"][1],
-        json!({"text":"Load more","link":"log-more"})
+    assert_pagination(&first, "Showing 40 · ");
+    plugin.notify(
+        "winc/pageResized",
+        json!({"page":"history","width":540,"height":480}),
     );
+    let stacked = plugin.settled("history");
+    assert!(find_node(&stacked["params"]["nodes"], "log-columns").is_none());
+    assert_pagination(&stacked, "Showing 40 · ");
     plugin.notify(
         "winc/input",
         json!({"page":"history","id":"log-filter","value":"r1"}),
     );
     let filtered = plugin.settled("history");
-    assert_eq!(
-        page_node(&filtered, "log-pagination")["spans"][0],
-        "Showing 0 · "
-    );
+    assert_pagination(&filtered, "Showing 0 · ");
     plugin.click("history", "log-more");
     let last = plugin.settled("history");
     let rows = page_node(&last, "log-entries")["items"].as_array().unwrap();
