@@ -78,7 +78,7 @@
       },
       {
         "id": "history-tab",
-        "title": "%history%",
+        "title": "%historyTab%",
         "icon": "winc:history"
       }
     ],

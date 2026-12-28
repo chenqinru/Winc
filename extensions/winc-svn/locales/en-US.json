@@ -15,6 +15,7 @@
   "checkout": "Check Out SVN Working Copy",
   "addRepo": "Add SVN working copy",
   "history": "SVN Log",
+  "historyTab": "SVN Log (Tab)",
   "fileHistory": "SVN File History",
   "clearPathFilter": "Clear path filter",
   "blame": "Toggle SVN Blame",
