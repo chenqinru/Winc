@@ -29,24 +29,31 @@
         "key": "alwaysVisible",
         "type": "boolean",
         "title": "%alwaysVisible%",
+        "description": "%alwaysVisibleDescription%",
         "default": false
       },
       {
         "key": "inlineBlame",
         "type": "boolean",
         "title": "%inlineBlame%",
+        "description": "%inlineBlameDescription%",
         "default": true
       },
       {
         "key": "svnPath",
         "type": "string",
         "title": "%svnPath%",
+        "description": "%svnPathDescription%",
+        "placeholder": "%svnPathPlaceholder%",
         "default": ""
       },
       {
         "key": "ignoredRepositories",
         "type": "string",
         "title": "%ignoredRepositories%",
+        "description": "%ignoredRepositoriesDescription%",
+        "placeholder": "%ignoredRepositoriesPlaceholder%",
+        "multiline": true,
         "default": ""
       }
     ],
