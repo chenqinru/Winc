@@ -521,9 +521,14 @@ impl<W: Write + 'static> Workspace<W> {
             ]}),
         ];
         if let Some(path) = path {
+            let display_path = match picked.and_then(|root| path.strip_prefix(root).ok()) {
+                Some(relative) if relative.as_os_str().is_empty() => Path::new("."),
+                Some(relative) => relative,
+                None => path,
+            };
             header.push(json!({"type":"box","direction":"row","center":true,"gap":4,"children":[
-                icon_button("log-clear-path",self.tr("Back to all repositories","返回全部仓库"),"winc:clean",false),
-                {"type":"text","text":path.display().to_string(),"muted":true}
+                icon_button("log-clear-path",ui::localized_text(self.chinese, "clearPathFilter"),"winc:close",false),
+                {"type":"text","text":display_path.display().to_string(),"muted":true}
             ]}));
         }
         if self.history.auth_required {
@@ -756,7 +761,15 @@ impl<W: Write + 'static> Workspace<W> {
             "log-more" => return self.more_history(auth::PromptMode::Interactive),
             "log-export-zip" => return self.export_selected_revisions(),
             "log-refresh" => return self.load_history(self.history.target.clone()),
-            "log-clear-path" => return self.load_history(Target::All),
+            "log-clear-path" => {
+                let target = self
+                    .history
+                    .target
+                    .path()
+                    .and_then(|path| self.owner(path))
+                    .map_or(Target::All, |root| Target::Repository(root.to_path_buf()));
+                return self.load_history(target);
+            }
             "log-path-layout" => {
                 self.preferences
                     .toggle_log_directory_tree()
@@ -1177,6 +1190,52 @@ mod tests {
 
     fn node<'a>(nodes: &'a [Value], id: &str) -> &'a Value {
         nodes.iter().find(|node| node["id"] == id).unwrap()
+    }
+
+    #[test]
+    fn log_path_filter_uses_the_working_copy_and_falls_back_for_unmanaged_paths() {
+        let (_, input) = std::sync::mpsc::channel();
+        let mut app = Workspace::new(Client::new(Vec::new(), input));
+        let root = PathBuf::from("/workspace/copy");
+        let relative = Path::new("docs").join("release-notes-local.md");
+        let outside = PathBuf::from("/other/file.txt");
+        app.repositories.insert(root.clone(), Repository::default());
+
+        for (target, expected, chinese, label) in [
+            (
+                Target::Path(root.join(&relative)),
+                relative,
+                false,
+                "Clear path filter",
+            ),
+            (
+                Target::Path(root.clone()),
+                PathBuf::from("."),
+                true,
+                "清除路径筛选",
+            ),
+            (
+                Target::Revision(outside.clone(), 12),
+                outside,
+                false,
+                "Clear path filter",
+            ),
+        ] {
+            app.chinese = chinese;
+            app.history.target = target;
+            let nodes = app.history_nodes(Page::Dock, Size::default());
+            let row = &node(&nodes, "log-header")["children"][1]["children"];
+            assert_eq!(row[0]["id"], "log-clear-path");
+            assert_eq!(row[0]["icon"], "winc:close");
+            assert_eq!(row[0]["text"], label);
+            assert_eq!(row[0]["tooltip"], label);
+            assert_eq!(row[1]["text"], expected.display().to_string());
+        }
+
+        app.repositories.clear();
+        app.history_action(&json!({}), "log-clear-path").unwrap();
+        assert!(matches!(app.history.target, Target::All));
+        app.shutdown();
     }
 
     #[test]

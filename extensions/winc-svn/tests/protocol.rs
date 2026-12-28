@@ -2112,6 +2112,14 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
     );
     let log = plugin.settled("history");
     assert_eq!(log["params"]["width"], "full");
+    assert_eq!(page_node(&log, "log-repository")["value"], 1);
+    let filter = page_node(&log, "log-clear-path");
+    assert_eq!(filter["icon"], "winc:close");
+    assert_eq!(filter["tooltip"], "Clear path filter");
+    assert_eq!(
+        page_node(&log, "log-header")["children"][1]["children"][1]["text"],
+        "."
+    );
     let columns = page_node(&log, "log-columns");
     assert_eq!(columns["children"][0]["maxHeight"], 224);
     let entries = page_node(&log, "log-entries");
@@ -2139,9 +2147,13 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
     assert!(find_node(&stacked["params"]["nodes"], "log-columns").is_none());
     assert_eq!(page_node(&stacked, "log-entries")["selected"], "rev:0");
     plugin.click("history", "log-clear-path");
-    let all = plugin.settled("history");
-    assert!(find_node(&all["params"]["nodes"], "log-clear-path").is_none());
-    assert_eq!(page_node(&all, "log-repository")["value"], 0);
+    let left_log = plugin.settled("history");
+    assert!(find_node(&left_log["params"]["nodes"], "log-clear-path").is_none());
+    assert_eq!(page_node(&left_log, "log-repository")["value"], 1);
+    assert_eq!(
+        page_node(&left_log, "log-entries")["items"],
+        entries["items"]
+    );
     plugin.click("history", "log-path-layout");
     let tree = plugin.settled("history");
     assert_eq!(page_node(&tree, "log-path-layout")["icon"], "winc:list");
@@ -4766,6 +4778,10 @@ fn history_moves_between_dock_and_editor_without_reloading_its_selection() {
     plugin.answer(&open, json!({"ran":true}));
     let file = plugin.settled("history-tab");
     assert!(find_node(&file["params"]["nodes"], "log-clear-path").is_some());
+    assert_eq!(
+        page_node(&file, "log-header")["children"][1]["children"][1]["text"],
+        "file.txt"
+    );
 
     let plain = temp.path().join("plain");
     fs::create_dir(&plain).unwrap();

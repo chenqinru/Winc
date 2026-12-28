@@ -11,7 +11,7 @@
 
 ## 2. 上游同步与发布边界
 
-- **远程配置**：`upstream` 指向 `https://github.com/DEEIX-AI/Winc.git`，`origin` 为个人 fork。同步上游前先核对 `extensions/winc-svn/README.md` 中的宿主补丁清单（P1–P6）。
+- **远程配置**：`upstream` 指向 `https://github.com/DEEIX-AI/Winc.git`，`origin` 为个人 fork。同步上游前先核对 `extensions/winc-svn/README.md` 中的宿主补丁清单（P1–P8）。
 - **禁止修改的上游文件**：不修改 `VERSION`、`LICENSE`、`NOTICE` 及官方 `.github/workflows/release*.yml`。
 - **文档边界**：根目录 `README.md` 与 `README.zh-CN.md` 仅保留顶部 1 行分支说明与链接；详细功能、构建和同步文档统一维护在 `extensions/winc-svn/README.md`。
 - **独立发布与更新关闭**：三端构建发布使用 `.github/workflows/svn-release.yml`（推送 `v*-svn*` 标签触发）。构建时**不要**设置 `WINC_UPDATE_CHANNELS` 或 `WINC_UPDATE_PUBLIC_KEY`，保持官方应用内自动更新关闭，防止上游官方包覆盖本分支。
@@ -42,3 +42,9 @@ git diff origin/dev -- Cargo.toml Cargo.lock
 ```
 
 涉及插件清单、图标或打包脚本改动时，还需打包并用 `winc plugin check <打包后的 winc.svn 目录>` 确认 `0 errors, 0 warnings`。
+
+## 6. 本地开发与预览实例约定
+
+- **单实例预览，禁止多开**：本地开发或验收启动 Winc 预览包（`target/` 下的构建产物）时，**始终只保留 1 个预览实例**，不要反复通过 `--new-instance` 启动多个 App 窗口。
+- **更新前替换重启（不碰正式版）**：代码改动后需要预览新效果时，先精准结束此前从本仓库 `target/` 启动的旧预览进程（注意**不要**关闭用户日常运行的 `/Applications/Winc.app`），再原地覆盖构建并重新拉起这唯一一个预览实例。
+- **仅改插件时的轻量更新**：如果只改动了 `extensions/winc-svn/` 且宿主无变化，优先只重新构建并覆盖当前预览包内的 `winc.svn` 目录后重启该预览实例（或在应用内重载插件），无需反复打包和启动新的 App 实例；临时预览工作区也尽量复用同一目录，结束后及时清理。

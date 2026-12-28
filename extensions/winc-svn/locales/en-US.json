@@ -10,6 +10,7 @@
   "addRepo": "Add SVN working copy",
   "history": "SVN Log",
   "fileHistory": "SVN File History",
+  "clearPathFilter": "Clear path filter",
   "blame": "Toggle SVN Blame",
   "merge": "Resolve SVN Conflict",
   "treeConflict": "Resolve SVN Tree Conflict",
