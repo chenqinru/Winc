@@ -480,13 +480,21 @@ impl<W: Write + 'static> Workspace<W> {
                 .documents
                 .values()
                 .any(|doc| doc.modified && doc.path.starts_with(&root));
-        if modified
-            && !self.confirmed(self.tr(
-                "Local changes exist. Switch the working copy anyway?",
-                "存在本地改动，确认切换工作副本？",
-            ))?
-        {
-            return Ok(());
+        if modified {
+            let text = |key| ui::localized_text(self.chinese, key);
+            let detail = format!(
+                "{}\n{url}\n\n{}",
+                root.display(),
+                text("confirmSwitchImpact")
+            );
+            if !self.confirmed(
+                text("confirmSwitchDirty"),
+                &detail,
+                text("confirmSwitch"),
+                false,
+            )? {
+                return Ok(());
+            }
         }
         let command = args(
             &["switch", "--accept", "postpone"],

@@ -181,7 +181,8 @@ impl<W: Write + 'static> Workspace<W> {
                 "placeholder":placeholder},
             {"type":"box","direction":"row","gap":4,"children":[
                 {"type":"button","id":"commit","text":format!("{} ({})", self.tr("Commit", "提交"), self.selected.len()),
-                    "primary":true,"icon":"winc:git-commit","disabled":self.selected.is_empty() || self.job.is_some()},
+                    "primary":true,"icon":"winc:git-commit",
+                    "disabled":self.selected.is_empty() || self.job.is_some() || self.generation.is_some()},
                 generate,
                 icon_button("messages", self.tr("Recent commit messages", "历史提交说明"), "winc:clock",
                     self.preferences.messages.is_empty() || self.job.is_some())

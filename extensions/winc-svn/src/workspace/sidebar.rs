@@ -1069,23 +1069,40 @@ impl<W: Write + 'static> Workspace<W> {
         }
     }
 
-    pub(super) fn confirmed(&mut self, title: &str) -> Result<bool, String> {
-        Ok(self.client.pick(
-            title,
-            [self.tr("Cancel", "取消"), self.tr("Continue", "继续")],
-        )? == Some(1))
+    pub(super) fn confirmed(
+        &mut self,
+        title: &str,
+        detail: &str,
+        confirm_label: &str,
+        destructive: bool,
+    ) -> Result<bool, String> {
+        if self.show_confirm {
+            return self.client.call("winc/showConfirm", json!({
+                "title":title,"detail":detail,"confirm":confirm_label,"destructive":destructive
+            })).map(|reply| reply["confirmed"] == true);
+        }
+        self.client
+            .call(
+                "winc/showPick",
+                json!({
+                    "title":title,"items":[
+                        {"label":self.tr("Cancel", "取消")},
+                        {"label":confirm_label,"detail":detail}
+                    ]
+                }),
+            )
+            .map(|reply| reply["index"].as_u64() == Some(1))
     }
 
     fn revert_all(&mut self, root: PathBuf) -> Result<(), String> {
-        let title = format!(
-            "{} · {}",
-            self.tr(
-                "Discard all local changes in this working copy?",
-                "确认还原此工作副本的全部本地改动？"
-            ),
-            root.display()
-        );
-        if !self.confirmed(&title)? {
+        let text = |key| ui::localized_text(self.chinese, key);
+        let detail = format!("{}\n\n{}", root.display(), text("confirmDiscardChanges"));
+        if !self.confirmed(
+            text("confirmRevertRepository"),
+            &detail,
+            text("confirmRevert"),
+            true,
+        )? {
             return Ok(());
         }
         let command = args(&["revert", "-R"], [svn::target(&root)]);
@@ -1110,16 +1127,20 @@ impl<W: Write + 'static> Workspace<W> {
         } else if action == "revert-group"
             && matches!(group, Group::Modified | Group::Changelist(_))
         {
-            let title = format!(
-                "{} · {} ({})",
-                self.tr(
-                    "Discard all changes in this group?",
-                    "确认还原此分组的全部改动？"
-                ),
+            let text = |key| ui::localized_text(self.chinese, key);
+            let detail = format!(
+                "{}\n{} ({})\n\n{}",
+                root.display(),
                 group.title(self),
-                targets.len()
+                targets.len(),
+                text("confirmDiscardChanges"),
             );
-            if !self.confirmed(&title)? {
+            if !self.confirmed(
+                text("confirmRevertGroup"),
+                &detail,
+                text("confirmRevert"),
+                true,
+            )? {
                 return Ok(());
             }
             (
@@ -1328,16 +1349,22 @@ impl<W: Write + 'static> Workspace<W> {
                         .tr("Choose a file or subdirectory", "请选择文件或子目录")
                         .into());
                 }
-                let title = format!(
-                    "{} · {}",
-                    if action == "delete" {
-                        self.tr("Schedule deletion", "标记删除")
-                    } else {
-                        self.tr("Revert working changes", "还原本地改动")
-                    },
-                    path.display()
-                );
-                if !self.confirmed(&title)? {
+                let text = |key| ui::localized_text(self.chinese, key);
+                let (title, action_label, impact) = if action == "delete" {
+                    (
+                        text("confirmDeleteItem"),
+                        text("confirmDelete"),
+                        text("confirmDeleteImpact"),
+                    )
+                } else {
+                    (
+                        text("confirmRevertItem"),
+                        text("confirmRevert"),
+                        text("confirmDiscardChanges"),
+                    )
+                };
+                let detail = format!("{}\n\n{impact}", path.display());
+                if !self.confirmed(title, &detail, action_label, true)? {
                     return Ok(());
                 }
                 args(&[action], operands)

@@ -85,12 +85,14 @@ impl<W: Write + 'static> Workspace<W> {
                     return Err(self.tr("Apply the incoming tree change in the working copy, then choose Mark resolved.",
                         "请先在工作副本中应用远端目录结构，再选择「标记已解决」。").into());
                 }
-                let title = format!(
-                    "{} · {}",
-                    self.tr("Discard local tree changes", "放弃本地目录结构改动"),
-                    path.display()
-                );
-                if !self.confirmed(&title)? {
+                let text = |key| ui::localized_text(self.chinese, key);
+                let detail = format!("{}\n\n{}", path.display(), text("confirmTreeImpact"));
+                if !self.confirmed(
+                    text("confirmRevertTree"),
+                    &detail,
+                    text("confirmRevert"),
+                    true,
+                )? {
                     return Ok(());
                 }
                 self.run(
@@ -121,13 +123,22 @@ impl<W: Write + 'static> Workspace<W> {
                 2 => "theirs-full",
                 _ => "working",
             };
-            if side != 3
-                && !self.confirmed(self.tr(
-                    "Replace the working file with the selected version",
-                    "用选中的版本替换工作文件",
-                ))?
-            {
-                return Ok(());
+            if side != 3 {
+                let text = |key| ui::localized_text(self.chinese, key);
+                let impact = if side == 1 {
+                    text("confirmReplaceLocal")
+                } else {
+                    text("confirmReplaceIncoming")
+                };
+                let detail = format!("{}\n\n{impact}", path.display());
+                if !self.confirmed(
+                    text("confirmReplaceFile"),
+                    &detail,
+                    text("confirmReplace"),
+                    true,
+                )? {
+                    return Ok(());
+                }
             }
             self.run(
                 Some(&root),

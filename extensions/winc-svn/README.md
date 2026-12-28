@@ -75,6 +75,7 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 | P5 树控件与快捷交互 | 协议节点、树行布局、快速键入查找与高亮、`winc/submit` 提交快捷键、鼠标与键盘事件、原生菜单、插件页局部重绘的命中区保护、`winc/saveFile` 另存为弹窗、`winc/showInput` 可选 `label`、AI 提交说明协议 |
 | P6 应用打包 | macOS 应用包、Windows 便携包和两个安装器（NSIS / WiX）、Linux 发布工作流及安装包 |
 | P7 编辑器版本标记 | `winc/setLineMarks` 可选 `baseline: {text, title}`，按文档和插件保存。字段缺省时保留原基准，`null` 清空。宿主通过 `capabilities.limits.lineBaselineBytes` 公布支持和上限，并在 `app/git/changes.rs` 用基准计算原生改动浮窗和概览标尺。仅传 `marks` 继续显示原有色条。已有插件行标记或当前行有插件行尾文字时，`app/git/blame.rs` 隐藏 Git 行尾追溯。 |
+| P8 通用确认框 | `winc/showConfirm` 复用宿主提示框，支持多行 `detail`、自定义 `confirm` 按钮和 `destructive` 样式。回复为 `{confirmed: boolean}`。与现有插件询问共用交互授权和占用检查，取消请求或插件结束时关闭对应确认框。SVN 通过 `capabilities.requests` 检测支持，旧宿主回退到 `winc/showPick`。 |
 
 上线前建议在各系统打开含两个 SVN 工作副本和一个 Git 仓库的工作区，检查内置启动、侧栏显隐、外部更新、中文路径、提交、AI 生成提交说明和历史日志。对 HTTPS SVN 测试证书确认和 SVN 自身缓存，对文本冲突检查「完成合并」保存结果并清除 SVN 冲突状态。目录结构冲突可保留当前结构或标记已解决；常见的更新冲突支持采用传入的删除或编辑，其他结构变动由用户先调整实际文件再标记已解决。
 

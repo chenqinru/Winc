@@ -726,6 +726,9 @@ impl App {
             UserEvent::FontSamplesRead => self.request_redraw(),
             UserEvent::Picked(kind, path) => self.on_picked(kind, path),
             UserEvent::PluginFiles(ask, result) => self.plugin_files_picked(&ask, result),
+            UserEvent::PluginConfirm(plugin, generation, token, confirmed) => {
+                self.code_confirm_finished(&plugin, generation, token, confirmed);
+            }
             UserEvent::ProjectIconSaved(result) => self.project_icon_saved(result),
             UserEvent::BrowserOpened(result, dirty) => self.browser_opened(result, dirty),
             UserEvent::TerminalLinkResolved(path, is_dir) => {

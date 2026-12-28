@@ -61,6 +61,7 @@ use super::pages::{PageEvent, PageNode, PageState, PageTree};
 use super::*;
 
 pub(crate) use annotations::{Note, NoteKey, NoteMenu, ShownNote, ShownNotes};
+pub(in crate::app) use asks::PendingConfirm;
 pub(crate) use asks::{FilesAsk, PluginPick, SaveFileAsk};
 pub(super) use editor::point;
 pub(crate) use marks::FileMark;

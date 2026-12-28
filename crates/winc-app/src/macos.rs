@@ -34,8 +34,8 @@ pub use command_menus::{
     CommandItem, CommandMenu, CommandMenuKind, on_command_menus, set_command_menus,
 };
 pub use dialogs::{
-    AlertButton, MOD_COMMAND, MenuIcon, MenuItem, MenuPlace, Panel, alert, key_equivalent,
-    option_pressed, popup_menu, show_panel, show_panel_many,
+    AlertButton, AlertSheet, MOD_COMMAND, MenuIcon, MenuItem, MenuPlace, Panel, alert,
+    key_equivalent, option_pressed, popup_menu, show_panel, show_panel_many,
 };
 pub use display_link::DisplayLink;
 #[cfg_attr(test, allow(unused_imports))]

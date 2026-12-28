@@ -2343,6 +2343,77 @@ fn confirm(plugin: &mut Plugin) {
 }
 
 #[test]
+fn revert_confirmation_uses_the_dialog_or_the_legacy_picker() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let relative = std::path::PathBuf::from(
+        "nested-folder-name-long-enough-to-exercise-the-confirmation-title",
+    )
+    .join("working-file-with-a-name-that-should-stay-in-the-details.txt");
+    let file = copy.join(&relative);
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    fs::write(&file, "pristine\n").unwrap();
+    svn(
+        &copy,
+        "svn",
+        &["add", "--parents", relative.to_str().unwrap()],
+    );
+    svn(&copy, "svn", &["commit", "-m", "fixture"]);
+
+    for modern in [true, false] {
+        fs::write(&file, "local edit\n").unwrap();
+        let state = temp.path().join(if modern { "modern" } else { "legacy" });
+        let capabilities = if modern {
+            json!({"requests":["winc/showConfirm"]})
+        } else {
+            json!({"requests":["winc/showPick"]})
+        };
+        let mut plugin = Plugin::start_with_capabilities(&copy, &state, "en-US", capabilities);
+        plugin.open_changes();
+        let revert = json!({"action":"revert","context":{"target":"file","path":file}});
+        for confirmed in [false, true] {
+            plugin.notify("winc/action", revert.clone());
+            let request = plugin.until(|frame| {
+                matches!(
+                    frame["method"].as_str(),
+                    Some("winc/showConfirm" | "winc/showPick")
+                )
+            });
+            assert_eq!(fs::read_to_string(&file).unwrap(), "local edit\n");
+            let params = &request["params"];
+            assert_eq!(params["title"], "Revert local changes?");
+            if modern {
+                assert_eq!(request["method"], "winc/showConfirm");
+                assert_eq!(params["confirm"], "Revert");
+                assert_eq!(params["destructive"], true);
+                let detail = params["detail"].as_str().unwrap();
+                assert!(detail.contains(relative.to_str().unwrap()), "{detail}");
+                assert!(detail.contains("\n\nLocal changes"), "{detail}");
+                plugin.answer(&request, json!({"confirmed":confirmed}));
+            } else {
+                assert_eq!(request["method"], "winc/showPick");
+                assert_eq!(params["items"][0]["label"], "Cancel");
+                assert_eq!(params["items"][1]["label"], "Revert");
+                assert!(
+                    params["items"][1]["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains(relative.to_str().unwrap())
+                );
+                plugin.answer(&request, json!({"index":usize::from(confirmed)}));
+            }
+        }
+        plugin.next("winc/notify");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "pristine\n");
+        plugin.finish();
+    }
+}
+
+#[test]
 fn commit_auto_adds_only_checked_items_and_rejects_a_new_conflict() {
     if !available() {
         return;
@@ -3457,13 +3528,25 @@ fn ai_commit_message_uses_selected_context_and_discards_stale_replies() {
     for file in new.iter().filter(|file| file["text"] != "skipped.txt") {
         plugin.checked(file, true);
     }
-    plugin.until(|frame| {
+    let selected = plugin.until(|frame| {
         find_node(&frame["params"]["nodes"], "commit")
             .is_some_and(|item| item["text"] == "Commit (8)")
     });
+    assert_eq!(page_node(&selected, "commit")["disabled"], false);
 
     const GENERATE: &str = "winc/generateCommitMessage";
+    let old_draft = "docs: previous draft";
+    plugin.notify(
+        "winc/input",
+        json!({"page":"changes","id":"message","value":old_draft}),
+    );
     plugin.click("changes", "generate-message");
+    let collecting = plugin.until(|frame| {
+        find_node(&frame["params"]["nodes"], "cancel-job").is_some()
+            && find_node(&frame["params"]["nodes"], "generate-message")
+                .is_some_and(|button| button["icon"] == "winc:stop")
+    });
+    assert_eq!(page_node(&collecting, "commit")["disabled"], true);
     let request = plugin.next(GENERATE);
     let params = &request["params"];
     assert_eq!(params["branch"], "trunk");
@@ -3483,13 +3566,37 @@ fn ai_commit_message_uses_selected_context_and_discards_stale_replies() {
     assert_eq!(stop["icon"], "winc:stop");
     assert_eq!(stop["tooltip"], "Stop generating commit message");
     assert_eq!(stop["disabled"], false);
+    assert_eq!(page_node(&waiting, "commit")["disabled"], true);
+    let blocked = |plugin: &Plugin| {
+        let frame = plugin.until(|frame| {
+            assert!(
+                !matches!(
+                    frame["method"].as_str(),
+                    Some("winc/showConfirm" | "winc/showPick" | "$/cancelRequest")
+                ),
+                "commit altered the active generation: {frame}"
+            );
+            frame["method"] == "winc/notify"
+        });
+        assert_eq!(
+            frame["params"],
+            json!({
+                "message":"AI is generating the commit message. Wait for it to finish or stop generation before committing.",
+                "level":"error"
+            })
+        );
+    };
+    plugin.notify(
+        "winc/submit",
+        json!({"page":"changes","id":"message","value":old_draft}),
+    );
+    blocked(&plugin);
     let generated = "docs: describe the selected changes\n\nExplain the context";
     plugin.answer(&request, json!({"message":generated}));
     assert_eq!(plugin.next("winc/setInput")["params"]["value"], generated);
-    assert_eq!(
-        page_node(&plugin.settled("changes"), "message")["value"],
-        generated
-    );
+    let completed = plugin.settled("changes");
+    assert_eq!(page_node(&completed, "message")["value"], generated);
+    assert_eq!(page_node(&completed, "commit")["disabled"], false);
 
     // svn diff is local, so a missing remote repository degrades only the log context.
     fs::rename(temp.path().join("repo"), temp.path().join("unavailable")).unwrap();
@@ -3507,6 +3614,11 @@ fn ai_commit_message_uses_selected_context_and_discards_stale_replies() {
         plugin.next("$/cancelRequest")["params"]["id"],
         request["id"]
     );
+    let stopped = plugin.until(|frame| {
+        find_node(&frame["params"]["nodes"], "generate-message")
+            .is_some_and(|button| button["icon"] == "winc:generate")
+    });
+    assert_eq!(page_node(&stopped, "commit")["disabled"], false);
     plugin.answer(&request, json!({"message":"cancelled answer"}));
 
     let check_draft = |plugin: &mut Plugin, draft: &str| {
@@ -3534,17 +3646,17 @@ fn ai_commit_message_uses_selected_context_and_discards_stale_replies() {
     plugin.click("changes", "generate-message");
     let request = plugin.next(GENERATE);
     plugin.click("changes", "commit");
+    blocked(&plugin);
+    plugin.click("changes", "generate-message");
     assert_eq!(
         plugin.next("$/cancelRequest")["params"]["id"],
         request["id"]
     );
-    let confirm = plugin.next("winc/showPick");
-    plugin.answer(&confirm, json!({"index":0}));
     plugin.answer(
         &request,
-        json!({"message":"answer after starting a commit"}),
+        json!({"message":"answer after stopping generation"}),
     );
-    check_draft(&mut plugin, "commit was cancelled");
+    check_draft(&mut plugin, "commit was blocked");
 
     plugin.click("changes", "generate-message");
     let request = plugin.next(GENERATE);

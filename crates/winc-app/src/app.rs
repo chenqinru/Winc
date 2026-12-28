@@ -180,6 +180,8 @@ pub enum UserEvent {
         Box<crate::app::plugins::code::FilesAsk>,
         Result<Vec<PathBuf>, Option<String>>,
     ),
+    /// 插件确认框结束：插件、启动序号、请求序号和是否确认。
+    PluginConfirm(String, u64, u64, bool),
     /// 后台启动浏览器的结果以及打开网页时是否有未保存的修改。
     BrowserOpened(std::io::Result<()>, bool),
     /// 后台检查远端终端链接是否为目录的结果。

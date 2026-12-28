@@ -80,6 +80,7 @@ pub struct Workspace<W> {
     message: String,
     generation: Option<generate::Generation>,
     always_visible: bool,
+    show_confirm: bool,
     chinese: bool,
     history: history::History,
     history_view: Option<history::View>,
@@ -153,6 +154,7 @@ impl<W: Write + 'static> Workspace<W> {
             message: String::new(),
             generation: None,
             always_visible: false,
+            show_confirm: false,
             chinese: false,
             history: history::History::default(),
             history_view: None,
@@ -279,6 +281,12 @@ impl<W: Write + 'static> Workspace<W> {
         self.auth_required = false;
         let result = match event["method"].as_str().unwrap_or("") {
             "winc/initialize" => {
+                self.show_confirm =
+                    p["capabilities"]["requests"]
+                        .as_array()
+                        .is_some_and(|requests| {
+                            requests.iter().any(|method| method == "winc/showConfirm")
+                        });
                 self.line_baseline_limit = p["capabilities"]["limits"]["lineBaselineBytes"]
                     .as_u64()
                     .and_then(|n| usize::try_from(n).ok())

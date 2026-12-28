@@ -165,6 +165,7 @@ const REQUESTS: &[(&str, RequestHandler)] = &[
     ("winc/rejectChanges", super::buffers::reject_changes),
     ("winc/showPick", asks::show_pick),
     ("winc/showInput", asks::show_input),
+    ("winc/showConfirm", asks::show_confirm),
     ("winc/chooseFile", asks::choose_file),
     ("winc/saveFile", asks::save_file),
     ("winc/showDiff", diffs::show_diff),

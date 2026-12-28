@@ -2,6 +2,7 @@
 
 common-button-mnemonic = { $title }({ $key })
 common-cancel = 取消
+common-confirm = 确认
 common-dont-ask = 不再询问
 common-open = 打开
 common-save = 保存

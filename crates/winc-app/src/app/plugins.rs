@@ -61,6 +61,8 @@ pub(crate) struct PluginRuntime {
     pub(crate) command_runs: save_commands::SaveCommands,
     /// 插件机密设置是否已保存的缓存。
     pub(crate) secrets: secrets::SecretCache,
+    /// 当前窗口的插件确认框请求。
+    confirmation: Option<code::PendingConfirm>,
 }
 pub(crate) mod requires;
 pub(crate) mod running;

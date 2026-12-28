@@ -867,14 +867,18 @@ impl<W: Write + 'static> Workspace<W> {
                     )
                     .to_owned()
                 })?;
-                let title = format!(
-                    "{} · r{revision}",
-                    self.tr(
-                        "Overwrite working file with revision",
-                        "用历史修订覆盖工作文件"
-                    )
+                let text = |key| ui::localized_text(self.chinese, key);
+                let detail = format!(
+                    "{}\n\n{} r{revision}",
+                    local.display(),
+                    text("confirmRestoreImpact")
                 );
-                if !self.confirmed(&title)? {
+                if !self.confirmed(
+                    text("confirmRestoreRevision"),
+                    &detail,
+                    text("confirmRestore"),
+                    true,
+                )? {
                     return Ok(());
                 }
                 if self

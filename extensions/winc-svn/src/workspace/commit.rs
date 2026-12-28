@@ -11,6 +11,9 @@ struct CommitResult {
 
 impl<W: Write + 'static> Workspace<W> {
     pub(super) fn commit(&mut self) -> Result<(), String> {
+        if self.generation.is_some() {
+            return Err(ui::localized_text(self.chinese, "commitGenerationBusy").into());
+        }
         self.require_idle()?;
         let plan = self.commit_selection()?;
         let message = self.message.trim().to_owned();
@@ -18,14 +21,22 @@ impl<W: Write + 'static> Workspace<W> {
             return Err(self.tr("Enter a commit message", "请输入提交说明").into());
         }
         let file_count: usize = plan.values().map(BTreeSet::len).sum();
-        let title = format!(
-            "{} · {} / {}",
-            self.tr("Commit repositories / paths", "提交仓库 / 路径"),
+        let text = |key| ui::localized_text(self.chinese, key);
+        let title = text("confirmCommitChanges");
+        let label = text("confirmCommit");
+        let repositories = plan
+            .keys()
+            .map(|root| root.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let detail = format!(
+            "{} {}\n{} {}\n\n{repositories}\n\n{message}",
+            text("confirmRepositories"),
             plan.len(),
+            text("confirmSelectedPaths"),
             file_count
         );
-        self.cancel_generation();
-        if !self.confirmed(&title)? {
+        if !self.confirmed(title, &detail, label, false)? {
             return Ok(());
         }
         let total = plan.len();
@@ -280,6 +291,45 @@ fn commit_repository<W>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_submission_is_blocked_in_both_generation_phases() {
+        use std::io::{BufReader, Seek};
+
+        for generation in [
+            generate::Generation::Collecting,
+            generate::Generation::Waiting {
+                request: 1,
+                expires: Instant::now() + Duration::from_secs(30),
+                draft: "old draft".into(),
+            },
+        ] {
+            let (_, input) = std::sync::mpsc::channel();
+            let mut output = tempfile::tempfile().unwrap();
+            let mut app = Workspace::new(Client::new(output.try_clone().unwrap(), input));
+            app.generation = Some(generation);
+            for chinese in [false, true] {
+                app.chinese = chinese;
+                app.event(json!({
+                    "method":"winc/submit",
+                    "params":{"page":"changes","id":"message","value":"old draft"}
+                }));
+                assert!(app.generation.is_some());
+                assert!(app.job.is_none());
+            }
+            output.rewind().unwrap();
+            let mut output = BufReader::new(output);
+            for message in [
+                "AI is generating the commit message. Wait for it to finish or stop generation before committing.",
+                "AI 正在生成提交说明，请等待完成或停止生成后再提交。",
+            ] {
+                let notice = crate::protocol::read(&mut output).unwrap().unwrap();
+                assert_eq!(notice["method"], "winc/notify");
+                assert_eq!(notice["params"], json!({"message":message,"level":"error"}));
+            }
+            assert!(crate::protocol::read(&mut output).unwrap().is_none());
+        }
+    }
 
     #[test]
     fn commit_notifications_distinguish_single_multi_and_partial_success() {

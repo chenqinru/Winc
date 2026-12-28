@@ -1,5 +1,5 @@
 //! 插件请用户选择或输入：`winc/showPick` 用快速打开面板列出各项，`winc/showInput` 用插件输入
-//! 对话框显示一个输入框，`winc/chooseFile` 和 `winc/saveFile` 弹出系统的打开和保存面板。
+//! 对话框显示一个输入框，`winc/showConfirm` 弹出确认框，`winc/chooseFile` 和 `winc/saveFile` 弹出系统的打开和保存面板。
 //!
 //! 每个插件同时至多有一个在等待用户。选中、提交时立即应答，用户关掉面板或对话框、或别的内容
 //! 取代了它时，[`App::code_tick`] 发现后应答 `null`。系统的打开面板由系统管理，选完或取消时
@@ -10,6 +10,7 @@ use winc_config::plugin::{Input, InputType};
 use super::messages::{Reason, Request, plain};
 use super::*;
 use crate::app::input::palette::{needle, rate};
+use crate::app::lifecycle::alert::{AlertButton, AlertHandle};
 use crate::app::plugins::inputs::{PluginFieldKind, PluginInputField, PluginInputMode};
 use crate::app::plugins::pages::MAX_FIELD_TEXT;
 
@@ -19,6 +20,9 @@ pub(super) const MAX_ITEMS: usize = 1000;
 pub(super) const MAX_TITLE: usize = 100;
 /// 每项的文字和说明、输入框的提示最多保留的字符数。
 pub(super) const MAX_LABEL: usize = 200;
+/// 确认框正文的字符数上限。
+pub(super) const MAX_CONFIRM_DETAIL: usize = 16_384;
+const SHOW_CONFIRM: &str = "winc/showConfirm";
 /// 插件已有选择或输入在等待用户、或 Winc 正显示别的列表或对话框时返回的错误码。
 const ASK_BUSY: i32 = -32008;
 
@@ -29,6 +33,8 @@ pub(super) enum Ask {
     Pick(PickRequest),
     /// `winc/showInput`。
     Input(InputRequest),
+    /// `winc/showConfirm`。
+    Confirm(ConfirmRequest),
     /// `winc/chooseFile`。
     Files(FilesRequest),
     /// `winc/saveFile`。
@@ -85,6 +91,7 @@ pub(crate) struct SaveFileAsk {
 enum AskKind {
     Pick,
     Input,
+    Confirm,
     Files,
 }
 
@@ -114,6 +121,22 @@ pub(super) struct InputRequest {
     placeholder: String,
     /// 是否遮盖输入的文字。
     password: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct ConfirmRequest {
+    title: String,
+    detail: String,
+    confirm: String,
+    destructive: bool,
+}
+
+/// 由窗口持有，进程退出后仍能按身份关掉这个确认框。
+pub(in crate::app) struct PendingConfirm {
+    plugin: String,
+    generation: u64,
+    token: u64,
+    alert: AlertHandle,
 }
 
 /// 进程正在等待用户的请求。
@@ -325,6 +348,41 @@ pub(super) fn show_input(params: &Json) -> Result<Request, Reason> {
     })))
 }
 
+pub(super) fn show_confirm(params: &Json) -> Result<Request, Reason> {
+    let title = title(params, SHOW_CONFIRM)?;
+    if title.is_empty() {
+        return Err(Reason::BadParams {
+            method: SHOW_CONFIRM,
+            field: "title",
+        });
+    }
+    let detail = match params.get("detail") {
+        None | Some(Json::Null) => String::new(),
+        Some(Json::String(text)) => plain(text, MAX_CONFIRM_DETAIL, true),
+        Some(_) => {
+            return Err(Reason::BadParams {
+                method: SHOW_CONFIRM,
+                field: "detail",
+            });
+        }
+    };
+    let confirm = optional_text(params, "confirm", MAX_TITLE, SHOW_CONFIRM)?
+        .trim()
+        .to_owned();
+    let destructive =
+        messages::optional_bool(params, SHOW_CONFIRM, "destructive")?.unwrap_or(false);
+    Ok(Request::Ask(Ask::Confirm(ConfirmRequest {
+        title,
+        detail,
+        confirm,
+        destructive,
+    })))
+}
+
+fn confirm_result(confirmed: bool) -> Json {
+    Json::object([("confirmed", Json::Bool(confirmed))])
+}
+
 impl App {
     /// 处理插件 `plugin` 的请求 `id`（方法 `method`）：显示面板或对话框，等用户选择或输入后应答。
     pub(super) fn code_ask(
@@ -339,9 +397,20 @@ impl App {
             return;
         };
         let overlays = &self.overlays;
+        #[cfg(target_os = "macos")]
+        let confirm_blocked = matches!(ask, Ask::Confirm(_))
+            && self
+                .window
+                .handle
+                .as_deref()
+                .is_some_and(crate::macos::has_sheet);
+        #[cfg(not(target_os = "macos"))]
+        let confirm_blocked = false;
         let failure = if process.asking.is_some() {
             Some(t!("plugin-log-code-ask-open"))
-        } else if self.panels.name_input.is_some()
+        } else if self.plugin_runtime.confirmation.is_some()
+            || confirm_blocked
+            || self.panels.name_input.is_some()
             || self.bars.goto_input.is_some()
             || (self.focus.is_field()
                 && !matches!(ask, Ask::Files(_) | Ask::SaveFile(_))
@@ -380,6 +449,7 @@ impl App {
         let kind = match ask {
             Ask::Pick(_) => AskKind::Pick,
             Ask::Input(_) => AskKind::Input,
+            Ask::Confirm(_) => AskKind::Confirm,
             Ask::Files(_) | Ask::SaveFile(_) => AskKind::Files,
         };
         let generation = process.generation;
@@ -387,6 +457,7 @@ impl App {
         match ask {
             Ask::Pick(request) => self.code_open_pick(plugin, token, request),
             Ask::Input(request) => self.code_open_input(plugin, token, request),
+            Ask::Confirm(request) => self.code_open_confirm(plugin, generation, token, request),
             Ask::SaveFile(request) => {
                 self.pick(crate::app::workspace::files::Pick::PluginSaveFile(
                     Box::new(SaveFileAsk {
@@ -411,6 +482,72 @@ impl App {
                 }
             }
         }
+    }
+
+    fn code_open_confirm(
+        &mut self,
+        plugin: &str,
+        generation: u64,
+        token: u64,
+        request: ConfirmRequest,
+    ) {
+        let confirm = if request.confirm.is_empty() {
+            t!("common-confirm")
+        } else {
+            &request.confirm
+        };
+        let confirm = if request.destructive {
+            AlertButton::destructive(confirm)
+        } else {
+            AlertButton::new(confirm)
+        };
+        let name = plugin.to_owned();
+        let alert = self.present_tracked_alert(
+            &request.title,
+            &request.detail,
+            vec![confirm, AlertButton::cancel(t!("common-cancel"))],
+            None,
+            move |index, _| {
+                Some(UserEvent::PluginConfirm(
+                    name.clone(),
+                    generation,
+                    token,
+                    index == Some(0),
+                ))
+            },
+        );
+        if let Some(alert) = alert {
+            self.plugin_runtime.confirmation = Some(PendingConfirm {
+                plugin: plugin.to_owned(),
+                generation,
+                token,
+                alert,
+            });
+        } else {
+            self.code_answer_ask(plugin, token, confirm_result(false));
+        }
+    }
+
+    pub(in crate::app) fn code_confirm_finished(
+        &mut self,
+        plugin: &str,
+        generation: u64,
+        token: u64,
+        confirmed: bool,
+    ) {
+        if self.plugin_runtime.confirmation.as_ref().is_none_or(|ask| {
+            ask.plugin != plugin || ask.generation != generation || ask.token != token
+        }) {
+            return;
+        }
+        self.plugin_runtime.confirmation = None;
+        if !self.code_native_ask_current(plugin, generation, token) {
+            return;
+        }
+        if confirmed {
+            self.code_interacted(plugin);
+        }
+        self.code_answer_ask(plugin, token, confirm_result(confirmed));
     }
 
     /// 在快速打开面板中列出插件 `plugin` 的选项，`token` 为请求的序号。
@@ -628,6 +765,15 @@ impl App {
     /// 让面板、对话框与进程等待的请求一致：进程已不再等待时关闭面板或对话框，不应答。面板或
     /// 对话框已不在显示时应答 `null`。没有这样的面板、对话框和请求时立即返回。
     pub(super) fn code_asks_tick(&mut self) {
+        if let Some(ask) = &self.plugin_runtime.confirmation {
+            if !self.code_native_ask_current(&ask.plugin, ask.generation, ask.token) {
+                let ask = self.plugin_runtime.confirmation.take().unwrap();
+                self.dismiss_tracked_alert(ask.alert);
+            } else if self.tracked_alert_replaced(&ask.alert) {
+                let ask = self.plugin_runtime.confirmation.take().unwrap();
+                self.code_answer_ask(&ask.plugin, ask.token, confirm_result(false));
+            }
+        }
         let pick = (self.overlays.picker.plugin()).map(|p| (p.plugin.clone(), p.token));
         if let Some((plugin, token)) = pick
             && !self.code_asking(&plugin, token)
@@ -661,7 +807,7 @@ impl App {
                 dialog.plugin_id == plugin
                     && matches!(dialog.mode, PluginInputMode::Ask(token) if token == asking.token)
             }),
-            AskKind::Files => true,
+            AskKind::Files | AskKind::Confirm => true,
         };
         let gone: Vec<(String, u64, bool)> = (plugins.code.running.iter())
             .filter_map(|(plugin, process)| {
@@ -674,6 +820,179 @@ impl App {
             let key = if pick { "index" } else { "value" };
             self.code_answer_ask(&plugin, token, Json::object([(key, Json::Null)]));
         }
+    }
+}
+
+#[cfg(test)]
+mod confirm_tests {
+    use super::*;
+    use winit::keyboard::{Key, NamedKey};
+
+    const PLUGIN: &str = "fixture.confirm";
+    const OTHER: &str = "fixture.other";
+    const CONFIRM: &str = r#"{"id":1,"method":"winc/showConfirm","params":{"title":"Replace file?","detail":"Path\r\nEffect","confirm":"Replace","destructive":true}}"#;
+
+    fn running() -> App {
+        let mut app = App::for_test(
+            winc_editor::Editor::default(),
+            winc_config::Config::default(),
+        );
+        app.plugins = Some(Box::default());
+        app.code_fake_start(PLUGIN, "test");
+        app
+    }
+
+    fn last_reply(app: &mut App, plugin: &str) -> Json {
+        let reply = app.code_fake_sent(plugin).pop().unwrap();
+        Json::parse(&reply).unwrap()
+    }
+
+    #[test]
+    fn confirm_parameters_are_bounded_and_preserve_detail_lines() {
+        let params = Json::object([
+            ("title", Json::String("x".repeat(MAX_TITLE + 5))),
+            (
+                "detail",
+                Json::String(format!("a\r\n{}", "b".repeat(MAX_CONFIRM_DETAIL))),
+            ),
+            ("confirm", Json::String("   ".into())),
+        ]);
+        let Ok(Request::Ask(Ask::Confirm(request))) = show_confirm(&params) else {
+            panic!("expected confirmation request");
+        };
+        assert_eq!(request.title.len(), MAX_TITLE);
+        assert!(request.detail.starts_with("a\n"));
+        assert_eq!(request.detail.len(), MAX_CONFIRM_DETAIL);
+        assert!(request.confirm.is_empty());
+        assert!(!request.destructive);
+        for invalid in [
+            r#"{}"#,
+            r#"{"title":" "}"#,
+            r#"{"title":"Valid","detail":[]}"#,
+            r#"{"title":"Valid","confirm":true}"#,
+            r#"{"title":"Valid","destructive":"true"}"#,
+        ] {
+            assert!(
+                show_confirm(&Json::parse(invalid).unwrap()).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn confirm_checks_interaction_and_refreshes_it_only_on_accept() {
+        let mut app = running();
+        app.code_message(PLUGIN, CONFIRM);
+        assert_eq!(
+            last_reply(&mut app, PLUGIN)
+                .get("error")
+                .unwrap()
+                .get("code"),
+            Some(&Json::Number(-32004.0))
+        );
+        assert!(app.overlays.alert.is_none());
+        app.code_fake_start(OTHER, "test");
+
+        for (key, confirmed) in [(NamedKey::Escape, false), (NamedKey::Enter, true)] {
+            app.code_interacted(PLUGIN);
+            app.code_message(PLUGIN, CONFIRM);
+            let alert = app.overlays.alert.as_ref().unwrap();
+            assert_eq!(alert.message, "Replace file?");
+            assert_eq!(alert.detail, "Path\nEffect");
+            assert_eq!(alert.buttons[0].title, "Replace");
+            assert!(alert.buttons[0].destructive);
+            assert!(app.code_fake_sent(PLUGIN).is_empty());
+
+            app.code_interacted(OTHER);
+            app.code_message(
+                OTHER,
+                r#"{"id":2,"method":"winc/showInput","params":{"title":"Another request"}}"#,
+            );
+            assert_eq!(
+                last_reply(&mut app, OTHER)
+                    .get("error")
+                    .unwrap()
+                    .get("code"),
+                Some(&Json::Number(f64::from(ASK_BUSY)))
+            );
+            assert!(app.alert_key(&Key::Named(key), false));
+            assert_eq!(
+                last_reply(&mut app, PLUGIN).get("result"),
+                Some(&confirm_result(confirmed))
+            );
+            assert!(app.overlays.alert.is_none());
+            let process = app
+                .plugins
+                .as_mut()
+                .unwrap()
+                .code
+                .running
+                .get_mut(PLUGIN)
+                .unwrap();
+            assert_eq!(process.take_interaction(Instant::now()), confirmed);
+        }
+
+        app.code_interacted(PLUGIN);
+        app.code_message(
+            PLUGIN,
+            r#"{"id":3,"method":"winc/showConfirm","params":{"title":"Proceed?","confirm":""}}"#,
+        );
+        let alert = app.overlays.alert.as_ref().unwrap();
+        assert_eq!(alert.buttons[0].title, t!("common-confirm"));
+        assert!(!alert.buttons[0].destructive);
+    }
+
+    #[test]
+    fn cancelled_stopped_and_replaced_confirms_release_only_their_alert() {
+        let mut app = running();
+        app.code_interacted(PLUGIN);
+        app.code_message(PLUGIN, CONFIRM);
+        app.code_message(PLUGIN, r#"{"method":"$/cancelRequest","params":{"id":1}}"#);
+        let (code, _) = host::cancelled();
+        assert_eq!(
+            last_reply(&mut app, PLUGIN)
+                .get("error")
+                .unwrap()
+                .get("code"),
+            Some(&Json::Number(f64::from(code)))
+        );
+        assert!(app.overlays.alert.is_none());
+        assert!(app.plugin_runtime.confirmation.is_none());
+
+        app.code_interacted(PLUGIN);
+        app.code_message(PLUGIN, CONFIRM);
+        app.overlays.alert = None;
+        assert!(app.show_alert(
+            "Another dialog",
+            "",
+            vec![AlertButton::cancel("Close")],
+            None,
+            |_, _| None
+        ));
+        app.code_asks_tick();
+        assert_eq!(
+            last_reply(&mut app, PLUGIN).get("result"),
+            Some(&confirm_result(false))
+        );
+        assert_eq!(
+            app.overlays.alert.as_ref().unwrap().message,
+            "Another dialog"
+        );
+        assert!(app.alert_key(&Key::Named(NamedKey::Escape), false));
+
+        app.code_interacted(PLUGIN);
+        app.code_message(PLUGIN, CONFIRM);
+        let ask = app.plugin_runtime.confirmation.as_ref().unwrap();
+        let (generation, token) = (ask.generation, ask.token);
+        app.code_fake_stop(PLUGIN);
+        assert!(app.overlays.alert.is_none());
+        assert!(app.plugin_runtime.confirmation.is_none());
+        app.code_fake_start(PLUGIN, "test");
+        app.code_interacted(PLUGIN);
+        app.code_message(PLUGIN, CONFIRM);
+        app.code_confirm_finished(PLUGIN, generation, token, true);
+        assert!(app.overlays.alert.is_some());
+        assert!(app.code_fake_sent(PLUGIN).is_empty());
     }
 }
 

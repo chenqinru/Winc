@@ -81,6 +81,7 @@ fn limits() -> Json {
         ("pastedImages", number(code::user_files::MAX_PASTED)),
         ("chooseExtensions", number(asks::MAX_EXTENSIONS)),
         ("codeInputs", number(pages::MAX_CODE_INPUTS)),
+        ("confirmDetail", number(asks::MAX_CONFIRM_DETAIL)),
         ("decorationBytes", number(code::decorations::LIMIT)),
         ("lineBaselineBytes", number(code::marks::MAX_BASELINE)),
         ("controls", number(pages::MAX_CONTROLS)),
@@ -536,6 +537,10 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                 ),
                 ("winc/showPick", "items.detail placeholder selected"),
                 ("winc/showInput", "label value placeholder password"),
+                (
+                    "winc/showConfirm",
+                    "title detail confirm destructive confirmed",
+                ),
                 (
                     "winc/generateCommitMessage",
                     "changes branch recentCommits message",

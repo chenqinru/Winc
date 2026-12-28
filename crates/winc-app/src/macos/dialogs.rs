@@ -776,23 +776,39 @@ pub struct AlertButton<'a> {
     pub destructive: bool,
 }
 
+/// 已打开的提示框 sheet，用于只取消指定的提示框。
+pub struct AlertSheet(Retained<AnyObject>);
+
+impl AlertSheet {
+    pub fn dismiss(&self, window: &Window) {
+        let Some(ns_window) = ns_window(window) else {
+            return;
+        };
+        // SAFETY: 只在主线程调用 AppKit。先核对正在显示的是此句柄持有的 sheet。
+        unsafe {
+            let attached: *mut AnyObject = msg_send![ns_window, attachedSheet];
+            if std::ptr::eq(attached, &*self.0) {
+                let () = msg_send![ns_window, endSheet: &*self.0, returnCode: 0isize];
+            }
+        }
+    }
+}
+
 /// 在窗口上弹出提示框（sheet）。
 ///
 /// `message` 是粗体的主句，`detail` 是下方的小字（空串不显示），按钮从右向左排列（第一个是默认
 /// 按钮，按 ↩ 触发）。`suppression` 是按钮上方勾选框的文字（例如「不再询问」）和一开始是否勾上，
 /// 为 `None` 时没有勾选框。立即返回；点击按钮后以按钮序号（从 0 起）和勾选框是否勾选调用 `done`。
-/// 窗口上已有面板或提示框时不弹出，返回 `false`。
+/// 窗口上已有面板或提示框时不弹出；未通过按钮关闭时，完成回调收到 `None`。
 pub fn alert(
     window: &Window,
     message: &str,
     detail: &str,
     buttons: &[AlertButton<'_>],
     suppression: Option<(&str, bool)>,
-    done: impl Fn(usize, bool) + 'static,
-) -> bool {
-    let Some(ns_window) = ns_window(window) else {
-        return false;
-    };
+    done: impl Fn(Option<usize>, bool) + 'static,
+) -> Option<AlertSheet> {
+    let ns_window = ns_window(window)?;
 
     // SAFETY: NSAlert、NSButton 的公开 API，在主线程上调用。`alloc` + `init` 返回 +1 的 NSAlert，
     // 交给完成回调持有，回调用完连同 block 一起释放。`setHasDestructiveAction:` 是 macOS 11
@@ -800,14 +816,12 @@ pub fn alert(
     unsafe {
         let sheet: *mut AnyObject = msg_send![ns_window, attachedSheet];
         if !sheet.is_null() {
-            return false;
+            return None;
         }
 
         let alert: *mut AnyObject = msg_send![class!(NSAlert), alloc];
         let alert: *mut AnyObject = msg_send![alert, init];
-        let Some(alert) = Retained::from_raw(alert) else {
-            return false;
-        };
+        let alert = Retained::from_raw(alert)?;
 
         if let Some(text) = ns_string(message) {
             let () = msg_send![&*alert, setMessageText: &*text];
@@ -852,6 +866,8 @@ pub fn alert(
             }
         }
 
+        let sheet: *mut AnyObject = msg_send![&*alert, window];
+        let sheet = Retained::retain(sheet)?;
         let keep = alert.clone();
         let handler = RcBlock::new(move |response: isize| {
             // 没有勾选框时 `suppressionButton` 仍然存在，只是不显示，读出的状态总是未勾选。
@@ -862,18 +878,15 @@ pub fn alert(
                 state == 1
             });
             // NSAlertFirstButtonReturn = 1000，后续按钮依次加 1。
-            if let Ok(index) = usize::try_from(response - 1000) {
-                done(index, checked);
-            }
+            done(usize::try_from(response - 1000).ok(), checked);
         });
         let () = msg_send![
             &*alert,
             beginSheetModalForWindow: ns_window,
             completionHandler: &*handler
         ];
+        Some(AlertSheet(sheet))
     }
-
-    true
 }
 
 /// 把 `stroke` 转成菜单项的快捷键：AppKit 的键字符和修饰键位。

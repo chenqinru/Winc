@@ -78,8 +78,16 @@ impl AlertButton {
 /// 不做任何事。
 type AlertDone = Box<dyn Fn(usize, bool) -> Option<UserEvent>>;
 
+/// 提示框的身份，用于取消异步请求而不关掉后来打开的其他提示框。
+pub(in crate::app) enum AlertHandle {
+    InApp(std::rc::Weak<()>),
+    #[cfg(target_os = "macos")]
+    Native(crate::macos::AlertSheet),
+}
+
 /// 窗口里画出来的提示框（没有系统提示框时）。
 pub(crate) struct InAppAlert {
+    identity: std::rc::Rc<()>,
     /// 粗体的主句。
     pub message: String,
     /// 下方的说明，可以为空。
@@ -266,6 +274,21 @@ impl App {
         suppression: Option<(&str, bool)>,
         done: impl Fn(usize, bool) -> Option<UserEvent> + 'static,
     ) -> bool {
+        self.present_tracked_alert(message, detail, buttons, suppression, move |i, checked| {
+            i.and_then(|i| done(i, checked))
+        })
+        .is_some()
+    }
+
+    /// 同 `present_alert`，还返回可取消的句柄，并区分未经按钮关闭的系统提示框。
+    pub(in crate::app) fn present_tracked_alert(
+        &mut self,
+        message: &str,
+        detail: &str,
+        buttons: Vec<AlertButton>,
+        suppression: Option<(&str, bool)>,
+        done: impl Fn(Option<usize>, bool) -> Option<UserEvent> + 'static,
+    ) -> Option<AlertHandle> {
         #[cfg(target_os = "macos")]
         if let (Some(window), Some(proxy)) = (self.window.handle.clone(), self.link.proxy.clone()) {
             use crate::macos::{MOD_COMMAND, alert};
@@ -304,10 +327,48 @@ impl App {
                         let _ = proxy.send_event(event);
                     }
                 },
-            );
+            )
+            .map(AlertHandle::Native);
         }
 
-        self.present_in_app_alert(message, detail, buttons, suppression, false, done)
+        self.present_in_app_alert(message, detail, buttons, suppression, false, move |i, c| {
+            done(Some(i), c)
+        })
+    }
+
+    pub(in crate::app) fn tracked_alert_replaced(&self, handle: &AlertHandle) -> bool {
+        match handle {
+            AlertHandle::InApp(identity) => self
+                .overlays
+                .alert
+                .as_ref()
+                .is_none_or(|alert| identity.as_ptr() != std::rc::Rc::as_ptr(&alert.identity)),
+            // AppKit 不会替换已挂载的 sheet，通过完成回调报告关闭。
+            #[cfg(target_os = "macos")]
+            AlertHandle::Native(_) => false,
+        }
+    }
+
+    pub(in crate::app) fn dismiss_tracked_alert(&mut self, handle: AlertHandle) {
+        if self.tracked_alert_replaced(&handle) {
+            return;
+        }
+        match handle {
+            AlertHandle::InApp(_) => {
+                self.overlays.alert = None;
+                self.refresh_pointer_hover();
+                self.update_cursor_icon();
+                self.request_redraw();
+                self.resume_page_close();
+                self.update_ime_area();
+            }
+            #[cfg(target_os = "macos")]
+            AlertHandle::Native(sheet) => {
+                if let Some(window) = &self.window.handle {
+                    sheet.dismiss(window);
+                }
+            }
+        }
     }
 
     /// 在所有平台上均使用应用内提示框，可要求先勾选勾选框才启用第一个按钮。
@@ -320,8 +381,9 @@ impl App {
         require_checked: bool,
         done: impl Fn(usize, bool) -> Option<UserEvent> + 'static,
     ) -> bool {
-        let shown =
-            self.present_in_app_alert(message, detail, buttons, suppression, require_checked, done);
+        let shown = self
+            .present_in_app_alert(message, detail, buttons, suppression, require_checked, done)
+            .is_some();
         self.dialog_shown(shown)
     }
 
@@ -334,11 +396,14 @@ impl App {
         suppression: Option<(&str, bool)>,
         require_checked: bool,
         done: impl Fn(usize, bool) -> Option<UserEvent> + 'static,
-    ) -> bool {
+    ) -> Option<AlertHandle> {
         if self.overlays.alert.is_some() {
-            return false;
+            return None;
         }
+        let identity = std::rc::Rc::new(());
+        let handle = AlertHandle::InApp(std::rc::Rc::downgrade(&identity));
         self.overlays.alert = Some(InAppAlert {
+            identity,
             message: message.to_owned(),
             detail: detail.to_owned(),
             buttons,
@@ -361,7 +426,7 @@ impl App {
         self.set_hover(Hover::None);
         self.update_cursor_icon();
         self.request_redraw();
-        true
+        Some(handle)
     }
 
     /// 弹出确认危险操作的提示框。
