@@ -3074,7 +3074,13 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
         "取消：正在加载日志 (copy)"
     );
     assert!(find_node(&running["params"]["nodes"], "svn-task").is_none());
-    assert_eq!(page_node(&running, "log-list")["maxHeight"], 360);
+    let nodes = running["params"]["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0]["id"], "log-header");
+    assert_eq!(nodes[1]["id"], "log-loading-state");
+    assert_eq!(nodes[1]["grow"], true);
+    assert_eq!(nodes[1]["center"], true);
+    assert!(find_node(&running["params"]["nodes"], "log-detail").is_none());
     assert_eq!(
         page_node(&running, "log-loading")["children"][0],
         json!({"type":"progress","kind":"spinner"})
@@ -3086,10 +3092,8 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
         frame["method"] == "winc/notify" && frame["params"]["message"] == "SVN 操作已取消"
     });
     let idle_log = plugin.settled("history");
-    assert_eq!(
-        idle_log["params"]["nodes"].as_array().unwrap().len(),
-        running["params"]["nodes"].as_array().unwrap().len()
-    );
+    assert!(find_node(&idle_log["params"]["nodes"], "log-loading-state").is_none());
+    assert_eq!(page_node(&idle_log, "log-detail")["style"], "card");
     assert_eq!(page_node(&idle_log, "log-list")["maxHeight"], 360);
     assert_eq!(page_node(&idle_log, "log-refresh")["icon"], "winc:refresh");
     assert!(find_node(&idle_log["params"]["nodes"], "log-loading").is_none());
@@ -3538,6 +3542,8 @@ fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
     );
     assert!(find_node(&loading["params"]["nodes"], "log-pagination").is_none());
     let first = plugin.settled("history");
+    assert_eq!(page_node(&first, "log-columns")["direction"], "row");
+    assert_eq!(page_node(&first, "log-detail")["style"], "card");
     assert_pagination(&first, "Showing 40 · ");
     plugin.click("history", "log-refresh");
     let refreshing = plugin.render("history");
@@ -3560,6 +3566,11 @@ fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
     );
     let filtered = plugin.settled("history");
     assert_pagination(&filtered, "Showing 0 · ");
+    assert_eq!(
+        page_node(&filtered, "log-list")["children"][0]["text"],
+        "No matching revisions"
+    );
+    assert_eq!(page_node(&filtered, "log-detail")["style"], "card");
     plugin.click("history", "log-more");
     let loading = plugin.render("history");
     assert_eq!(

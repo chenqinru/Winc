@@ -592,6 +592,19 @@ impl<W: Write + 'static> Workspace<W> {
                     "detail":format!("{} · {} · {}",commit.author,local_date(&commit.date,"%Y-%m-%d"),names[entry.root.as_path()]),
                     "menu":self.revision_menu(entry)})
             }).collect();
+        let loading = self.history_load();
+        let loading_list = self.pending_history || loading == Some(LoadKind::List);
+        if rows.is_empty() && loading_list {
+            nodes.push(
+                json!({"type":"box","id":"log-loading-state","grow":true,"center":true,"children":[
+                    {"type":"box","id":"log-loading","center":true,"gap":6,"children":[
+                        {"type":"progress","kind":"spinner"},
+                        {"type":"text","muted":true,"text":self.tr("Loading log…","正在加载日志…")}
+                    ]}
+                ]}),
+            );
+            return nodes;
+        }
         let selected: Vec<_> = self
             .history
             .selected
@@ -600,24 +613,14 @@ impl<W: Write + 'static> Workspace<W> {
             .map(revision_id)
             .filter(|id| rows.iter().any(|row| row["id"].as_str() == Some(id)))
             .collect();
-        let loading = self.history_load();
-        let loading_list = self.pending_history || loading == Some(LoadKind::List);
         let shown = rows.len();
         let mut list = if rows.is_empty() {
-            let state = if loading_list {
-                json!({"type":"box","id":"log-loading","direction":"row","center":true,"gap":6,"children":[
-                    {"type":"progress","kind":"spinner"},
-                    {"type":"text","muted":true,"text":self.tr("Loading log…","正在加载日志…")}
-                ]})
+            let text = if filter.is_empty() {
+                self.tr("No revisions", "暂无修订")
             } else {
-                let text = if filter.is_empty() {
-                    self.tr("No revisions", "暂无修订")
-                } else {
-                    self.tr("No matching revisions", "没有匹配的修订")
-                };
-                json!({"type":"text","muted":true,"text":text})
+                self.tr("No matching revisions", "没有匹配的修订")
             };
-            vec![state]
+            vec![json!({"type":"text","muted":true,"text":text})]
         } else {
             vec![
                 json!({"type":"tree","id":"log-entries","items":rows,"multiSelect":true,
@@ -1255,22 +1258,50 @@ mod tests {
     fn empty_log_shows_a_spinner_until_the_load_is_cancelled() {
         let (_, input) = std::sync::mpsc::channel();
         let mut app = Workspace::new(Client::new(Vec::new(), input));
-        let list = |app: &Workspace<Vec<u8>>| {
-            let nodes = app.history_nodes(Page::Dock, Size::default());
-            node(&nodes, "log-list")["children"].clone()
+        let sizes = [559.0, 560.0].map(|width| Size {
+            width,
+            height: 400.0,
+        });
+        let assert_loading = |app: &Workspace<Vec<u8>>| {
+            for size in sizes {
+                let nodes = app.history_nodes(Page::Dock, size);
+                assert_eq!(nodes.len(), 2);
+                assert_eq!(nodes[0]["id"], "log-header");
+                assert_eq!(
+                    nodes[1],
+                    json!({"type":"box","id":"log-loading-state","grow":true,"center":true,"children":[
+                        {"type":"box","id":"log-loading","center":true,"gap":6,"children":[
+                            {"type":"progress","kind":"spinner"},
+                            {"type":"text","muted":true,"text":"Loading log…"}
+                        ]}
+                    ]})
+                );
+            }
         };
-        let loading = json!([{
-            "type":"box","id":"log-loading","direction":"row","center":true,"gap":6,"children":[
-                {"type":"progress","kind":"spinner"},
-                {"type":"text","muted":true,"text":"Loading log…"}
-            ]
-        }]);
+        let assert_empty = |app: &Workspace<Vec<u8>>, message| {
+            for size in sizes {
+                let nodes = app.history_nodes(Page::Dock, size);
+                let panels = if size.split() {
+                    assert_eq!(nodes.len(), 2);
+                    node(&nodes, "log-columns")["children"].as_array().unwrap()
+                } else {
+                    assert_eq!(nodes.len(), 3);
+                    &nodes[1..]
+                };
+                let list = node(panels, "log-list");
+                assert_eq!(
+                    list["children"],
+                    json!([{"type":"text","muted":true,"text":message}])
+                );
+                assert_eq!(node(panels, "log-detail")["style"], "card");
+            }
+        };
 
         app.pending_history = true;
-        assert_eq!(list(&app), loading);
+        assert_loading(&app);
         app.cancel_job();
         assert!(!app.pending_history);
-        assert_eq!(list(&app)[0]["text"], "No revisions");
+        assert_empty(&app, "No revisions");
 
         app.history.set_filter("author:test");
         app.start_history_job(
@@ -1280,16 +1311,16 @@ mod tests {
             |_, ()| Ok(()),
         )
         .unwrap();
-        assert_eq!(list(&app), loading);
+        assert_loading(&app);
         app.cancel_job();
         assert!(app.job.is_some());
-        assert_eq!(list(&app)[0]["text"], "No matching revisions");
+        assert_empty(&app, "No matching revisions");
 
         app.reset_scope();
         app.chinese = true;
-        assert_eq!(list(&app)[0]["text"], "暂无修订");
+        assert_empty(&app, "暂无修订");
         app.history.set_filter("r12");
-        assert_eq!(list(&app)[0]["text"], "没有匹配的修订");
+        assert_empty(&app, "没有匹配的修订");
         app.shutdown();
     }
 
