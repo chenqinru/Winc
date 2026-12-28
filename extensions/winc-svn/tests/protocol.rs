@@ -581,7 +581,11 @@ fn svnserve_authentication_retries_without_logging_the_password() {
     assert_eq!(ask["params"]["password"], true);
     answer(&mut input, &ask, json!({"value":password}));
     let ask = read("winc/showPick");
-    answer(&mut input, &ask, json!({"index":0}));
+    assert_eq!(
+        ask["params"]["items"],
+        json!([{"label":"Remember using SVN"},{"label":"Use for this session"}])
+    );
+    answer(&mut input, &ask, json!({"index":1}));
     // An initial empty-workspace status is in flight before checkout finishes.
     loop {
         let message = read("winc/setPageVisible");
@@ -1224,7 +1228,7 @@ fn authenticate(plugin: &mut Plugin, repository: &str, prefilled: &str, password
     assert_input_prompt(&ask, "Password", "Enter your SVN password");
     plugin.answer(&ask, json!({"value":password}));
     let remember = plugin.next("winc/showPick");
-    plugin.answer(&remember, json!({"index":0}));
+    plugin.answer(&remember, json!({"index":1}));
 }
 
 #[test]

@@ -17,5 +17,9 @@
   "update": "SVN 更新",
   "cleanup": "SVN 清理",
   "branchMergePreviewReady": "合并预演已就绪",
-  "branchCancel": "取消"
+  "branchCancel": "取消",
+  "rememberCredentials": "由 SVN 记住",
+  "sessionCredentials": "仅本次会话使用",
+  "passwordCacheUnavailable": "SVN 无法重新读取缓存的密码，凭据仅本次会话有效。可在终端用 svn auth --remove 清理该认证域的旧缓存；在 macOS 上也可用「钥匙串访问」检查并清理对应条目。然后用同一个 SVN 程序在终端交互式登录。",
+  "passwordCacheUnverified": "SVN 无法确认重启后能否读取缓存的密码，本次会话仍可使用这些凭据。若重启后再次要求登录，可在终端用 svn auth --remove 清理该认证域的旧缓存；在 macOS 上也可用「钥匙串访问」检查并清理对应条目。然后用同一个 SVN 程序在终端交互式登录。"
 }

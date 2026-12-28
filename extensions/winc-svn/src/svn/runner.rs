@@ -326,6 +326,52 @@ impl Runner {
         })
     }
 
+    pub fn cached_username(&self, matches_realm: impl Fn(&str) -> bool) -> Option<String> {
+        // Keep the local auth listing out of command records. SVN masks secrets by default.
+        let (status, stdout, _) = self.read_auth_command(None, &["auth"])?;
+        if !status.success() {
+            return None;
+        }
+        cached_username(std::str::from_utf8(&stdout).ok()?, matches_realm).map(str::to_owned)
+    }
+
+    /// Check whether a new SVN process can access this URL with its own cache.
+    /// A successful read can also be anonymous. The caller tracks whether it was challenged.
+    pub fn cached_login(&self, cwd: Option<&Path>, url: &str, trust: &[&str]) -> Option<bool> {
+        let trust_option = format!("--trust-server-cert-failures={}", trust.join(","));
+        let mut args = vec!["info", "--xml"];
+        if !trust.is_empty() {
+            args.push(&trust_option);
+        }
+        args.extend(["--", url]);
+        let (status, _, stderr) = self.read_auth_command(cwd, &args)?;
+        if status.success() {
+            Some(true)
+        } else if classify(&String::from_utf8_lossy(&stderr)) == Failure::Authentication {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    fn read_auth_command(
+        &self,
+        cwd: Option<&Path>,
+        args: &[&str],
+    ) -> Option<(ExitStatus, Vec<u8>, Vec<u8>)> {
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = self.deadline.map_or(deadline, |outer| outer.min(deadline));
+        if stopped(&self.cancelled) || Instant::now() >= deadline {
+            return None;
+        }
+        let mut command = Command::new(resolve_executable(&self.executable)?);
+        command
+            .args(["--non-interactive", "--no-auth-cache"])
+            .args(args);
+        configure(&mut command, cwd);
+        capture(command, None, &self.cancelled, Some(deadline), None, None).ok()
+    }
+
     fn probe(
         &self,
         url: &str,
@@ -495,6 +541,23 @@ pub fn reported_realm(message: &str) -> Option<&str> {
     })
 }
 
+fn cached_username(text: &str, matches_realm: impl Fn(&str) -> bool) -> Option<&str> {
+    let mut matched = false;
+    for line in text.lines() {
+        if let Some(realm) = line.strip_prefix("Authentication realm:") {
+            matched = matches_realm(realm.trim());
+        } else if line.trim().is_empty() || line.starts_with("Credential kind:") {
+            matched = false;
+        } else if matched && let Some(username) = line.strip_prefix("Username:") {
+            let username = username.trim();
+            if !username.is_empty() && !username.chars().any(char::is_control) {
+                return Some(username);
+            }
+        }
+    }
+    None
+}
+
 pub fn reported_fingerprint(message: &str) -> Option<String> {
     message.split_inclusive('\n').find_map(|line| {
         let (name, value) = line
@@ -540,11 +603,6 @@ fn configure(command: &mut Command, cwd: Option<&Path>) {
         .env("LANGUAGE", "C");
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
     }
     #[cfg(windows)]
     {
@@ -638,6 +696,11 @@ fn capture(
     limit: Option<u64>,
     stdout: Option<std::fs::File>,
 ) -> std::io::Result<(ExitStatus, Vec<u8>, Vec<u8>)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
     let mut child = command
         .stdin(if password.is_some() {
             Stdio::piped()
@@ -695,6 +758,21 @@ struct PromptProbe {
 
 impl PromptProbe {
     fn start(mut command: Command) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            // Force SVN's prompts onto the pipes by detaching from the controlling terminal.
+            // setsid also creates the process group used by stop_child.
+            // SAFETY: the hook only calls setsid and captures errno on failure.
+            unsafe {
+                command.pre_exec(|| {
+                    if libc::setsid() == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
+        }
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -880,6 +958,35 @@ mod tests {
     }
 
     #[test]
+    fn cache_listing_only_returns_the_username_from_the_matching_record() {
+        let listing = concat!(
+            "Authentication realm: <https://host:443> Team\r\n",
+            "Password: [not shown]\r\n",
+            "\r\n",
+            "Username: unbound\r\n",
+            "Authentication realm: <https://host:443> Team other\r\n",
+            "Username: other\r\n",
+            "\r\n",
+            "Authentication realm: <https://host:443> Team\r\n",
+            "Username: svn-用户\r\n",
+        );
+        assert_eq!(
+            cached_username(listing, |realm| realm == "<https://host:443> Team"),
+            Some("svn-用户")
+        );
+        assert_eq!(
+            cached_username(listing, |realm| realm == "<https://another:443> Team"),
+            None
+        );
+        assert_eq!(
+            cached_username("Authentication realm: Team\nPassword: [not shown]", |_| {
+                true
+            }),
+            None
+        );
+    }
+
+    #[test]
     fn tls_probe_only_answers_the_expected_certificate_prompt() {
         let prompt = "Certificate information:\r\n - Fingerprint: A1:B2\r\n(R)eject, accept (t)emporarily or accept (p)ermanently? ";
         assert_eq!(reported_fingerprint(prompt).as_deref(), Some("a1:b2"));
@@ -898,5 +1005,31 @@ mod tests {
             Some("<svn://server:3690> Team")
         );
         assert!(reported_realm("Authentication realm: partial").is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prompt_probe_uses_pipes_in_a_detached_session() {
+        let mut command = Command::new("/bin/sh");
+        command.args([
+            "-c",
+            r#"
+if (exec </dev/tty) 2>/dev/null; then exit 1; fi
+printf 'ready\n' >&2
+IFS= read -r reply && [ "$reply" = 'from pipe' ]
+"#,
+        ]);
+        let mut probe = PromptProbe::start(command).unwrap();
+        let pid = probe.child.id() as libc::pid_t;
+        // SAFETY: these calls only query the live child process.
+        let (sid, pgid) = unsafe { (libc::getsid(pid), libc::getpgid(pid)) };
+        assert_eq!((sid, pgid), (pid, pid));
+        let mut buffer = Vec::new();
+        while !buffer.ends_with(b"\n") {
+            buffer.extend(probe.chunks.recv_timeout(Duration::from_secs(2)).unwrap());
+        }
+        assert_eq!(buffer, b"ready\n");
+        writeln!(probe.input.take().unwrap(), "from pipe").unwrap();
+        assert!(probe.child.wait().unwrap().success());
     }
 }

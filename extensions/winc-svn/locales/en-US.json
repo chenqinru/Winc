@@ -17,5 +17,9 @@
   "update": "SVN Update",
   "cleanup": "SVN Cleanup",
   "branchMergePreviewReady": "Merge preview ready",
-  "branchCancel": "Cancel"
+  "branchCancel": "Cancel",
+  "rememberCredentials": "Remember using SVN",
+  "sessionCredentials": "Use for this session",
+  "passwordCacheUnavailable": "SVN could not reuse the cached password. These credentials will only work for this session. In a terminal, remove the old entry for this repository’s realm with svn auth --remove and, on macOS, check Keychain Access for a matching entry. Then sign in interactively using the same SVN executable.",
+  "passwordCacheUnverified": "SVN could not verify whether the password will be available after restart. The credentials are available for this session. If SVN asks again, remove the old entry for this repository’s realm with svn auth --remove and, on macOS, check Keychain Access for a matching entry. Then sign in interactively using the same SVN executable."
 }

@@ -82,18 +82,22 @@ struct Endpoint {
     target: String,
 }
 
+fn without_peg(target: &str) -> &str {
+    target.rsplit_once('@').map_or(target, |(base, revision)| {
+        if revision.is_empty()
+            || revision == "HEAD"
+            || revision.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            base
+        } else {
+            target
+        }
+    })
+}
+
 impl Endpoint {
     fn parse(target: &str) -> Option<Self> {
-        let url = target.rsplit_once('@').map_or(target, |(base, revision)| {
-            if revision.is_empty()
-                || revision == "HEAD"
-                || revision.bytes().all(|byte| byte.is_ascii_digit())
-            {
-                base
-            } else {
-                target
-            }
-        });
+        let url = without_peg(target);
         let (scheme, rest) = url.split_once("://")?;
         let scheme = scheme.to_ascii_lowercase();
         let default_port = match scheme.as_str() {
@@ -129,39 +133,62 @@ impl Endpoint {
             .find_map(Self::parse)
     }
 
+    fn parent_target(&self) -> Option<String> {
+        let (scheme, rest) = without_peg(&self.target).split_once("://")?;
+        let (parent, _) = rest.trim_end_matches('/').rsplit_once('/')?;
+        Some(svn::peg(&format!("{scheme}://{parent}")))
+    }
+
+    fn reported_realm(&self, realm: &str) -> Option<Realm> {
+        if let Some((server, name)) = realm
+            .strip_prefix('<')
+            .and_then(|text| text.split_once('>'))
+        {
+            if Self::parse(server)?.origin != self.origin {
+                return None;
+            }
+            return Some(Realm::Reported(name.trim().to_owned()));
+        }
+        Some(Realm::Reported(realm.to_owned()))
+    }
+
+    fn probe_realm(
+        &self,
+        runner: &Runner,
+        target: &str,
+        trust: Option<&Certificate>,
+    ) -> Option<Realm> {
+        runner
+            .authentication_realm(
+                target,
+                trust.map_or(&[][..], |certificate| certificate.failures.as_slice()),
+                trust.and_then(|certificate| certificate.fingerprint.as_deref()),
+            )
+            .and_then(|realm| self.reported_realm(&realm))
+    }
+
     fn lookup_realm(
         &self,
         runner: &Runner,
         message: &str,
         trust: Option<&Certificate>,
         previous: Option<&RealmKey>,
-    ) -> RealmKey {
-        let reported = reported_realm(message).map(str::to_owned).or_else(|| {
-            runner.authentication_realm(
-                &self.target,
-                trust.map_or(&[][..], |certificate| certificate.failures.as_slice()),
-                trust.and_then(|certificate| certificate.fingerprint.as_deref()),
-            )
-        });
+    ) -> (RealmKey, bool) {
+        let (reported, from_info) = match reported_realm(message) {
+            Some(realm) => (self.reported_realm(realm), false),
+            None => (self.probe_realm(runner, &self.target, trust), true),
+        };
+        let info_challenged = from_info && reported.is_some();
         let realm = reported
-            .and_then(|realm| {
-                if let Some((server, name)) = realm
-                    .strip_prefix('<')
-                    .and_then(|text| text.split_once('>'))
-                {
-                    if Self::parse(server)?.origin != self.origin {
-                        return None;
-                    }
-                    return Some(Realm::Reported(name.trim().to_owned()));
-                }
-                Some(Realm::Reported(realm))
-            })
             .or_else(|| previous.map(|key| key.realm.clone()))
             .unwrap_or_else(|| Realm::Target(self.scope.clone()));
-        RealmKey {
-            origin: self.origin.clone(),
-            realm,
-        }
+        (
+            RealmKey {
+                origin: self.origin.clone(),
+                realm,
+            },
+            info_challenged,
+        )
     }
 }
 
@@ -238,17 +265,13 @@ fn prompt_input(
 fn prompt_pick(
     call: &mut impl FnMut(&'static str, Value) -> Result<Value, CallError>,
     title: String,
-    labels: impl IntoIterator<Item = impl AsRef<str>>,
-) -> Result<bool, AuthError> {
-    let items: Vec<_> = labels
-        .into_iter()
-        .map(|label| json!({"label":label.as_ref()}))
-        .collect();
-    match call("winc/showPick", json!({"title":title,"items":items}))?["index"].as_u64() {
-        Some(0) => Ok(false),
-        Some(1) => Ok(true),
-        _ => Err(AuthError::Declined),
-    }
+    labels: [impl AsRef<str>; 2],
+) -> Result<u64, AuthError> {
+    let items = labels.map(|label| json!({"label":label.as_ref()}));
+    call("winc/showPick", json!({"title":title,"items":items}))?["index"]
+        .as_u64()
+        .filter(|&index| index < 2)
+        .ok_or(AuthError::Declined)
 }
 
 impl Session {
@@ -275,6 +298,8 @@ impl Session {
             .cloned();
         let mut trust: Option<Certificate> = None;
         let mut entered = false;
+        let mut info_challenged = false;
+        let mut cache_probe_target = None;
         let mut tried_permanent_trust = false;
 
         for _ in 0..8 {
@@ -298,6 +323,22 @@ impl Session {
             };
             let output = runner.run(cwd, command, &auth);
             if output.success {
+                if let Some(credentials) = &mut credentials
+                    && entered
+                    && credentials.remember
+                {
+                    match cache_probe_target
+                        .as_deref()
+                        .and_then(|target| runner.cached_login(cwd, target, &auth.trust))
+                    {
+                        Some(true) if info_challenged => {}
+                        Some(false) => {
+                            credentials.remember = false;
+                            notice(ui::localized_text(chinese, "passwordCacheUnavailable"));
+                        }
+                        _ => notice(ui::localized_text(chinese, "passwordCacheUnverified")),
+                    }
+                }
                 if let Some((key, credentials)) = realm.zip(credentials) {
                     self.credentials.insert(key, credentials);
                 }
@@ -338,9 +379,16 @@ impl Session {
                         return Err(output.stderr.into());
                     }
                     let previous = realm.take();
-                    realm = site.as_ref().map(|site| {
-                        site.lookup_realm(runner, &output.stderr, trust.as_ref(), previous.as_ref())
-                    });
+                    if let Some(site) = &site {
+                        let (key, challenged) = site.lookup_realm(
+                            runner,
+                            &output.stderr,
+                            trust.as_ref(),
+                            previous.as_ref(),
+                        );
+                        realm = Some(key);
+                        info_challenged = challenged;
+                    }
                     if credentials.take().is_some()
                         && previous == realm
                         && let Some(key) = previous
@@ -360,13 +408,24 @@ impl Session {
                     let default = realm
                         .as_ref()
                         .and_then(|key| self.usernames.get(key))
-                        .map_or("", String::as_str);
+                        .cloned()
+                        .or_else(|| {
+                            let (site, key) = site.as_ref().zip(realm.as_ref())?;
+                            if !matches!(key.realm, Realm::Reported(_)) {
+                                return None;
+                            }
+                            runner.cached_username(|cached| {
+                                cached.starts_with('<')
+                                    && site.reported_realm(cached).as_ref() == Some(&key.realm)
+                            })
+                        })
+                        .unwrap_or_default();
                     let username = prompt_input(
                         &mut call,
                         title(tr("SVN username", "SVN 用户名")),
                         tr("Username", "用户名"),
                         tr("Enter your SVN username", "请输入 SVN 用户名"),
-                        default,
+                        &default,
                         false,
                     )?;
                     if let Some(key) = realm.as_ref() {
@@ -384,10 +443,33 @@ impl Session {
                         &mut call,
                         title(tr("SVN credentials", "SVN 凭据")),
                         [
-                            tr("Use for this session", "仅本次会话使用"),
-                            tr("Remember using SVN", "由 SVN 记住"),
+                            ui::localized_text(chinese, "rememberCredentials"),
+                            ui::localized_text(chinese, "sessionCredentials"),
                         ],
-                    )?;
+                    )? == 0;
+                    if remember && let Some(site) = &site {
+                        let mut target = site.target.clone();
+                        // A successful remote delete removes the original probe URL.
+                        // Only use its parent if that URL also challenges for the same realm.
+                        if matches!(
+                            command.first().map(String::as_str),
+                            Some("delete" | "del" | "remove" | "rm")
+                        ) && let Some(key) = &realm
+                            && let Some(parent_target) = site.parent_target()
+                            && site
+                                .probe_realm(runner, &parent_target, trust.as_ref())
+                                .as_ref()
+                                == Some(&key.realm)
+                        {
+                            target = parent_target;
+                            info_challenged = true;
+                        }
+                        if !info_challenged {
+                            info_challenged =
+                                runner.cached_login(cwd, &target, &auth.trust) == Some(false);
+                        }
+                        cache_probe_target = Some(target);
+                    }
                     credentials = Some(Credentials {
                         username,
                         password,
@@ -429,7 +511,7 @@ impl Session {
                                 ),
                                 tr("Trust permanently using SVN", "由 SVN 永久信任").into(),
                             ],
-                        )?;
+                        )? == 1;
                         if let Some(site) = &site {
                             self.certificates
                                 .insert(site.origin.clone(), certificate.clone());
@@ -471,6 +553,181 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn credential_choices_prefill_and_check_cache_reuse() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        for (mode, index, chinese, expected_notice) in [
+            ("cached", 0, false, None),
+            ("blocked", 0, true, Some("passwordCacheUnavailable")),
+            ("public", 0, false, Some("passwordCacheUnverified")),
+            ("session", 1, false, None),
+            ("deleted", 0, false, None),
+            (
+                "deleted-other-realm",
+                0,
+                false,
+                Some("passwordCacheUnverified"),
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let executable = dir.path().join("svn");
+            fs::write(dir.path().join("mode"), mode).unwrap();
+            fs::write(
+                &executable,
+                r#"#!/bin/sh
+set -eu
+dir=$(dirname "$0")
+mode=$(cat "$dir/mode")
+case " $* " in
+  *stdin-only-fixture*|*' --show-passwords '*|*' --remove '*) exit 88 ;;
+  *' --version '*) echo 1.14.5; exit 0 ;;
+  *' auth '*)
+    cat <<'EOF'
+Credential kind: svn.simple
+Authentication realm: <svn://unrelated:3690> Team
+Username: wrong-host
+
+Credential kind: svn.simple
+Authentication realm: <svn://server:3690> Team extra
+Username: wrong-realm
+
+Credential kind: svn.simple
+Authentication realm: <svn://SERVER:3690> Team
+Password: auth-listing-fixture
+Username: cached-user
+EOF
+    exit 0 ;;
+  *' info '*)
+    case " $* " in
+      *' --force-interactive '*)
+        case "$mode:$*" in
+          deleted-other-realm:*' -- svn://server/repo') realm='Team extra' ;;
+          *) realm='Team' ;;
+        esac
+        echo "Authentication realm: <svn://server:3690> $realm" >&2; exit 1 ;;
+      *' --username '*|*' --password-from-stdin '*) exit 88 ;;
+      *' --non-interactive --no-auth-cache '*) ;;
+      *) exit 88 ;;
+    esac
+    echo info >> "$dir/probes"
+    case "$mode:$*" in
+      deleted*:*' -- svn://server/repo/leaf@')
+        if [ -f "$dir/login" ]; then
+          echo 'svn: E160013: Path not found' >&2; exit 1
+        fi ;;
+      deleted*:*' -- svn://server/repo')
+        if [ -f "$dir/login" ]; then exit 0; fi ;;
+    esac
+    if [ "$mode" = public ] || { [ "$mode" = cached ] && [ -f "$dir/login" ]; }; then
+      exit 0
+    fi
+    echo 'svn: E170001: Cannot read credentials' >&2
+    exit 1 ;;
+  *' ls '*' --password-from-stdin '*|*' delete '*' --password-from-stdin '*)
+    IFS= read -r password
+    [ "$password" = stdin-only-fixture ]
+    if [ ! -f "$dir/login" ]; then
+      case " $* " in
+        *' --no-auth-cache '*) [ "$mode" = session ] ;;
+        *' servers:global:store-auth-creds=yes '*) [ "$mode" != session ] ;;
+        *) exit 88 ;;
+      esac
+    fi
+    touch "$dir/login"
+    exit 0 ;;
+  *' ls '*|*' delete '*)
+    echo 'svn: E170001: Authentication failed' >&2
+    case "$mode" in
+      cached|deleted*) ;;
+      *) echo 'Authentication realm: <svn://server:3690> Team' >&2 ;;
+    esac
+    exit 1 ;;
+  *) exit 88 ;;
+esac
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+            let mut runner = Runner::default();
+            runner.executable = executable;
+            let mut session = Session::default();
+            let command = if mode.starts_with("deleted") {
+                args(
+                    &["delete", "-m", "test"],
+                    ["svn://server/repo/leaf@".into()],
+                )
+            } else {
+                args(&["ls"], ["svn://server/repo".into()])
+            };
+            let mut notices = Vec::new();
+            let result = session.run(
+                &mut runner,
+                None,
+                &command,
+                (chinese, PromptMode::Interactive),
+                |method, params| match method {
+                    "winc/showInput" if params["password"] == false => {
+                        assert_eq!(params["value"], "cached-user");
+                        Ok(json!({"value":"fixture"}))
+                    }
+                    "winc/showInput" => {
+                        assert_eq!(params["value"], "");
+                        Ok(json!({"value":"stdin-only-fixture"}))
+                    }
+                    "winc/showPick" => {
+                        let labels = if chinese {
+                            ["由 SVN 记住", "仅本次会话使用"]
+                        } else {
+                            ["Remember using SVN", "Use for this session"]
+                        };
+                        assert_eq!(
+                            params["items"],
+                            json!(labels.map(|label| json!({"label":label})))
+                        );
+                        Ok(json!({"index":index}))
+                    }
+                    _ => panic!("unexpected prompt"),
+                },
+                |text| notices.push(text.to_owned()),
+            );
+            assert!(result.is_ok(), "{mode}: {:?}", runner.records);
+            assert_eq!(
+                notices,
+                expected_notice
+                    .map(|key| ui::localized_text(chinese, key))
+                    .as_slice(),
+                "{mode}"
+            );
+
+            if !mode.starts_with("deleted") {
+                let result = session.run(
+                    &mut runner,
+                    None,
+                    &command,
+                    (chinese, PromptMode::Silent),
+                    |_, _| panic!("unexpected prompt on reuse"),
+                    |_| panic!("unexpected notice on reuse"),
+                );
+                assert!(result.is_ok(), "{mode}: {:?}", runner.records);
+            }
+            let probes = fs::read_to_string(dir.path().join("probes")).unwrap_or_default();
+            assert_eq!(
+                probes.lines().count(),
+                match mode {
+                    "session" => 0,
+                    "cached" | "deleted" | "deleted-other-realm" => 1,
+                    _ => 2,
+                },
+                "{mode}"
+            );
+            assert!(runner.records.iter().all(|entry| {
+                !entry.contains("stdin-only-fixture") && !entry.contains("auth-listing-fixture")
+            }));
+        }
+    }
 
     #[test]
     fn authentication_distinguishes_expired_grants_from_user_cancellation() {
