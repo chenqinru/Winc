@@ -154,7 +154,6 @@
           "file"
         ],
         "title": "%baseDiff%",
-        "icon": "winc:diff",
         "when": {
           "remote": false
         }
@@ -165,7 +164,6 @@
           "file"
         ],
         "title": "%revert%",
-        "icon": "winc:refresh",
         "when": {
           "remote": false
         }
@@ -176,7 +174,6 @@
           "folder"
         ],
         "title": "%update%",
-        "icon": "winc:sync",
         "when": {
           "remote": false
         }
@@ -187,7 +184,6 @@
           "folder"
         ],
         "title": "%cleanup%",
-        "icon": "winc:clean",
         "when": {
           "remote": false
         }
@@ -198,7 +194,6 @@
           "folder"
         ],
         "title": "%history%",
-        "icon": "winc:history",
         "when": {
           "remote": false
         }
