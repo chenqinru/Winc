@@ -2361,6 +2361,16 @@ fn group<'a>(repo: &'a Value, title: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {title}: {repo}"))
 }
 
+fn assert_text_menu(row: &Value, ids: &[&str]) {
+    let items = row["menu"].as_array().unwrap();
+    assert_eq!(items.len(), ids.len(), "{row}");
+    for (item, id) in items.iter().zip(ids) {
+        assert_eq!(item["id"], *id);
+        assert!(item["title"].is_string());
+        assert!(item.get("icon").is_none(), "{item}");
+    }
+}
+
 fn confirm(plugin: &mut Plugin) {
     let ask = plugin.next("winc/showPick");
     plugin.answer(&ask, json!({"index":1}));
@@ -3750,12 +3760,47 @@ fn sidebar_directory_layout_folds_paths_and_restores_preference() {
     assert_eq!(page_node(&flat, "repository")["options"][1], "copy");
     assert_eq!(first_repo(&flat)["detail"], "trunk");
     assert!(find_node(&flat["params"]["nodes"], "changes-context").is_none());
-    assert!(
-        group(first_repo(&flat), "Changes")["items"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|row| row["file"] == "one.txt")
+    let repo = first_repo(&flat);
+    assert_text_menu(
+        repo,
+        &[
+            "update",
+            "check-incoming",
+            "branch-switch",
+            "branch-copy",
+            "branch-merge",
+            "cleanup",
+            "edit-ignore",
+            "revert-repo",
+            "remove-repo",
+        ],
+    );
+    assert_text_menu(
+        group(group(repo, "Changes"), "one.txt"),
+        &[
+            "diff",
+            "open-file",
+            "file-history",
+            "changelist",
+            "revert",
+            "delete",
+        ],
+    );
+    assert_text_menu(
+        group(group(repo, "review"), "listed.txt"),
+        &[
+            "diff",
+            "open-file",
+            "file-history",
+            "changelist",
+            "unchangelist",
+            "revert",
+            "delete",
+        ],
+    );
+    assert_text_menu(
+        group(group(repo, "Unversioned"), "new.txt"),
+        &["open-file", "add", "ignore"],
     );
 
     plugin.notify(
@@ -3950,8 +3995,8 @@ fn sidebar_folder_actions_keep_revert_and_add_within_the_group_and_path() {
         assert_eq!(
             row["menu"],
             json!([
-                {"id":"revert-group","title":"Revert changes in this folder"},
-                {"id":"folder-history","title":"View folder history"}
+                {"id":"folder-history","title":"View folder history"},
+                {"id":"revert-group","title":"Revert changes in this folder"}
             ])
         );
     }
@@ -4100,6 +4145,18 @@ fn sidebar_folder_history_works_for_conflicts_and_remote_only_directories() {
     let repo = first_repo(&tree);
     let conflict_folder = group(group(repo, "Conflicts"), "src/conflict");
     let incoming_folder = group(group(group(repo, "Incoming"), "src"), "new @配置");
+    assert_text_menu(
+        group(conflict_folder, "entry.txt"),
+        &[
+            "open-file",
+            "merge",
+            "resolve-local",
+            "resolve-remote",
+            "resolve-working",
+            "file-history",
+            "revert",
+        ],
+    );
     for (row, path, expected) in [
         (conflict_folder, "src/conflict", "change existing folder"),
         (incoming_folder, remote, "add remote-only folder"),
@@ -4710,6 +4767,7 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
         .find(|row| row["text"] == "r3 · review changes")
         .unwrap()
         .clone();
+    assert_text_menu(&head, &["log-base", "log-patch"]);
     let action = |plugin: &mut Plugin, id: &str, row: &Value, action: &str| {
         plugin.notify(
             "winc/treeAction",
@@ -4772,13 +4830,8 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
         .iter()
         .find(|row| row["id"] == head["id"])
         .unwrap();
-    assert!(
-        target["menu"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|menu| menu["title"] == "Compare with base r2")
-    );
+    assert_text_menu(target, &["log-base", "log-compare", "log-patch"]);
+    assert_eq!(target["menu"][1]["title"], "Compare with base r2");
     action(&mut plugin, "log-entries", &head, "log-compare");
     let compare = plugin.settled("history");
     let comparison = page_node(&compare, "log-comparison");

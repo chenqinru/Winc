@@ -61,10 +61,8 @@ impl Extra {
 
 impl<W: Write + 'static> Workspace<W> {
     pub(super) fn revision_menu(&self, entry: &Entry) -> Vec<Value> {
-        let mut menu = vec![
-            json!({"id":"log-base","title":self.tr("Set as comparison base","设为对比基准"),
-            "icon":"winc:git-commit"}),
-        ];
+        let mut menu =
+            vec![json!({"id":"log-base","title":self.tr("Set as comparison base","设为对比基准")})];
         if let Some(base) = &self.history.base
             && base.compare_with(entry)
         {
@@ -73,9 +71,9 @@ impl<W: Write + 'static> Workspace<W> {
                 self.tr("Compare with base", "与基准对比"),
                 base.number
             );
-            menu.push(json!({"id":"log-compare","title":title,"icon":"winc:diff"}));
+            menu.push(json!({"id":"log-compare","title":title}));
         }
-        menu.push(json!({"id":"log-patch","title":self.tr("View commit patch","查看提交补丁"),"icon":"winc:file-code"}));
+        menu.push(json!({"id":"log-patch","title":self.tr("View commit patch","查看提交补丁")}));
         menu
     }
 

@@ -106,7 +106,7 @@ pub(super) fn items(
     let history = || item("folder-history", text("viewFolderHistory"));
     let menu = match group {
         Group::Modified | Group::Changelist(_) => {
-            vec![item("revert-group", text("revertFolderChanges")), history()]
+            vec![history(), item("revert-group", text("revertFolderChanges"))]
         }
         Group::Unversioned => vec![item("add-group", text("addFolderItems"))],
         Group::Conflict | Group::Incoming => vec![history()],
@@ -171,16 +171,16 @@ mod tests {
             (
                 Group::Modified,
                 json!([
-                    {"id":"revert-group","title":"还原此目录改动"},
-                    {"id":"folder-history","title":"查看此目录日志"}
+                    {"id":"folder-history","title":"查看此目录日志"},
+                    {"id":"revert-group","title":"还原此目录改动"}
                 ]),
                 true,
             ),
             (
                 Group::Changelist("review".into()),
                 json!([
-                    {"id":"revert-group","title":"还原此目录改动"},
-                    {"id":"folder-history","title":"查看此目录日志"}
+                    {"id":"folder-history","title":"查看此目录日志"},
+                    {"id":"revert-group","title":"还原此目录改动"}
                 ]),
                 true,
             ),

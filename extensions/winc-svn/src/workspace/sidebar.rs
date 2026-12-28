@@ -134,6 +134,28 @@ fn only_branches_keep_fold_state_and_reset_payload_keeps_ids() {
     assert!(rows[0]["items"][0].get("expanded").is_none());
 }
 
+#[cfg(test)]
+#[test]
+fn repository_upgrade_precedes_revert_and_remove() {
+    let (_, input) = std::sync::mpsc::channel();
+    let mut app = Workspace::new(Client::new(Vec::new(), input));
+    let copy = tempfile::tempdir().unwrap();
+    let repo = Repository {
+        error: Some("svn: E155036: working copy needs to be upgraded".into()),
+        ..Repository::default()
+    };
+    let menu = app.repository_menu(copy.path(), &repo);
+    assert_eq!(
+        &menu[7..],
+        &[
+            item("upgrade", "Upgrade working copy"),
+            item("revert-repo", "Revert all local changes…"),
+            item("remove-repo", "Remove from list"),
+        ]
+    );
+    app.shutdown();
+}
+
 impl<W: Write + 'static> Workspace<W> {
     pub(super) fn set_changes_width(&mut self, params: &Value) -> bool {
         let Some(width) = params["width"].as_f64().filter(|&width| width > 0.0) else {
@@ -313,38 +335,44 @@ impl<W: Write + 'static> Workspace<W> {
                 let key = row_id("file", &change.path);
                 actions.insert(key.clone(), Row::File(change.path.clone()));
                 let group = Group::of(change);
-                let mut menu = vec![item("open-file", self.tr("Open file", "打开文件"))];
-                if change.item == "unversioned" {
-                    menu.push(item("add", self.tr("Add to SVN", "加入版本控制")));
-                    menu.push(item(
-                        "ignore",
-                        self.tr("Add to svn:ignore", "添加到 svn:ignore"),
-                    ));
+                let open = item("open-file", self.tr("Open file", "打开文件"));
+                let history = || item("file-history", self.tr("File history", "文件历史"));
+                let revert = || item("revert", self.tr("Revert", "还原"));
+                let menu = if change.item == "unversioned" {
+                    vec![
+                        open,
+                        item("add", self.tr("Add to SVN", "加入版本控制")),
+                        item("ignore", self.tr("Add to svn:ignore", "添加到 svn:ignore")),
+                    ]
                 } else if change.conflict() {
-                    menu.extend([
+                    vec![
+                        open,
                         item("merge", self.tr("Open conflict", "打开冲突")),
                         item("resolve-local", self.tr("Use local", "采用本地")),
                         item("resolve-remote", self.tr("Use incoming", "采用远端")),
                         item("resolve-working", self.tr("Mark resolved", "标记已解决")),
-                        item("revert", self.tr("Revert", "还原")),
-                    ]);
+                        history(),
+                        revert(),
+                    ]
                 } else {
-                    menu.extend([
+                    let mut menu = vec![
                         item("diff", self.tr("Compare with BASE", "与 BASE 对比")),
-                        item("revert", self.tr("Revert", "还原")),
+                        open,
+                        history(),
                         item("changelist", self.tr("Move to changelist", "移入变更列表")),
-                        item("delete", self.tr("Schedule deletion", "标记删除")),
-                    ]);
+                    ];
                     if change.changelist.is_some() {
                         menu.push(item(
                             "unchangelist",
                             self.tr("Remove from changelist", "移出变更列表"),
                         ));
                     }
-                }
-                if change.item != "unversioned" {
-                    menu.push(item("file-history", self.tr("File history", "文件历史")));
-                }
+                    menu.extend([
+                        revert(),
+                        item("delete", self.tr("Schedule deletion", "标记删除")),
+                    ]);
+                    menu
+                };
                 let mut row = json!({
                     "id":key,"text":name(&change.path),"mark":change.mark(),"file":name(&change.path),
                     "detail":change.path.parent().and_then(|path| path.strip_prefix(root).ok()),
@@ -421,31 +449,7 @@ impl<W: Write + 'static> Workspace<W> {
                     "count":count,"expanded":true,"items":items}),
                 );
             }
-            let mut menu = vec![
-                item("update", self.tr("Update working copy", "更新工作副本")),
-                item("branch-switch", Operation::Switch.title(self)),
-                item("branch-copy", Operation::Copy.title(self)),
-                item("branch-merge", Operation::Merge.title(self)),
-                item("check-incoming", self.tr("Check incoming", "检查远端更新")),
-                item("cleanup", self.tr("Cleanup", "清理")),
-                item(
-                    "revert-repo",
-                    self.tr("Revert all local changes…", "还原全部本地改动…"),
-                ),
-                item("edit-ignore", self.tr("Edit ignore rules", "编辑忽略规则")),
-                item("remove-repo", self.tr("Remove from list", "从列表移除")),
-            ];
-            if repo
-                .error
-                .as_deref()
-                .is_some_and(|error| classify(error) == Failure::Upgrade)
-                || root.join(".svn/entries").is_file() && !discovery::is_root(root)
-            {
-                menu.push(item(
-                    "upgrade",
-                    self.tr("Upgrade working copy", "升级工作副本"),
-                ));
-            }
+            let menu = self.repository_menu(root, repo);
             let detail = if let Some(error) = &repo.error {
                 match classify(error) {
                     Failure::Authentication => self.tr("Authentication required", "需要认证"),
@@ -527,6 +531,37 @@ impl<W: Write + 'static> Workspace<W> {
         }
         self.client
             .notify("winc/render", json!({"page":"changes","nodes":nodes}));
+    }
+
+    fn repository_menu(&self, root: &Path, repo: &Repository) -> Vec<Value> {
+        let mut menu = vec![
+            item("update", self.tr("Update working copy", "更新工作副本")),
+            item("check-incoming", self.tr("Check incoming", "检查远端更新")),
+            item("branch-switch", Operation::Switch.title(self)),
+            item("branch-copy", Operation::Copy.title(self)),
+            item("branch-merge", Operation::Merge.title(self)),
+            item("cleanup", self.tr("Cleanup", "清理")),
+            item("edit-ignore", self.tr("Edit ignore rules", "编辑忽略规则")),
+        ];
+        if repo
+            .error
+            .as_deref()
+            .is_some_and(|error| classify(error) == Failure::Upgrade)
+            || root.join(".svn/entries").is_file() && !discovery::is_root(root)
+        {
+            menu.push(item(
+                "upgrade",
+                self.tr("Upgrade working copy", "升级工作副本"),
+            ));
+        }
+        menu.extend([
+            item(
+                "revert-repo",
+                self.tr("Revert all local changes…", "还原全部本地改动…"),
+            ),
+            item("remove-repo", self.tr("Remove from list", "从列表移除")),
+        ]);
+        menu
     }
 
     fn change_at(&self, path: &Path) -> Option<&Change> {
