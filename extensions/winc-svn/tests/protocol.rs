@@ -3889,6 +3889,243 @@ fn sidebar_directory_layout_folds_paths_and_restores_preference() {
 }
 
 #[test]
+fn sidebar_folder_actions_keep_revert_and_add_within_the_group_and_path() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (_, copy) = layout_repo(temp.path());
+    let folder = "src/config";
+    let regular = "src/config/app.txt";
+    let review = "src/config/review.txt";
+    let sibling = "src/config-sibling/other.txt";
+    let added = "src/config/new.txt";
+    let nested = "src/config/new-folder/child.txt";
+    let untracked = "src/config-sibling/keep.txt";
+    fs::create_dir_all(copy.join(folder)).unwrap();
+    fs::create_dir_all(copy.join("src/config-sibling")).unwrap();
+    for file in [regular, review, sibling] {
+        fs::write(copy.join(file), "base\n").unwrap();
+    }
+    svn(&copy, "svn", &["add", "src"]);
+    svn(&copy, "svn", &["propset", "fixture:folder", "base", folder]);
+    svn(&copy, "svn", &["commit", "-m", "seed folders"]);
+    svn(&copy, "svn", &["changelist", "review", review]);
+    svn(
+        &copy,
+        "svn",
+        &["propset", "fixture:folder", "draft", folder],
+    );
+    fs::create_dir(copy.join("src/config/new-folder")).unwrap();
+    for file in [regular, review, sibling, added, nested, untracked] {
+        fs::write(copy.join(file), "draft\n").unwrap();
+    }
+
+    let mut plugin = Plugin::start_with_capabilities(
+        &copy,
+        &temp.path().join("state"),
+        "en-US",
+        json!({"requests":["winc/showConfirm"]}),
+    );
+    plugin.open_changes();
+    plugin.click("changes", "path-layout");
+    let tree = plugin.settled("changes");
+    let repo = first_repo(&tree);
+    let changed = group(group(group(repo, "Changes"), "src"), "config");
+    let listed = group(group(repo, "review"), folder);
+    let unversioned = group(group(group(repo, "Unversioned"), "src"), "config");
+    for row in [changed, listed] {
+        assert_eq!(
+            row["menu"],
+            json!([
+                {"id":"revert-group","title":"Revert changes in this folder"},
+                {"id":"folder-history","title":"View folder history"}
+            ])
+        );
+    }
+    assert_eq!(
+        unversioned["menu"],
+        json!([{"id":"add-group","title":"Add folder items to SVN"}])
+    );
+
+    let file_path = group(changed, "app.txt")["tooltip"].as_str().unwrap();
+    let folder_path = std::path::Path::new(file_path).parent().unwrap();
+    for confirm in [false, true] {
+        plugin.row_action(changed, "revert-group");
+        let prompt = plugin.next("winc/showConfirm");
+        assert_eq!(fs::read_to_string(copy.join(regular)).unwrap(), "draft\n");
+        assert_eq!(prompt["params"]["title"], "Revert changes in this folder?");
+        assert_eq!(prompt["params"]["confirm"], "Revert");
+        assert_eq!(prompt["params"]["destructive"], true);
+        assert_eq!(
+            prompt["params"]["detail"],
+            format!(
+                "{}\nChanges (2)\n\nLocal changes in the listed scope will be discarded.",
+                folder_path.display()
+            )
+        );
+        plugin.answer(&prompt, json!({"confirmed":confirm}));
+    }
+    notice_text(&plugin, "Changes reverted");
+    assert_eq!(fs::read_to_string(copy.join(regular)).unwrap(), "base\n");
+    assert_eq!(
+        svn(&copy, "svn", &["propget", "fixture:folder", folder]).trim(),
+        "base"
+    );
+    for file in [review, sibling, added, nested, untracked] {
+        assert_eq!(fs::read_to_string(copy.join(file)).unwrap(), "draft\n");
+    }
+
+    plugin.row_action(listed, "folder-history");
+    let open = plugin.next("winc/runCommand");
+    assert_eq!(open["params"]["command"], "page:winc.svn.history");
+    plugin.answer(&open, json!({"ran":true}));
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":560,"height":300}),
+    );
+    let log = plugin.settled("history");
+    assert_eq!(
+        page_node(&log, "log-header")["children"][1]["children"][1]["text"],
+        folder
+    );
+    assert_eq!(
+        page_node(&log, "log-entries")["items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    plugin.row_action(listed, "revert-group");
+    let prompt = plugin.next("winc/showConfirm");
+    assert!(
+        prompt["params"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("\nreview (1)\n")
+    );
+    plugin.answer(&prompt, json!({"confirmed":true}));
+    notice_text(&plugin, "Changes reverted");
+    assert_eq!(fs::read_to_string(copy.join(review)).unwrap(), "base\n");
+    assert_eq!(fs::read_to_string(copy.join(sibling)).unwrap(), "draft\n");
+
+    plugin.row_action(unversioned, "add-group");
+    let tree = plugin.until(|frame| {
+        frame["method"] == "winc/render"
+            && frame["params"]["page"] == "changes"
+            && find_node(&frame["params"]["nodes"], "cancel-job").is_none()
+            && frame["params"]["nodes"].to_string().contains("child.txt")
+    });
+    let status = svn(&copy, "svn", &["status"]).replace('\\', "/");
+    for file in [added, nested] {
+        assert!(
+            status
+                .lines()
+                .any(|line| line.starts_with('A') && line.ends_with(file))
+        );
+    }
+    assert!(
+        status
+            .lines()
+            .any(|line| line.starts_with('?') && line.ends_with(untracked))
+    );
+    let changed = group(group(group(first_repo(&tree), "Changes"), "src"), "config");
+    plugin.row_action(changed, "revert-group");
+    let prompt = plugin.next("winc/showConfirm");
+    assert!(
+        prompt["params"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("\nChanges (3)\n")
+    );
+    plugin.answer(&prompt, json!({"confirmed":true}));
+    notice_text(&plugin, "Changes reverted");
+    let status = svn(&copy, "svn", &["status"]).replace('\\', "/");
+    assert!(!status.lines().any(|line| line.starts_with('A')));
+    assert_eq!(fs::read_to_string(copy.join(nested)).unwrap(), "draft\n");
+    assert_eq!(fs::read_to_string(copy.join(sibling)).unwrap(), "draft\n");
+    plugin.finish();
+}
+
+#[test]
+fn sidebar_folder_history_works_for_conflicts_and_remote_only_directories() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let (url, copy) = layout_repo(temp.path());
+    let peer = temp.path().join("peer");
+    let conflict = "src/conflict/entry.txt";
+    fs::create_dir_all(copy.join("src/conflict")).unwrap();
+    fs::write(copy.join(conflict), "base\n").unwrap();
+    svn(&copy, "svn", &["add", "src"]);
+    svn(&copy, "svn", &["commit", "-m", "seed existing folder"]);
+    svn(
+        temp.path(),
+        "svn",
+        &["checkout", &format!("{url}/trunk"), "peer"],
+    );
+    fs::write(copy.join(conflict), "local\n").unwrap();
+    fs::write(peer.join(conflict), "remote\n").unwrap();
+    svn(&peer, "svn", &["commit", "-m", "change existing folder"]);
+    svn(&copy, "svn", &["update", "--accept", "postpone"]);
+
+    let remote = "src/new @配置";
+    fs::create_dir_all(peer.join(remote).join("sub")).unwrap();
+    fs::write(peer.join(remote).join("sub/file.txt"), "remote only\n").unwrap();
+    svn(&peer, "svn", &["add", &format!("{remote}@")]);
+    svn(&peer, "svn", &["commit", "-m", "add remote-only folder"]);
+    assert!(!copy.join(remote).exists());
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    plugin.open_changes();
+    plugin.click("changes", "path-layout");
+    let tree = plugin.settled("changes");
+    plugin.row_action(first_repo(&tree), "check-incoming");
+    notice_text(&plugin, "Found ");
+    let tree = plugin.settled("changes");
+    let repo = first_repo(&tree);
+    let conflict_folder = group(group(repo, "Conflicts"), "src/conflict");
+    let incoming_folder = group(group(group(repo, "Incoming"), "src"), "new @配置");
+    for (row, path, expected) in [
+        (conflict_folder, "src/conflict", "change existing folder"),
+        (incoming_folder, remote, "add remote-only folder"),
+    ] {
+        assert!(row.get("checked").is_none());
+        assert_eq!(
+            row["menu"],
+            json!([{"id":"folder-history","title":"View folder history"}])
+        );
+        plugin.checked(row, true);
+        assert_eq!(
+            page_node(&plugin.settled("changes"), "commit")["text"],
+            "Commit (0)"
+        );
+        plugin.row_action(row, "folder-history");
+        let open = plugin.next("winc/runCommand");
+        assert_eq!(open["params"]["command"], "page:winc.svn.history");
+        plugin.answer(&open, json!({"ran":true}));
+        plugin.notify(
+            "winc/pageOpened",
+            json!({"page":"history","width":560,"height":300}),
+        );
+        let log = plugin.settled("history");
+        assert_eq!(
+            page_node(&log, "log-header")["children"][1]["children"][1]["text"],
+            path
+        );
+        assert!(
+            page_node(&log, "log-entries")["items"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected)
+        );
+    }
+    plugin.finish();
+}
+
+#[test]
 fn history_layout_follows_global_sidebar_until_overridden_across_projects_and_restarts() {
     if !available() {
         return;

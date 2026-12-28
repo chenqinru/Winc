@@ -319,7 +319,9 @@ impl<W: Write + 'static> Workspace<W> {
             .into_iter()
             .filter_map(|scope| {
                 let root = self.owner(&scope)?.to_path_buf();
-                Some((root, scope))
+                let added_remotely = matches!(&target, Target::Path(_))
+                    && self.repositories[&root].incoming.get(&scope) == Some(&xml::Incoming::Added);
+                Some((root, scope, added_remotely))
             })
             .collect();
         let job_target = target.clone();
@@ -328,17 +330,23 @@ impl<W: Write + 'static> Workspace<W> {
             move |worker| {
                 let mut streams = Vec::new();
                 let mut error = None;
-                for (root, scope) in sources {
+                for (root, scope, added_remotely) in sources {
                     if worker.cancelled() {
                         break;
                     }
-                    match worker
-                        .run(
-                            Some(&root),
-                            &args(&["info", "--xml"], [svn::target(&scope)]),
-                        )
-                        .and_then(|out| xml::info(out.text()?))
-                    {
+                    let source = if added_remotely {
+                        incoming::working_copy_url(worker, &root, &scope)
+                            .ok_or_else(|| "Unable to find the SVN URL for this path".to_owned())
+                            .map(|url| format!("{url}@HEAD"))
+                    } else {
+                        Ok(svn::target(&scope))
+                    };
+                    let info = source.and_then(|source| {
+                        let output =
+                            worker.run(Some(&root), &args(&["info", "--xml"], [source]))?;
+                        xml::info(output.text()?)
+                    });
+                    match info {
                         Ok(info) => streams.push(Stream {
                             root,
                             scope,

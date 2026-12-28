@@ -30,16 +30,14 @@ impl Directory {
             }
             let path = parent.join(&chain);
             let id = row_id("folder", (tree.root, tree.group, &path));
-            if let Some(group) = tree.group.filter(|_| folder.checked.is_some()) {
-                tree.actions.insert(
-                    id.clone(),
-                    Row::Directory {
-                        root: tree.root.to_owned(),
-                        group: group.clone(),
-                        path: tree.root.join(&path),
-                    },
-                );
-            }
+            tree.actions.insert(
+                id.clone(),
+                Row::Directory {
+                    root: tree.root.to_owned(),
+                    group: tree.group.clone(),
+                    path: tree.root.join(&path),
+                },
+            );
             let count = folder.count;
             let checked = folder.checked;
             let children = if depth < 28 {
@@ -51,7 +49,7 @@ impl Directory {
                 files
             };
             let mut row = json!({"id":id,"text":chain.components().map(|part|part.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/"),
-                "tooltip":path,"icon":"winc:folder","count":count,"expanded":true,"items":children});
+                "tooltip":path,"icon":"winc:folder","count":count,"expanded":true,"items":children,"menu":tree.menu});
             if let Some(checked) = checked {
                 row["checked"] = checked.into();
             }
@@ -74,24 +72,27 @@ impl Directory {
 
 struct Tree<'a> {
     root: &'a Path,
-    group: Option<&'a Group>,
+    group: &'a Group,
     actions: &'a mut BTreeMap<String, Row>,
+    menu: Vec<Value>,
 }
 
 pub(super) fn items(
     root: &Path,
-    group: Option<&Group>,
+    group: &Group,
     rows: Vec<FileRow<'_>>,
     actions: &mut BTreeMap<String, Row>,
+    chinese: bool,
 ) -> Vec<Value> {
     let mut tree = Directory::default();
+    let checkable = group.directory_checkable();
     for (path, mut row) in rows {
         let folder = path
             .strip_prefix(root)
             .ok()
             .and_then(Path::parent)
             .unwrap_or(Path::new(""));
-        let checked = row["checked"].as_bool();
+        let checked = row["checked"].as_bool().filter(|_| checkable);
         let mut branch = &mut tree;
         branch.record(checked);
         for part in folder {
@@ -101,12 +102,22 @@ pub(super) fn items(
         row["detail"] = "".into();
         branch.files.push(row);
     }
+    let text = |key| ui::localized_text(chinese, key);
+    let history = || item("folder-history", text("viewFolderHistory"));
+    let menu = match group {
+        Group::Modified | Group::Changelist(_) => {
+            vec![item("revert-group", text("revertFolderChanges")), history()]
+        }
+        Group::Unversioned => vec![item("add-group", text("addFolderItems"))],
+        Group::Conflict | Group::Incoming => vec![history()],
+    };
     tree.children(
         Path::new(""),
         &mut Tree {
             root,
             group,
             actions,
+            menu,
         },
         0,
     )
@@ -125,7 +136,7 @@ mod tests {
         let mut actions = BTreeMap::new();
         let rows = items(
             root,
-            Some(&Group::Modified),
+            &Group::Modified,
             vec![
                 (&changed, json!({"id":"one","checked":true,"file":"one.rs"})),
                 (
@@ -135,6 +146,7 @@ mod tests {
                 (&conflict, json!({"id":"three","file":"conflict.txt"})),
             ],
             &mut actions,
+            false,
         );
         let src = &rows[0];
         assert_eq!(src["text"], "src");
@@ -148,16 +160,61 @@ mod tests {
         assert_eq!(folded["items"][0]["id"], "one");
         assert!(matches!(actions.get(folded["id"].as_str().unwrap()),
             Some(Row::Directory { group: Group::Modified, path, .. }) if path == &root.join("src/lib/generated")));
+    }
 
-        let mut actions = BTreeMap::new();
-        let incoming = items(
-            root,
-            None,
-            vec![(&changed, json!({"id":"remote","file":"one.rs"}))],
-            &mut actions,
-        );
-        assert_eq!(incoming[0]["text"], "src/lib/generated");
-        assert!(incoming[0].get("checked").is_none());
-        assert!(actions.is_empty());
+    #[test]
+    fn directory_menus_and_checkbox_states_follow_the_group() {
+        let root = Path::new("copy");
+        let folder = root.join("src/config");
+        let file = folder.join("settings.toml");
+        for (group, menu, checkable) in [
+            (
+                Group::Modified,
+                json!([
+                    {"id":"revert-group","title":"还原此目录改动"},
+                    {"id":"folder-history","title":"查看此目录日志"}
+                ]),
+                true,
+            ),
+            (
+                Group::Changelist("review".into()),
+                json!([
+                    {"id":"revert-group","title":"还原此目录改动"},
+                    {"id":"folder-history","title":"查看此目录日志"}
+                ]),
+                true,
+            ),
+            (
+                Group::Unversioned,
+                json!([{"id":"add-group","title":"将此目录加入版本控制"}]),
+                true,
+            ),
+            (
+                Group::Conflict,
+                json!([{"id":"folder-history","title":"查看此目录日志"}]),
+                false,
+            ),
+            (
+                Group::Incoming,
+                json!([{"id":"folder-history","title":"查看此目录日志"}]),
+                false,
+            ),
+        ] {
+            let mut actions = BTreeMap::new();
+            let rows = items(
+                root,
+                &group,
+                vec![(&file, json!({"id":"settings","checked":true}))],
+                &mut actions,
+                true,
+            );
+            let row = &rows[0];
+            assert_eq!(row["text"], "src/config");
+            assert_eq!(row["menu"], menu);
+            assert_eq!(row["checked"].as_bool(), checkable.then_some(true));
+            assert!(matches!(actions.get(row["id"].as_str().unwrap()),
+                Some(Row::Directory { path, group: actual, .. }) if path == &folder && actual == &group
+            ));
+        }
     }
 }

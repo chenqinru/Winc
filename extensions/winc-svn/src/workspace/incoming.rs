@@ -163,8 +163,21 @@ impl<W: Write + 'static> Workspace<W> {
 }
 
 fn fetch_head<W>(worker: &mut jobs::Worker<W>, root: &Path, path: &Path) -> Result<String, String> {
-    let source = path
-        .ancestors()
+    let source =
+        working_copy_url(worker, root, path).ok_or("Unable to find the SVN URL for this path")?;
+    let output = worker.run(
+        Some(root),
+        &args(&["cat", "-r", "HEAD"], [format!("{source}@HEAD")]),
+    )?;
+    output.text().map(str::to_owned)
+}
+
+pub(super) fn working_copy_url<W>(
+    worker: &mut jobs::Worker<W>,
+    root: &Path,
+    path: &Path,
+) -> Option<String> {
+    path.ancestors()
         .take_while(|path| path.starts_with(root))
         .find_map(|base| {
             // Local info yields the proper URL for switched paths. New paths use the nearest versioned parent.
@@ -187,12 +200,6 @@ fn fetch_head<W>(worker: &mut jobs::Worker<W>, root: &Path, path: &Path) -> Resu
                 svn::url_path(&info.url, &format!("/{relative}"))
             })
         })
-        .ok_or("Unable to find the SVN URL for this path")?;
-    let output = worker.run(
-        Some(root),
-        &args(&["cat", "-r", "HEAD"], [format!("{source}@HEAD")]),
-    )?;
-    output.text().map(str::to_owned)
 }
 
 #[cfg(test)]

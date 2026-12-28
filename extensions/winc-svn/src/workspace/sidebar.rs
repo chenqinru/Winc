@@ -34,6 +34,7 @@ pub(super) enum Group {
     Modified,
     Changelist(String),
     Unversioned,
+    Incoming,
 }
 
 impl Group {
@@ -55,7 +56,15 @@ impl Group {
             Self::Modified => workspace.tr("Changes", "已修改"),
             Self::Changelist(name) => name,
             Self::Unversioned => workspace.tr("Unversioned", "未受控"),
+            Self::Incoming => workspace.tr("Incoming", "远端待更新"),
         }
+    }
+
+    fn directory_checkable(&self) -> bool {
+        matches!(
+            self,
+            Self::Modified | Self::Changelist(_) | Self::Unversioned
+        )
     }
 }
 
@@ -361,7 +370,7 @@ impl<W: Write + 'static> Workspace<W> {
                     let selected = has_eligible && eligible.all(|checked| checked);
                     let count = items.len();
                     let items = if self.preferences.directory_tree {
-                        directories::items(root, Some(&group), items, &mut actions)
+                        directories::items(root, &group, items, &mut actions, self.chinese)
                     } else {
                         items.into_iter().map(|(_, item)| item).collect()
                     };
@@ -403,12 +412,14 @@ impl<W: Write + 'static> Workspace<W> {
                 }).collect();
                 let count = items.len();
                 let items = if self.preferences.directory_tree {
-                    directories::items(root, None, items, &mut actions)
+                    directories::items(root, &Group::Incoming, items, &mut actions, self.chinese)
                 } else {
                     items.into_iter().map(|(_, item)| item).collect()
                 };
-                children.push(json!({"id":row_id("incoming-group", root),"text":self.tr("Incoming","远端待更新"),
-                    "count":count,"expanded":true,"items":items}));
+                children.push(
+                    json!({"id":row_id("incoming-group", root),"text":Group::Incoming.title(self),
+                    "count":count,"expanded":true,"items":items}),
+                );
             }
             let mut menu = vec![
                 item("update", self.tr("Update working copy", "更新工作副本")),
@@ -543,7 +554,8 @@ impl<W: Write + 'static> Workspace<W> {
                 .filter(|change| match row {
                     Row::Group(_, group) => Group::of(change) == *group,
                     Row::Directory { group, path, .. } => {
-                        Group::of(change) == *group
+                        group.directory_checkable()
+                            && Group::of(change) == *group
                             && change
                                 .path
                                 .parent()
@@ -998,6 +1010,11 @@ impl<W: Write + 'static> Workspace<W> {
                 self.open_recent_revision(root, revision)
             }
             ("file-history", _) => file.map_or(Ok(()), |path| self.open_path_history(path)),
+            ("folder-history", Some(Row::Directory { group, path, .. }))
+                if group != Group::Unversioned =>
+            {
+                self.open_path_history(path)
+            }
             ("folder-update" | "folder-cleanup" | "folder-history", _) => {
                 file.map_or(Ok(()), |path| self.folder_command(action, &path))
             }
@@ -1036,7 +1053,10 @@ impl<W: Write + 'static> Workspace<W> {
             ("revert-repo", Some(Row::Repo(root))) => self.revert_all(root),
             ("edit-ignore", Some(Row::Repo(root))) => self.edit_ignore(&root),
             ("add-group" | "revert-group", Some(Row::Group(root, group))) => {
-                self.group_action(action, &root, &group)
+                self.group_action(action, &root, &group, None)
+            }
+            ("add-group" | "revert-group", Some(Row::Directory { root, group, path })) => {
+                self.group_action(action, &root, &group, Some(&path))
             }
             ("commit", _) => self.commit(),
             ("messages", _) => {
@@ -1109,20 +1129,30 @@ impl<W: Write + 'static> Workspace<W> {
         self.run_group_command(self.tr("Reverting changes", "正在还原改动"), root, command)
     }
 
-    fn group_action(&mut self, action: &str, root: &Path, group: &Group) -> Result<(), String> {
-        let targets: Vec<_> = self.repositories[root]
+    fn group_action(
+        &mut self,
+        action: &str,
+        root: &Path,
+        group: &Group,
+        directory: Option<&Path>,
+    ) -> Result<(), String> {
+        let mut paths: Vec<_> = self.repositories[root]
             .changes
             .values()
-            .filter(|change| self.owner(&change.path) == Some(root) && Group::of(change) == *group)
-            .map(|change| svn::target(&change.path))
+            .filter(|change| {
+                self.owner(&change.path) == Some(root)
+                    && Group::of(change) == *group
+                    && directory.is_none_or(|dir| change.path.starts_with(dir))
+            })
+            .map(|change| change.path.as_path())
             .collect();
-        if targets.is_empty() {
+        if paths.is_empty() {
             return Ok(());
         }
         let (label, command) = if action == "add-group" && *group == Group::Unversioned {
             (
                 self.tr("Adding files", "正在加入版本控制"),
-                args(&["add", "--parents"], targets),
+                args(&["add", "--parents"], paths.into_iter().map(svn::target)),
             )
         } else if action == "revert-group"
             && matches!(group, Group::Modified | Group::Changelist(_))
@@ -1130,23 +1160,33 @@ impl<W: Write + 'static> Workspace<W> {
             let text = |key| ui::localized_text(self.chinese, key);
             let detail = format!(
                 "{}\n{} ({})\n\n{}",
-                root.display(),
+                directory.unwrap_or(root).display(),
                 group.title(self),
-                targets.len(),
+                paths.len(),
                 text("confirmDiscardChanges"),
             );
+            let options = if directory.is_some() {
+                // Clear scheduled child additions before reverting their parent.
+                // Explicit targets protect changes in other groups under that parent.
+                paths.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
+                &["revert", "--depth", "empty"][..]
+            } else {
+                &["revert"][..]
+            };
+            let command = args(options, paths.into_iter().map(svn::target));
             if !self.confirmed(
-                text("confirmRevertGroup"),
+                text(if directory.is_some() {
+                    "confirmRevertFolder"
+                } else {
+                    "confirmRevertGroup"
+                }),
                 &detail,
                 text("confirmRevert"),
                 true,
             )? {
                 return Ok(());
             }
-            (
-                self.tr("Reverting changes", "正在还原改动"),
-                args(&["revert"], targets),
-            )
+            (self.tr("Reverting changes", "正在还原改动"), command)
         } else {
             return Ok(());
         };
