@@ -102,9 +102,8 @@ impl Size {
         self.width >= 560.0
     }
 
-    fn panel_height(self, has_path: bool, auth_required: bool) -> u64 {
-        let header =
-            40.0 + if has_path { 36.0 } else { 0.0 } + if auth_required { 24.0 } else { 0.0 };
+    fn panel_height(self, auth_required: bool) -> u64 {
+        let header = 40.0 + if auth_required { 24.0 } else { 0.0 };
         (self.height - header).max(40.0).floor() as u64
     }
 }
@@ -507,6 +506,7 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     fn history_nodes(&self, page: Page, size: Size) -> Vec<Value> {
+        let split = size.split();
         let path = self.history.target.path();
         let picked = match &self.history.target {
             Target::Repository(root) => Some(root.as_path()),
@@ -519,26 +519,45 @@ impl<W: Write + 'static> Workspace<W> {
                 "icons/to-dock.svg",
             ),
         };
-        let mut header = vec![
-            json!({"type":"box","direction":"row","center":true,"gap":4,"children":[
-                self.repository_select("log-repository", picked),
-                {"type":"input","id":"log-filter","value":self.history.filter,
-                    "placeholder":self.tr("Search · author:name · r123","搜索 · author:作者 · r123")},
-                self.refresh_or_cancel("log-refresh", self.tr("Refresh log", "刷新日志")),
-                icon_button("log-move-view", label, icon, false)
-            ]}),
+        let header_row = |children: Vec<Value>| json!({"type":"box","direction":"row","center":true,"gap":4,"children":children});
+        let search = json!({"type":"input","id":"log-filter","value":self.history.filter,
+            "placeholder":self.tr("Search · author:name · r123","搜索 · author:作者 · r123")});
+        let search = if split && path.is_some() {
+            // A bare input takes 200px in a row. Let it share the space with the path.
+            json!({"type":"box","children":[search]})
+        } else {
+            search
+        };
+        let mut toolbar = vec![
+            self.repository_select("log-repository", picked),
+            search,
+            self.refresh_or_cancel("log-refresh", self.tr("Refresh log", "刷新日志")),
+            icon_button("log-move-view", label, icon, false),
         ];
+        let mut path_row = None;
         if let Some(path) = path {
             let display_path = match picked.and_then(|root| path.strip_prefix(root).ok()) {
                 Some(relative) if relative.as_os_str().is_empty() => Path::new("."),
                 Some(relative) => relative,
                 None => path,
             };
-            header.push(json!({"type":"box","direction":"row","center":true,"gap":4,"children":[
-                icon_button("log-clear-path",ui::localized_text(self.chinese, "clearPathFilter"),"winc:close",false),
-                {"type":"text","text":display_path.display().to_string(),"muted":true}
-            ]}));
+            let filter = vec![
+                icon_button(
+                    "log-clear-path",
+                    ui::localized_text(self.chinese, "clearPathFilter"),
+                    "winc:clean",
+                    false,
+                ),
+                json!({"type":"text","text":display_path.display().to_string(),"muted":true}),
+            ];
+            if split {
+                toolbar.extend(filter);
+            } else {
+                path_row = Some(header_row(filter));
+            }
         }
+        let mut header = vec![header_row(toolbar)];
+        header.extend(path_row);
         if self.history.auth_required {
             header.push(
                 json!({"type":"text","id":"log-auth-required","muted":true,"text":self.history_auth_hint()}),
@@ -624,8 +643,8 @@ impl<W: Write + 'static> Workspace<W> {
         };
         let mut card =
             json!({"type":"box","id":"log-detail","style":"card","gap":4,"children":detail});
-        if size.split() {
-            let height = size.panel_height(path.is_some(), self.history.auth_required);
+        if split {
+            let height = size.panel_height(self.history.auth_required);
             card["maxHeight"] = height.into();
             nodes.push(
                 json!({"type":"box","id":"log-columns","direction":"row","gap":6,"children":[
@@ -1231,13 +1250,36 @@ mod tests {
         ] {
             app.chinese = chinese;
             app.history.target = target;
-            let nodes = app.history_nodes(Page::Dock, Size::default());
-            let row = &node(&nodes, "log-header")["children"][1]["children"];
-            assert_eq!(row[0]["id"], "log-clear-path");
-            assert_eq!(row[0]["icon"], "winc:close");
-            assert_eq!(row[0]["text"], label);
-            assert_eq!(row[0]["tooltip"], label);
-            assert_eq!(row[1]["text"], expected.display().to_string());
+            for (width, wide) in [(559.0, false), (560.0, true)] {
+                let nodes = app.history_nodes(
+                    Page::Dock,
+                    Size {
+                        width,
+                        height: 300.0,
+                    },
+                );
+                let rows = node(&nodes, "log-header")["children"].as_array().unwrap();
+                let toolbar = rows[0]["children"].as_array().unwrap();
+                assert_eq!(toolbar[3]["id"], "log-move-view");
+                let filter = if wide {
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(toolbar[1]["children"][0]["id"], "log-filter");
+                    let panels = node(&nodes, "log-columns")["children"].as_array().unwrap();
+                    assert!(panels.iter().all(|panel| panel["maxHeight"] == 260));
+                    &toolbar[4..]
+                } else {
+                    assert_eq!(rows.len(), 2);
+                    assert_eq!(toolbar.len(), 4);
+                    assert_eq!(toolbar[1]["id"], "log-filter");
+                    rows[1]["children"].as_array().unwrap()
+                };
+                assert_eq!(filter.len(), 2);
+                assert_eq!(filter[0]["id"], "log-clear-path");
+                assert_eq!(filter[0]["icon"], "winc:clean");
+                assert_eq!(filter[0]["text"], label);
+                assert_eq!(filter[0]["tooltip"], label);
+                assert_eq!(filter[1]["text"], expected.display().to_string());
+            }
         }
 
         app.repositories.clear();

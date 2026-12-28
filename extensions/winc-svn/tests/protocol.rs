@@ -2114,14 +2114,19 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
     assert_eq!(log["params"]["width"], "full");
     assert_eq!(page_node(&log, "log-repository")["value"], 1);
     let filter = page_node(&log, "log-clear-path");
-    assert_eq!(filter["icon"], "winc:close");
+    assert_eq!(filter["icon"], "winc:clean");
     assert_eq!(filter["tooltip"], "Clear path filter");
-    assert_eq!(
-        page_node(&log, "log-header")["children"][1]["children"][1]["text"],
-        "."
-    );
+    let header = page_node(&log, "log-header")["children"]
+        .as_array()
+        .unwrap();
+    assert_eq!(header.len(), 1);
+    let toolbar = &header[0]["children"];
+    assert_eq!(toolbar[3]["id"], "log-move-view");
+    assert_eq!(&toolbar[4], filter);
+    assert_eq!(toolbar[5]["text"], ".");
     let columns = page_node(&log, "log-columns");
-    assert_eq!(columns["children"][0]["maxHeight"], 224);
+    assert_eq!(columns["children"][0]["maxHeight"], 260);
+    assert_eq!(columns["children"][1]["maxHeight"], 260);
     let entries = page_node(&log, "log-entries");
     assert_eq!(entries["items"].as_array().unwrap().len(), 1);
     assert!(
@@ -2146,6 +2151,13 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
     let stacked = plugin.render("history");
     assert!(find_node(&stacked["params"]["nodes"], "log-columns").is_none());
     assert_eq!(page_node(&stacked, "log-entries")["selected"], "rev:0");
+    let header = page_node(&stacked, "log-header")["children"]
+        .as_array()
+        .unwrap();
+    assert_eq!(header.len(), 2);
+    assert_eq!(header[0]["children"].as_array().unwrap().len(), 4);
+    assert_eq!(&header[1]["children"][0], filter);
+    assert_eq!(header[1]["children"][1]["text"], ".");
     plugin.click("history", "log-clear-path");
     let left_log = plugin.settled("history");
     assert!(find_node(&left_log["params"]["nodes"], "log-clear-path").is_none());
@@ -3986,7 +3998,7 @@ fn sidebar_folder_actions_keep_revert_and_add_within_the_group_and_path() {
     );
     let log = plugin.settled("history");
     assert_eq!(
-        page_node(&log, "log-header")["children"][1]["children"][1]["text"],
+        page_node(&log, "log-header")["children"][0]["children"][5]["text"],
         folder
     );
     assert_eq!(
@@ -4112,7 +4124,7 @@ fn sidebar_folder_history_works_for_conflicts_and_remote_only_directories() {
         );
         let log = plugin.settled("history");
         assert_eq!(
-            page_node(&log, "log-header")["children"][1]["children"][1]["text"],
+            page_node(&log, "log-header")["children"][0]["children"][5]["text"],
             path
         );
         assert!(
@@ -5016,7 +5028,7 @@ fn history_moves_between_dock_and_editor_without_reloading_its_selection() {
     let file = plugin.settled("history-tab");
     assert!(find_node(&file["params"]["nodes"], "log-clear-path").is_some());
     assert_eq!(
-        page_node(&file, "log-header")["children"][1]["children"][1]["text"],
+        page_node(&file, "log-header")["children"][0]["children"][5]["text"],
         "file.txt"
     );
 
