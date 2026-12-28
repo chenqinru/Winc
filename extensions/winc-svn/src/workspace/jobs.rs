@@ -22,6 +22,7 @@ struct Finished<W> {
 
 pub(super) struct Job<W> {
     activity: String,
+    history_load: Option<history::LoadKind>,
     repository: Option<PathBuf>,
     cancel: Arc<AtomicBool>,
     events: mpsc::Receiver<Event<W>>,
@@ -147,6 +148,16 @@ impl<W: Write + 'static> Workspace<W> {
         work: impl FnOnce(&mut Worker<W>) -> T + Send + 'static,
         finish: impl FnOnce(&mut Self, T) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
+        self.start_job_with_history_load(activity, None, work, finish)
+    }
+
+    pub(super) fn start_job_with_history_load<T: Send + 'static>(
+        &mut self,
+        activity: &str,
+        history_load: Option<history::LoadKind>,
+        work: impl FnOnce(&mut Worker<W>) -> T + Send + 'static,
+        finish: impl FnOnce(&mut Self, T) -> Result<(), String> + Send + 'static,
+    ) -> Result<(), String> {
         self.require_idle()?;
         let (events, incoming) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -179,6 +190,7 @@ impl<W: Write + 'static> Workspace<W> {
             .map_err(|error| error.to_string())?;
         self.job = Some(Job {
             activity: activity.into(),
+            history_load,
             repository: None,
             cancel,
             events: incoming,
@@ -195,10 +207,17 @@ impl<W: Write + 'static> Workspace<W> {
         if matches!(self.generation, Some(generate::Generation::Collecting)) {
             self.generation = None;
         }
-        let Some(job) = &mut self.job else { return };
-        if job.cancel.swap(true, Ordering::Relaxed) {
+        let pending_history = std::mem::take(&mut self.pending_history);
+        let Some(job) = self
+            .job
+            .as_mut()
+            .filter(|job| !job.cancel.swap(true, Ordering::Relaxed))
+        else {
+            if pending_history {
+                self.render_history();
+            }
             return;
-        }
+        };
         if let Some((id, reply)) = job.prompt.take() {
             self.client.notify("$/cancelRequest", json!({"id":id}));
             let _ = reply.send(Err("SVN operation cancelled".into()));
@@ -310,6 +329,13 @@ impl<W: Write + 'static> Workspace<W> {
             self.render_status();
             self.render();
         }
+    }
+
+    pub(super) fn history_load(&self) -> Option<history::LoadKind> {
+        self.job
+            .as_ref()
+            .filter(|job| job.scope == self.scope_generation && !job.cancel.load(Ordering::Relaxed))
+            .and_then(|job| job.history_load)
     }
 
     pub(super) fn job_progress(&self) -> Option<(String, bool)> {

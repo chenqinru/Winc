@@ -11,6 +11,12 @@ use std::collections::VecDeque;
 
 const PAGE_SIZE: usize = 40;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum LoadKind {
+    List,
+    More,
+}
+
 #[derive(Default)]
 pub(super) struct History {
     target: Target,
@@ -268,12 +274,14 @@ impl<W: Write + 'static> Workspace<W> {
 
     fn start_history_job<T: Send + 'static>(
         &mut self,
+        kind: LoadKind,
         prompts: auth::PromptMode,
         work: impl FnOnce(&mut jobs::Worker<W>) -> T + Send + 'static,
         finish: impl FnOnce(&mut Self, T) -> Result<(), String> + Send + 'static,
     ) -> Result<(), String> {
-        self.start_job(
+        let result = self.start_job_with_history_load(
             self.tr("Loading log", "正在加载日志"),
+            Some(kind),
             move |worker| {
                 worker.set_auth_prompts(prompts);
                 let result = work(worker);
@@ -291,7 +299,11 @@ impl<W: Write + 'static> Workspace<W> {
                     result
                 }
             },
-        )
+        );
+        if result.is_err() {
+            self.render_history();
+        }
+        result
     }
 
     fn load_history_select(
@@ -325,6 +337,7 @@ impl<W: Write + 'static> Workspace<W> {
             .collect();
         let job_target = target.clone();
         self.start_history_job(
+            LoadKind::List,
             prompts,
             move |worker| {
                 let mut streams = Vec::new();
@@ -478,6 +491,7 @@ impl<W: Write + 'static> Workspace<W> {
             .map(|entry| (entry.info.uuid.clone(), entry.commit.revision))
             .collect();
         self.start_history_job(
+            LoadKind::More,
             prompts,
             move |worker| {
                 let (entries, error) = fetch_page(worker, &target, &mut streams, seen);
@@ -586,18 +600,43 @@ impl<W: Write + 'static> Workspace<W> {
             .map(revision_id)
             .filter(|id| rows.iter().any(|row| row["id"].as_str() == Some(id)))
             .collect();
+        let loading = self.history_load();
+        let loading_list = self.pending_history || loading == Some(LoadKind::List);
         let shown = rows.len();
         let mut list = if rows.is_empty() {
-            vec![
-                json!({"type":"text","muted":true,"text": self.tr("No matching revisions", "没有匹配的修订")}),
-            ]
+            let state = if loading_list {
+                json!({"type":"box","id":"log-loading","direction":"row","center":true,"gap":6,"children":[
+                    {"type":"progress","kind":"spinner"},
+                    {"type":"text","muted":true,"text":self.tr("Loading log…","正在加载日志…")}
+                ]})
+            } else {
+                let text = if filter.is_empty() {
+                    self.tr("No revisions", "暂无修订")
+                } else {
+                    self.tr("No matching revisions", "没有匹配的修订")
+                };
+                json!({"type":"text","muted":true,"text":text})
+            };
+            vec![state]
         } else {
             vec![
                 json!({"type":"tree","id":"log-entries","items":rows,"multiSelect":true,
                 "selected":selected.first().filter(|_| selected.len() == 1), "selectedItems":selected}),
             ]
         };
-        if self.history.has_more() {
+        if loading == Some(LoadKind::More) {
+            let text = if self.chinese {
+                format!("已显示 {shown} 条 · 正在加载更多…")
+            } else {
+                format!("Showing {shown} · Loading more…")
+            };
+            list.push(
+                json!({"type":"box","id":"log-loading-more","center":true,"gap":2,"children":[
+                    {"type":"progress","kind":"spinner"},
+                    {"type":"text","muted":true,"text":text}
+                ]}),
+            );
+        } else if !loading_list && self.history.has_more() {
             let count = if self.chinese {
                 format!("已显示 {shown} 条 · ")
             } else {
@@ -1213,6 +1252,48 @@ mod tests {
     }
 
     #[test]
+    fn empty_log_shows_a_spinner_until_the_load_is_cancelled() {
+        let (_, input) = std::sync::mpsc::channel();
+        let mut app = Workspace::new(Client::new(Vec::new(), input));
+        let list = |app: &Workspace<Vec<u8>>| {
+            let nodes = app.history_nodes(Page::Dock, Size::default());
+            node(&nodes, "log-list")["children"].clone()
+        };
+        let loading = json!([{
+            "type":"box","id":"log-loading","direction":"row","center":true,"gap":6,"children":[
+                {"type":"progress","kind":"spinner"},
+                {"type":"text","muted":true,"text":"Loading log…"}
+            ]
+        }]);
+
+        app.pending_history = true;
+        assert_eq!(list(&app), loading);
+        app.cancel_job();
+        assert!(!app.pending_history);
+        assert_eq!(list(&app)[0]["text"], "No revisions");
+
+        app.history.set_filter("author:test");
+        app.start_history_job(
+            LoadKind::List,
+            auth::PromptMode::Silent,
+            |_| (),
+            |_, ()| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(list(&app), loading);
+        app.cancel_job();
+        assert!(app.job.is_some());
+        assert_eq!(list(&app)[0]["text"], "No matching revisions");
+
+        app.reset_scope();
+        app.chinese = true;
+        assert_eq!(list(&app)[0]["text"], "暂无修订");
+        app.history.set_filter("r12");
+        assert_eq!(list(&app)[0]["text"], "没有匹配的修订");
+        app.shutdown();
+    }
+
+    #[test]
     fn log_path_filter_uses_the_working_copy_and_falls_back_for_unmanaged_paths() {
         let (_, input) = std::sync::mpsc::channel();
         let mut app = Workspace::new(Client::new(Vec::new(), input));
@@ -1467,6 +1548,31 @@ mod tests {
             .format("%Y-%m-%d %H:%M")
             .to_string();
         assert_eq!(details[1]["text"], format!("tester · {expected}"));
+
+        app.start_history_job(
+            LoadKind::More,
+            auth::PromptMode::Silent,
+            |_| (),
+            |_, ()| Ok(()),
+        )
+        .unwrap();
+        let loading = app.history_nodes(Page::Dock, narrow_size);
+        let rows = node(&loading, "log-list")["children"].as_array().unwrap();
+        assert_eq!(&rows[0], list);
+        assert_eq!(
+            rows[1],
+            json!({"type":"box","id":"log-loading-more","center":true,"gap":2,"children":[
+                {"type":"progress","kind":"spinner"},
+                {"type":"text","muted":true,"text":"Showing 1 · Loading more…"}
+            ]})
+        );
+        app.cancel_job();
+        let cancelled = app.history_nodes(Page::Dock, narrow_size);
+        assert_eq!(
+            node(&cancelled, "log-list")["children"][1],
+            pagination("Showing 1 · ", "Load more")
+        );
+        app.shutdown();
 
         app.chinese = true;
         assert_eq!(

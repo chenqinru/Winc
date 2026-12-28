@@ -1547,6 +1547,7 @@ fn svnserve_restored_history_waits_for_a_refresh_and_handles_expired_interaction
         assert_eq!(paused["params"]["page"], page);
         assert_eq!(page_node(&paused, "log-auth-required")["text"], hint);
         assert_eq!(page_node(&paused, "log-refresh")["disabled"], false);
+        assert!(find_node(&paused["params"]["nodes"], "log-loading").is_none());
     }
 
     plugin.click("history-tab", "log-refresh");
@@ -1563,6 +1564,7 @@ fn svnserve_restored_history_waits_for_a_refresh_and_handles_expired_interaction
     });
     assert_eq!(page_node(&paused, "log-auth-required")["text"], hint);
     assert!(find_node(&paused["params"]["nodes"], "cancel-job").is_none());
+    assert!(find_node(&paused["params"]["nodes"], "log-loading").is_none());
 
     plugin.click("history-tab", "log-refresh");
     authenticate(&mut plugin, "copy", "", TEST_SVN_PASSWORD);
@@ -3073,6 +3075,10 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     );
     assert!(find_node(&running["params"]["nodes"], "svn-task").is_none());
     assert_eq!(page_node(&running, "log-list")["maxHeight"], 360);
+    assert_eq!(
+        page_node(&running, "log-loading")["children"][0],
+        json!({"type":"progress","kind":"spinner"})
+    );
     let log_connection = accept_stalled("log");
     plugin.click("history", "cancel-job");
     plugin.status("copy · r1 (1)");
@@ -3086,6 +3092,11 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     );
     assert_eq!(page_node(&idle_log, "log-list")["maxHeight"], 360);
     assert_eq!(page_node(&idle_log, "log-refresh")["icon"], "winc:refresh");
+    assert!(find_node(&idle_log["params"]["nodes"], "log-loading").is_none());
+    assert_eq!(
+        page_node(&idle_log, "log-list")["children"][0]["text"],
+        "暂无修订"
+    );
     drop(log_connection);
 
     plugin.click("history", "log-refresh");
@@ -3520,8 +3531,22 @@ fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
             ]})
         );
     };
+    let loading = plugin.render("history");
+    assert_eq!(
+        page_node(&loading, "log-loading")["children"][0],
+        json!({"type":"progress","kind":"spinner"})
+    );
+    assert!(find_node(&loading["params"]["nodes"], "log-pagination").is_none());
     let first = plugin.settled("history");
     assert_pagination(&first, "Showing 40 · ");
+    plugin.click("history", "log-refresh");
+    let refreshing = plugin.render("history");
+    assert_eq!(
+        page_node(&refreshing, "log-entries"),
+        page_node(&first, "log-entries")
+    );
+    assert!(find_node(&refreshing["params"]["nodes"], "log-loading").is_none());
+    plugin.settled("history");
     plugin.notify(
         "winc/pageResized",
         json!({"page":"history","width":540,"height":480}),
@@ -3536,6 +3561,15 @@ fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
     let filtered = plugin.settled("history");
     assert_pagination(&filtered, "Showing 0 · ");
     plugin.click("history", "log-more");
+    let loading = plugin.render("history");
+    assert_eq!(
+        page_node(&loading, "log-loading-more")["children"],
+        json!([
+            {"type":"progress","kind":"spinner"},
+            {"type":"text","muted":true,"text":"Showing 0 · Loading more…"}
+        ])
+    );
+    assert!(find_node(&loading["params"]["nodes"], "log-pagination").is_none());
     let last = plugin.settled("history");
     let rows = page_node(&last, "log-entries")["items"].as_array().unwrap();
     assert_eq!(rows.len(), 1);
