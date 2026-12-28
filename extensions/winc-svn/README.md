@@ -9,6 +9,7 @@
   - 侧栏状态徽标、按仓库与变更列表（changelist）分组、勾选部分文件提交、支持平铺与目录树视图切换及一键全部折叠/展开。
   - 支持 `⌘↩` / `Ctrl+Enter` 快捷键提交，以及复用 Winc AI 模型与密钥设置的 **AI 生成提交说明**。
   - 支持 `svn update`、检查远端更新（`svn status -u`）、清理（`svn cleanup`）、还原、删除、忽略规则编辑（`svn:ignore`）与文件对比。
+- **编辑器追溯与局部还原**：默认在当前行末尾显示 SVN 作者、修订号和日期，可点击打开修订日志。插件设置 `inlineBlame` 可关闭自动提示。点击行号旁的改动色条可预览、跳转到相邻改动、还原该处或打开整文件对比。局部还原可以用 `⌘Z` / `Ctrl+Z` 撤销。
 - **日志审查、快速查找与增量导出**：
   - 全宽停靠面板（SVN 日志与紧凑单行 SVN 输出）支持筛选作者/版本号/关键字、轻量分页加载、多选修订（`Shift` / `⌘` / `Ctrl`）聚合查看变更文件，并可一键移至编辑区标签页或移回底栏。
   - 变更文件详情支持目录树自动折叠单链目录，以及 JetBrains 风格快速键入查找与高亮。
@@ -73,6 +74,7 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 | P4 页面显隐、徽标与导航 | 侧栏 `winc/setPageVisible`、上游原生 `winc/setBadge`、状态栏图标与活动编辑器事件、编辑区/停靠页互转、切项目关闭停靠页、全宽页面 `width: "full"` 与横排 `center: true` 垂直居中 |
 | P5 树控件与快捷交互 | 协议节点、树行布局、快速键入查找与高亮、`winc/submit` 提交快捷键、鼠标与键盘事件、原生菜单、插件页局部重绘的命中区保护、`winc/saveFile` 另存为弹窗、`winc/showInput` 可选 `label`、AI 提交说明协议 |
 | P6 应用打包 | macOS 应用包、Windows 便携包和两个安装器（NSIS / WiX）、Linux 发布工作流及安装包 |
+| P7 编辑器版本标记 | `winc/setLineMarks` 可选 `baseline: {text, title}`，按文档和插件保存。字段缺省时保留原基准，`null` 清空。宿主通过 `capabilities.limits.lineBaselineBytes` 公布支持和上限，并在 `app/git/changes.rs` 用基准计算原生改动浮窗和概览标尺。仅传 `marks` 继续显示原有色条。已有插件行标记或当前行有插件行尾文字时，`app/git/blame.rs` 隐藏 Git 行尾追溯。 |
 
 上线前建议在各系统打开含两个 SVN 工作副本和一个 Git 仓库的工作区，检查内置启动、侧栏显隐、外部更新、中文路径、提交、AI 生成提交说明和历史日志。对 HTTPS SVN 测试证书确认和 SVN 自身缓存，对文本冲突检查「完成合并」保存结果并清除 SVN 冲突状态。目录结构冲突可保留当前结构或标记已解决；常见的更新冲突支持采用传入的删除或编辑，其他结构变动由用户先调整实际文件再标记已解决。
 

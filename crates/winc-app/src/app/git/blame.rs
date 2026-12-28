@@ -232,7 +232,14 @@ impl App {
     fn inline_blame_on(&self, id: DocumentId) -> bool {
         self.config.git_inline_blame != Some(false)
             && self.git_enabled()
-            && self.editor.active().is_some_and(|doc| doc.id == id)
+            && !self.has_plugin_line_marks(id)
+            && self.editor.active().is_some_and(|doc| {
+                doc.id == id
+                    && !self
+                        .plugin_notes(doc)
+                        .on(doc.text().line_of(doc.selection.head))
+                        .any(|note| !note.note.text.is_empty())
+            })
     }
 
     /// `key` 是否需要逐行追溯的结果：文档开着追溯一栏或用于当前行追溯，差异的一侧开着追溯。

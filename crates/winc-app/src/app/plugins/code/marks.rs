@@ -12,7 +12,7 @@ use winc_backend::Target;
 use winc_core::diff::LineHunk;
 use winc_editor::git::Change;
 
-use super::messages::{Inbound, MAX_INTEGER, Reason, integer};
+use super::messages::{Inbound, MAX_INTEGER, MAX_TITLE, Reason, integer, plain};
 use super::place::{FileRef, read_file_ref};
 use super::*;
 use crate::app::lsp::Shift;
@@ -21,6 +21,15 @@ use crate::app::lsp::Shift;
 pub(super) const MAX_PER_MESSAGE: usize = 10_000;
 /// 一个插件最多保存的文件标记数，更多的被拒绝并写入输出记录。
 pub(super) const MAX_FILE_MARKS: usize = 100_000;
+/// 单个交互式行标记基准的文本字节上限。
+pub(super) const MAX_BASELINE: usize = 512 << 10;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LineBaseline {
+    pub(crate) serial: u64,
+    pub(crate) text: Arc<str>,
+    pub(crate) title: String,
+}
 
 /// 一个文件的标记。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -64,6 +73,8 @@ pub(super) struct LineMarksUpdate {
     revision: u64,
     /// 读取线程已按位置合并的各段改动。
     marks: Vec<LineHunk>,
+    /// 缺省时保留此前的基准，null 清空，带文本和标题的对象替换。
+    baseline: Option<Option<LineBaseline>>,
 }
 
 /// 读取 `params` 中名为 `field` 的标记列表，至多 [`MAX_PER_MESSAGE`] 项。
@@ -109,6 +120,28 @@ pub(super) fn set_line_marks(params: &Json) -> Result<Inbound, Reason> {
         integer(params.get("document"), 0.0, MAX_INTEGER).ok_or_else(|| bad("document"))?;
     let revision =
         integer(params.get("revision"), 0.0, MAX_INTEGER).ok_or_else(|| bad("revision"))?;
+    let baseline = match params.get("baseline") {
+        None => None,
+        Some(Json::Null) => Some(None),
+        Some(base) => {
+            let text = base
+                .get("text")
+                .and_then(Json::as_str)
+                .filter(|text| text.len() <= MAX_BASELINE && !text.contains('\0'))
+                .ok_or_else(|| bad("baseline.text"))?;
+            let title = base
+                .get("title")
+                .and_then(Json::as_str)
+                .map(|title| plain(title, MAX_TITLE, false).trim().to_owned())
+                .filter(|title| !title.is_empty())
+                .ok_or_else(|| bad("baseline.title"))?;
+            Some(Some(LineBaseline {
+                serial: 0,
+                text: Arc::from(text),
+                title,
+            }))
+        }
+    };
     let marks = (mark_list(params, METHOD, "marks")?.iter())
         .map(|mark| {
             let line = |key| {
@@ -132,6 +165,7 @@ pub(super) fn set_line_marks(params: &Json) -> Result<Inbound, Reason> {
         document,
         revision,
         marks: merged(marks.into_iter()),
+        baseline,
     }))
 }
 
@@ -320,6 +354,9 @@ impl LineMarks {
                     + 256
                     + p.hunks.capacity() * size_of::<LineHunk>()
                     + p.hunks.len() * 8 * (size_of::<Point>() + size_of::<LineHunk>())
+                    + p.baseline
+                        .as_ref()
+                        .map_or(0, |base| base.text.len() + base.title.len())
             })
             .sum()
     }
@@ -334,6 +371,7 @@ struct Provider {
     lines: usize,
     /// 按位置排列的各段改动，旧文本一侧只用来区分新增、修改和删除。
     hunks: Vec<LineHunk>,
+    baseline: Option<LineBaseline>,
 }
 
 /// 去掉插件 `plugin` 为文档 `id` 给出的行标记。
@@ -626,24 +664,56 @@ impl App {
             h.new.end = h.new.end.min(count);
             keep
         });
-        let all = &mut plugins.code.line_marks;
-        if hunks.is_empty() {
+        let owner = Arc::downgrade(&process.owner);
+        let code = &mut plugins.code;
+        let all = &mut code.line_marks;
+        let prior = all
+            .get(&id)
+            .and_then(|marks| marks.providers.get(plugin))
+            .and_then(|p| p.baseline.as_ref());
+        let baseline = match update.baseline {
+            None => prior.cloned(),
+            Some(Some(mut base)) => {
+                if let Some(previous) =
+                    prior.filter(|old| old.title == base.title && old.text == base.text)
+                {
+                    Some(previous.clone())
+                } else {
+                    base.serial = self.git.changes.next_plugin_base();
+                    Some(base)
+                }
+            }
+            Some(None) => None,
+        };
+        if hunks.is_empty() && baseline.is_none() {
             forget_line_marks(all, id, plugin);
         } else {
             let marks = all.entry(id).or_default();
             marks.providers.insert(
                 plugin.to_owned(),
                 Provider {
-                    owner: Arc::downgrade(&process.owner),
+                    owner,
                     revision: update.revision,
                     lines: count,
                     hunks,
+                    baseline,
                 },
             );
             *marks.visible.get_mut() = Visible::default();
         }
-        plugins.code.trim(id, &self.editor);
+        code.trim(id, &self.editor);
+        self.discard_stale_line_changes(id);
         self.request_redraw();
+    }
+
+    /// 交互式基准按插件标识排序，取第一个仍有效的提供者。
+    pub(crate) fn plugin_line_baseline(&self, id: DocumentId) -> Option<&LineBaseline> {
+        let marks = self.plugins.as_ref()?.code.line_marks.get(&id)?;
+        marks
+            .providers
+            .values()
+            .filter(|p| p.owner.strong_count() != 0)
+            .find_map(|p| p.baseline.as_ref())
     }
 
     /// 文档 `id` 是否有插件给出的行标记。
@@ -667,6 +737,10 @@ impl App {
     ) -> Option<Ref<'_, [LineHunk]>> {
         let code = &self.plugins.as_ref()?.code;
         let marks = code.line_marks.get(&doc.id)?;
+        if self.plugin_line_baseline(doc.id).is_some() {
+            // 基准产生的行号同时用于绘制和点击，不叠加只有颜色的标记。
+            return None;
+        }
         let stamp = (doc.revision, code.mark_epoch);
         {
             let mut cache = marks.visible.borrow_mut();
@@ -708,5 +782,52 @@ impl App {
         Some(Ref::map(marks.visible.borrow(), |cache| {
             cache.hunks.as_slice()
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn line_marks_accept_legacy_messages_and_bound_the_optional_baseline() {
+        let params = |baseline: Option<Json>| {
+            let mut fields = vec![
+                ("document", Json::Number(1.0)),
+                ("revision", Json::Number(2.0)),
+                (
+                    "marks",
+                    Json::parse(r#"[{"kind":"added","start":1,"end":2}]"#).unwrap(),
+                ),
+            ];
+            if let Some(baseline) = baseline {
+                fields.push(("baseline", baseline));
+            }
+            Json::object(fields)
+        };
+        let Inbound::SetLineMarks(legacy) = set_line_marks(&params(None)).unwrap() else {
+            panic!("expected a line marks update");
+        };
+        assert_eq!(legacy.marks[0].new, 0..2);
+        assert!(legacy.baseline.is_none());
+        let Inbound::SetLineMarks(update) = set_line_marks(&params(Some(Json::Null))).unwrap()
+        else {
+            panic!("expected a line marks update");
+        };
+        assert_eq!(update.baseline, Some(None));
+
+        let baseline = |text| {
+            Json::object([
+                ("title", Json::String("Base".into())),
+                ("text", Json::String(text)),
+            ])
+        };
+        let Inbound::SetLineMarks(update) =
+            set_line_marks(&params(Some(baseline(String::new())))).unwrap()
+        else {
+            panic!("expected a line marks update");
+        };
+        assert!(update.baseline.unwrap().unwrap().text.is_empty());
+        assert!(set_line_marks(&params(Some(baseline("x".repeat(MAX_BASELINE + 1))))).is_err());
     }
 }

@@ -1,6 +1,8 @@
 {
   "description": "管理 Subversion 工作副本",
   "alwaysVisible": "始终显示 SVN 侧栏",
+  "inlineBlame": "在当前行末尾显示 SVN 追溯",
+  "uncommittedLine": "未提交的修改",
   "svnPath": "SVN 程序路径",
   "ignoredRepositories": "忽略的 SVN 仓库路径模式（每行一个）",
   "output": "SVN 输出",

@@ -32,6 +32,12 @@
         "default": false
       },
       {
+        "key": "inlineBlame",
+        "type": "boolean",
+        "title": "%inlineBlame%",
+        "default": true
+      },
+      {
         "key": "svnPath",
         "type": "string",
         "title": "%svnPath%",

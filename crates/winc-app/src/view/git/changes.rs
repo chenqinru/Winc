@@ -38,7 +38,7 @@ pub(in crate::view) fn draw_change_popup(app: &mut App, frame: &mut Frame<'_>) {
     let Some(doc) = app.editor.active() else {
         return;
     };
-    let hunks = app.git.changes.hunks(doc.id);
+    let hunks = app.change_hunks(doc.id);
     let Some(hunk) = hunks.get(popup.hunk).cloned() else {
         return;
     };
@@ -69,12 +69,16 @@ pub(in crate::view) fn draw_change_popup(app: &mut App, frame: &mut Frame<'_>) {
     };
     // 说明下方内容所属的版本；新增的块没有原内容，说明该内容不在基准中。
     let saved = app.git.changes.against_saved(popup.doc);
-    let note = match (hunk.old.is_empty(), saved, app.git.changes.short_head()) {
-        (true, true, _) => t!("git-change-popup-not-saved").to_owned(),
-        (true, false, _) => t!("git-change-popup-not-in-head").to_owned(),
-        (false, true, _) => t!("git-change-popup-saved").to_owned(),
-        (false, false, Some(oid)) => format!("HEAD · {oid}"),
-        (false, false, None) => "HEAD".to_owned(),
+    let note = if let Some(base) = app.plugin_line_baseline(popup.doc) {
+        base.title.clone()
+    } else {
+        match (hunk.old.is_empty(), saved, app.git.changes.short_head()) {
+            (true, true, _) => t!("git-change-popup-not-saved").to_owned(),
+            (true, false, _) => t!("git-change-popup-not-in-head").to_owned(),
+            (false, true, _) => t!("git-change-popup-saved").to_owned(),
+            (false, false, Some(oid)) => format!("HEAD · {oid}"),
+            (false, false, None) => "HEAD".to_owned(),
+        }
     };
     let mut counter = String::new();
     let _ = write!(counter, "{} / {count}", popup.hunk + 1);

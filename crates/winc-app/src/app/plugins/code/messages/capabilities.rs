@@ -82,6 +82,7 @@ fn limits() -> Json {
         ("chooseExtensions", number(asks::MAX_EXTENSIONS)),
         ("codeInputs", number(pages::MAX_CODE_INPUTS)),
         ("decorationBytes", number(code::decorations::LIMIT)),
+        ("lineBaselineBytes", number(code::marks::MAX_BASELINE)),
         ("controls", number(pages::MAX_CONTROLS)),
         ("pageText", number(pages::MAX_PAGE_TEXT)),
         ("windowFieldText", number(pages::WINDOW_FIELD_CHARS)),
@@ -506,6 +507,10 @@ pub(in crate::app::plugins::code) fn capabilities() -> Json {
                 ("winc/watchFiles", "patterns"),
                 ("winc/filesChanged", "files.path files.remote rescan"),
                 ("winc/setBadge", "page badge tooltip"),
+                (
+                    "winc/setLineMarks",
+                    "document revision marks.start marks.end marks.kind baseline.text baseline.title",
+                ),
                 (
                     "winc/setDecorations",
                     "document revision items.line items.text items.icon items.tone items.color items.tooltip items.tooltipIcon items.tooltipIconColor items.id items.menu items.menu.id items.menu.title items.menu.icon items.menu.disabled",

@@ -28,6 +28,150 @@ fn app_with_document(dir: &Path) -> App {
     app
 }
 
+#[test]
+fn muted_line_decoration_displays_its_tooltip_and_revision_menu() {
+    use crate::app::input::context_menu::MenuTarget;
+
+    let dir = sample_folder("settings-plugin-muted-decoration");
+    let mut app = app_with_document(&dir);
+    let doc = app.editor.active().unwrap();
+    let params = format!(
+        r#"{{"document":{},"revision":{},"items":[{{"line":2,"id":"svn-r7","text":"Lin · r7 · 2026-12-28","tooltip":"Lin · r7\n2026-12-28","color":"muted","menu":[{{"id":"log","title":"Show SVN revision"}}]}}]}}"#,
+        doc.id.0, doc.revision,
+    );
+    app.code_message("acme.a", &message(None, "winc/setDecorations", &params));
+    let shown = app.plugin_notes(app.editor.active().unwrap());
+    let note = shown.on(1).next().expect("muted note on line 2");
+    assert_eq!(&*note.note.text, "Lin · r7 · 2026-12-28");
+    assert_eq!(
+        note.note.color.unwrap().of(&app.palette),
+        app.palette.text_muted
+    );
+    let key = note.key;
+    assert!(app.plugin_note_clickable(key));
+
+    let (x, y) = app.mouse();
+    app.hits
+        .plugin_notes
+        .push((cpui_render::Rect::new(x - 1.0, y - 1.0, 20.0, 12.0), key));
+    assert_eq!(app.plugin_note_tip(key).unwrap().1, "Lin · r7\n2026-12-28");
+    assert!(app.plugin_note_clicked(key));
+    let MenuTarget::PluginNotes(menu) = app.overlays.context_menu.as_ref().unwrap().target.clone()
+    else {
+        panic!("expected the decoration menu");
+    };
+    app.plugin_note_chosen(&menu, 0);
+    let clicked = app
+        .code_fake_sent("acme.a")
+        .into_iter()
+        .filter_map(|body| Json::parse(&body))
+        .find(|frame| frame.get("method").and_then(Json::as_str) == Some("winc/decorationClicked"))
+        .unwrap();
+    let params = clicked.get("params").unwrap();
+    assert_eq!(params.get("id").and_then(Json::as_str), Some("svn-r7"));
+    assert_eq!(params.get("item").and_then(Json::as_str), Some("log"));
+    delete_for_test(&dir).unwrap();
+}
+
+#[test]
+fn plugin_baseline_drives_native_changes_and_is_tied_to_its_provider() {
+    use crate::app::git::changes::{ChangeTarget, mark_x};
+
+    let dir = sample_folder("settings-plugin-line-baseline");
+    let mut app = app_with_document(&dir);
+    app.config.git_enabled = Some(false);
+    app.relayout();
+    let doc = app.editor.active().unwrap();
+    let (id, revision) = (doc.id, doc.revision);
+    let base = "// origin\n// b\n// c\n// previous\n";
+    let update = |app: &mut App, baseline: Option<Json>| {
+        let revision = app.editor.document(id).unwrap().revision;
+        let mut fields = vec![
+            ("document", Json::Number(id.0 as f64)),
+            ("revision", Json::Number(revision as f64)),
+            ("marks", Json::Array(vec![])),
+        ];
+        if let Some(baseline) = baseline {
+            fields.push(("baseline", baseline));
+        }
+        app.code_message(
+            "acme.a",
+            &message(None, "winc/setLineMarks", &Json::object(fields).compact()),
+        );
+    };
+    let baseline = Json::object([
+        ("text", Json::String(base.into())),
+        ("title", Json::String("Tracked version".into())),
+    ]);
+    update(&mut app, Some(baseline.clone()));
+    let serial = app.plugin_line_baseline(id).unwrap().serial;
+    update(&mut app, None);
+    update(&mut app, Some(baseline.clone()));
+    assert_eq!(app.plugin_line_baseline(id).unwrap().serial, serial);
+    assert!(app.has_plugin_line_marks(id));
+
+    let current = app.editor.active.unwrap();
+    app.update_line_changes(current);
+    let hunks = app.change_hunks(id);
+    assert_eq!(hunks.len(), 2);
+    assert_eq!(hunks[1].new, 3..4);
+    let layout = app.layout;
+    let x = mark_x(layout.gutter, app.line_numbers_shown());
+    let y = layout.text.y + app.fonts.line_height * 0.5;
+    assert!(app.click_change_mark(x, y));
+    let preview = app.change_preview().unwrap();
+    assert_eq!(
+        preview.lines[0].chars.iter().collect::<String>(),
+        "// origin"
+    );
+    assert!(!preview.lines[0].words.is_empty());
+    app.press_change(ChangeTarget::Next);
+    assert_eq!(app.git.changes.popup.unwrap().hunk, 1);
+    app.press_change(ChangeTarget::Revert);
+    let source = app.editor.document(id).unwrap();
+    assert_eq!(
+        source.text().rope().unwrap().to_string(),
+        "// a\n// b\n// c\n// previous\n"
+    );
+    assert!(source.revision > revision);
+    app.run(winc_editor::Command::Undo);
+    let original = "// a\n// b\n// c\n// d\n";
+    assert_eq!(
+        app.editor
+            .document(id)
+            .unwrap()
+            .text()
+            .rope()
+            .unwrap()
+            .to_string(),
+        original
+    );
+    app.open_change_popup(0);
+    app.press_change(ChangeTarget::ShowDiff);
+    let diff = app.editor.active().unwrap().diff.as_ref().unwrap();
+    assert_eq!(diff.old.title, "Tracked version");
+    assert_eq!(diff.old.text.to_string(), base);
+    assert_eq!(diff.new.text.to_string(), original);
+
+    app.editor.active = Some(current);
+    app.code_tick(Instant::now());
+    app.open_change_popup(0);
+    assert!(app.git.changes.popup.is_some());
+    update(&mut app, Some(Json::Null));
+    assert!(app.plugin_line_baseline(id).is_none());
+    assert!(app.change_hunks(id).is_empty());
+    assert!(app.git.changes.popup.is_none());
+    update(&mut app, Some(baseline));
+    app.update_line_changes(current);
+    assert_eq!(app.change_hunks(id).len(), 2);
+    app.open_change_popup(0);
+    app.stop_code_plugins();
+    assert!(app.plugin_line_baseline(id).is_none());
+    assert!(app.change_hunks(id).is_empty());
+    assert!(app.git.changes.popup.is_none());
+    delete_for_test(&dir).unwrap();
+}
+
 /// 不能报告工作区以外文件的问题。进程停止后，它报告的问题从打开的文档和问题列表中去掉。
 #[test]
 fn reported_problems_end_with_the_process() {

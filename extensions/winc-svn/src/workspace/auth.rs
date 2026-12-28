@@ -10,6 +10,7 @@ pub(super) struct Session {
     credentials: BTreeMap<RealmKey, Credentials>,
     usernames: BTreeMap<RealmKey, String>,
     certificates: BTreeMap<String, Certificate>,
+    login_generation: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -275,6 +276,10 @@ fn prompt_pick(
 }
 
 impl Session {
+    pub(super) fn login_generation(&self) -> u64 {
+        self.login_generation
+    }
+
     pub(super) fn run(
         &mut self,
         runner: &mut Runner,
@@ -341,6 +346,9 @@ impl Session {
                 }
                 if let Some((key, credentials)) = realm.zip(credentials) {
                     self.credentials.insert(key, credentials);
+                }
+                if entered {
+                    self.login_generation += 1;
                 }
                 return Ok(output);
             }
@@ -694,6 +702,7 @@ esac
                 |text| notices.push(text.to_owned()),
             );
             assert!(result.is_ok(), "{mode}: {:?}", runner.records);
+            assert_eq!(session.login_generation(), 1, "{mode}");
             assert_eq!(
                 notices,
                 expected_notice
@@ -712,6 +721,7 @@ esac
                     |_| panic!("unexpected notice on reuse"),
                 );
                 assert!(result.is_ok(), "{mode}: {:?}", runner.records);
+                assert_eq!(session.login_generation(), 1, "{mode}");
             }
             let probes = fs::read_to_string(dir.path().join("probes")).unwrap_or_default();
             assert_eq!(

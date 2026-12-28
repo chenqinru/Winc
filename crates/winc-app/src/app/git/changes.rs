@@ -2,7 +2,7 @@
 //! 小三角；点击标记弹出卡片，提供原内容、回滚和显示差异。
 //!
 //! 基准是文件在 `HEAD` 中的内容；文件不在仓库或 `HEAD` 中、且开启了「标记未保存的修改」时，改为
-//! 磁盘上已保存的内容（[`BaseKind`]）。基准在首次使用时于后台读取，按文档编码解码。改动按文档版本号
+//! 磁盘上已保存的内容（[`BaseKind`]）。插件也可提供基准，并优先参与比较。改动按文档版本号
 //! 缓存，文本变化时在后台重新计算；回滚、跳转和打开卡片需要准确的行号，标记不是最新时当场计算。
 //! 绘制由 `view/git/changes.rs` 完成。
 
@@ -60,6 +60,8 @@ enum BaseKind {
     Head,
     /// 磁盘上已保存的内容；值是读取时文档记下的磁盘状态，文档的磁盘状态改变后作废。
     Saved(DiskStamp),
+    /// 插件提供的基准；序号随基准替换而变化。
+    Plugin(u64),
 }
 
 /// 后台计算完成的改动。
@@ -195,6 +197,8 @@ pub(crate) struct LineChanges {
     oid: Option<String>,
     /// 基准编号，每作废一次加 1；作废前发出的请求送达时据此丢弃。
     epoch: u64,
+    /// 插件模块重启时保留序号，避免接收上一次运行发出的比较结果。
+    plugin_base_serial: u64,
     marks: HashMap<DocumentId, Marks>,
     /// 正在后台重新计算的文档及其版本号；同一文档同一时刻只计算一次。
     computing: HashMap<DocumentId, u64>,
@@ -226,6 +230,7 @@ impl Default for LineChanges {
             pending: HashSet::new(),
             oid: None,
             epoch: 0,
+            plugin_base_serial: 0,
             marks: HashMap::new(),
             computing: HashMap::new(),
             computed: channel(),
@@ -240,6 +245,23 @@ impl Default for LineChanges {
 }
 
 impl LineChanges {
+    pub(in crate::app) fn next_plugin_base(&mut self) -> u64 {
+        self.plugin_base_serial += 1;
+        self.plugin_base_serial
+    }
+
+    pub(in crate::app) fn forget_plugin_bases(&mut self) {
+        let documents: Vec<_> = self
+            .marks
+            .iter()
+            .filter(|(_, marks)| matches!(marks.base, BaseKind::Plugin(_)))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in documents {
+            self.clear_marks(id);
+        }
+    }
+
     /// 作废所有基准和改动（`HEAD` 变化、仓库更换或模块关闭时）。
     pub(super) fn forget(&mut self) {
         self.bases.clear();
@@ -259,10 +281,14 @@ impl LineChanges {
 
     /// 在文档 `id` 关闭后释放其改动；卡片属于该文档时关闭卡片。
     pub(super) fn forget_document(&mut self, id: DocumentId) {
-        self.marks.remove(&id);
         self.computing.remove(&id);
         self.saved.remove(&id);
         self.saved_pending.remove(&id);
+        self.clear_marks(id);
+    }
+
+    fn clear_marks(&mut self, id: DocumentId) {
+        self.marks.remove(&id);
         if self.popup.is_some_and(|p| p.doc == id) {
             self.popup = None;
         }
@@ -292,17 +318,6 @@ impl LineChanges {
         self.oid.as_deref().map(|oid| &oid[..oid.len().min(7)])
     }
 
-    /// 返回文档 `doc` 已计算的改动所依据的基准内容；没有改动或基准已作废时返回 `None`。
-    fn base_of(&self, doc: &Document) -> Option<Arc<str>> {
-        match self.marks.get(&doc.id)?.base {
-            BaseKind::Head => self.bases.get(doc.path.as_deref()?)?.clone(),
-            BaseKind::Saved(stamp) => {
-                let saved = self.saved.get(&doc.id).filter(|s| s.stamp == stamp)?;
-                saved.text.clone()
-            }
-        }
-    }
-
     /// 返回文档 `id` 已计算的改动所依据的基准种类；没有改动时返回 `None`。
     fn base_kind(&self, id: DocumentId) -> Option<BaseKind> {
         self.marks.get(&id).map(|m| m.base)
@@ -320,6 +335,58 @@ impl LineChanges {
 }
 
 impl App {
+    fn matches_plugin_base(&self, id: DocumentId, base: BaseKind) -> bool {
+        match base {
+            BaseKind::Plugin(serial) => self
+                .plugin_line_baseline(id)
+                .is_some_and(|base| base.serial == serial),
+            _ => !self.has_plugin_line_marks(id),
+        }
+    }
+
+    pub(in crate::app) fn discard_stale_line_changes(&mut self, id: DocumentId) {
+        if self
+            .git
+            .changes
+            .base_kind(id)
+            .is_some_and(|kind| !self.matches_plugin_base(id, kind))
+        {
+            self.git.changes.clear_marks(id);
+        }
+    }
+
+    /// 绘制和命中查询只使用当前提供者的比较结果。
+    pub(crate) fn change_hunks(&self, id: DocumentId) -> &[LineHunk] {
+        let changes = &self.git.changes;
+        if changes
+            .base_kind(id)
+            .is_some_and(|base| self.matches_plugin_base(id, base))
+        {
+            changes.hunks(id)
+        } else {
+            &[]
+        }
+    }
+
+    /// 返回已计算改动所依据的基准；插件已退出或更换基准时返回 `None`。
+    fn change_base_text(&self, doc: &Document) -> Option<Arc<str>> {
+        let changes = &self.git.changes;
+        let kind = changes.base_kind(doc.id)?;
+        if !self.matches_plugin_base(doc.id, kind) {
+            return None;
+        }
+        match kind {
+            BaseKind::Head => changes.bases.get(doc.path.as_deref()?)?.clone(),
+            BaseKind::Saved(stamp) => changes
+                .saved
+                .get(&doc.id)
+                .filter(|saved| saved.stamp == stamp)?
+                .text
+                .clone(),
+            BaseKind::Plugin(_) => Some(self.plugin_line_baseline(doc.id)?.text.clone()),
+        }
+    }
+
     /// 是否在行号栏标出未保存的修改（`editor.markUnsavedChanges`，默认否）。
     pub(crate) fn marks_unsaved_changes(&self) -> bool {
         self.config.mark_unsaved_changes == Some(true)
@@ -330,7 +397,13 @@ impl App {
     /// 读取，返回 [`BaseState::Pending`]。
     fn line_change_base(&mut self, index: usize) -> BaseState {
         let doc = &self.editor.documents[index];
-        // 插件给出行标记的文档不再比较。
+        if let Some(base) = self.plugin_line_baseline(doc.id)
+            && doc.shows_text()
+            && !doc.is_large()
+        {
+            return BaseState::Ready(base.text.clone(), BaseKind::Plugin(base.serial));
+        }
+        // 只有颜色标记的插件继续使用自己的结果。
         if self.has_plugin_line_marks(doc.id) {
             return BaseState::None;
         }
@@ -379,10 +452,11 @@ impl App {
     /// 连续输入时不会排队执行多次全文比较。
     pub(crate) fn update_line_changes(&mut self, index: usize) {
         let id = self.editor.documents[index].id;
+        self.discard_stale_line_changes(id);
         let (base, kind) = match self.line_change_base(index) {
             BaseState::Ready(base, kind) => (base, kind),
             BaseState::None => {
-                self.git.changes.marks.remove(&id);
+                self.git.changes.clear_marks(id);
                 return;
             }
             // 已保存的版本变了（保存过、被其他程序修改）：旧的改动不再对应，不再绘制。
@@ -428,7 +502,7 @@ impl App {
             .iter()
             .position(|d| d.id == popup.doc)?;
         let doc = &self.editor.documents[index];
-        let hunk = self.git.changes.hunks(doc.id).get(popup.hunk)?.clone();
+        let hunk = self.change_hunks(doc.id).get(popup.hunk)?.clone();
         let key = PreviewKey {
             doc: doc.id,
             revision: doc.revision,
@@ -442,7 +516,7 @@ impl App {
         {
             return Some(preview.clone());
         }
-        let base = self.git.changes.base_of(doc)?;
+        let base = self.change_base_text(doc)?;
         let old = lines_of(&base, hunk.old.clone());
         let new = current_lines(doc, &hunk);
         let language = doc.highlighter.language();
@@ -492,6 +566,8 @@ impl App {
         let Some(index) = self.editor.active else {
             return;
         };
+        let id = self.editor.documents[index].id;
+        self.discard_stale_line_changes(id);
         let BaseState::Ready(base, kind) = self.line_change_base(index) else {
             return;
         };
@@ -578,7 +654,9 @@ impl App {
             }
             self.git.changes.computing.remove(&computed.id);
             // 等待结果期间文档已关闭。
-            if self.editor.document(computed.id).is_none() {
+            if self.editor.document(computed.id).is_none()
+                || !self.matches_plugin_base(computed.id, computed.base)
+            {
                 continue;
             }
             // 只丢弃比已有结果更旧的结果；比文档当前版本旧的结果仍先使用，下一帧继续重新计算。
@@ -602,7 +680,7 @@ impl App {
             // 卡片指向的改动可能已不存在。
             if let Some(popup) = self.git.changes.popup
                 && popup.doc == computed.id
-                && popup.hunk >= self.git.changes.hunks(computed.id).len()
+                && popup.hunk >= self.change_hunks(computed.id).len()
             {
                 self.git.changes.popup = None;
             }
@@ -633,7 +711,7 @@ impl App {
         }
         // 与绘制一致：只看预览时不画行号栏，此前算好的改动不在原来的位置响应。
         let doc = self.editor.active().filter(|d| d.shows_text())?;
-        let hunks = self.git.changes.hunks(doc.id);
+        let hunks = self.change_hunks(doc.id);
         if hunks.is_empty() {
             return None;
         }
@@ -661,7 +739,7 @@ impl App {
             return None;
         }
         let doc = self.editor.active().filter(|d| d.shows_text())?;
-        let hunks = self.git.changes.hunks(doc.id);
+        let hunks = self.change_hunks(doc.id);
         let track = self.layout.editor;
         let left = track.right() - GIT_LANE.0;
         if hunks.is_empty()
@@ -685,7 +763,7 @@ impl App {
     /// 返回锚点矩形（标记上鼠标所在的高度）与「修改 · 第 3–4 行」形式的说明（按当前行号）。
     pub(crate) fn ruler_tip(&self, hunk: usize) -> Option<(Rect, String)> {
         let doc = self.editor.active()?;
-        let h = self.git.changes.hunks(doc.id).get(hunk)?;
+        let h = self.change_hunks(doc.id).get(hunk)?;
         let ruler = Ruler::new(self.layout.editor, doc.row_count());
         let mark = ruler.rect(GIT_LANE, ruler_rows(doc, h));
         // 提示跟随鼠标高度：数十行的改动在标尺上较长，锚定在下沿时会远离鼠标。
@@ -716,7 +794,7 @@ impl App {
         let Some(doc) = self.editor.active() else {
             return;
         };
-        let Some(h) = self.git.changes.hunks(doc.id).get(hunk).cloned() else {
+        let Some(h) = self.change_hunks(doc.id).get(hunk).cloned() else {
             return;
         };
         let line = h.new.start.min(doc.text().line_count() - 1);
@@ -752,7 +830,7 @@ impl App {
             return true;
         };
         let id = doc.id;
-        let h = &self.git.changes.hunks(id)[hunk];
+        let h = &self.change_hunks(id)[hunk];
         let anchor = if h.new.is_empty() {
             (h.new.start, h.new.start)
         } else {
@@ -776,7 +854,7 @@ impl App {
             return;
         };
         let id = doc.id;
-        let Some(h) = self.git.changes.hunks(id).get(hunk).cloned() else {
+        let Some(h) = self.change_hunks(id).get(hunk).cloned() else {
             return;
         };
         self.reveal_line(h.new.start);
@@ -808,7 +886,12 @@ impl App {
         let Some(popup) = self.git.changes.popup else {
             return;
         };
-        let count = self.git.changes.hunks(popup.doc).len();
+        let count = self.change_hunks(popup.doc).len();
+        if self.editor.active().map(|doc| doc.id) != Some(popup.doc) || popup.hunk >= count {
+            self.git.changes.popup = None;
+            self.request_redraw();
+            return;
+        }
         match target {
             ChangeTarget::Previous if popup.hunk > 0 => self.open_change_popup(popup.hunk - 1),
             ChangeTarget::Next if popup.hunk + 1 < count => self.open_change_popup(popup.hunk + 1),
@@ -818,7 +901,13 @@ impl App {
                 self.git.changes.popup = None;
                 match self.git.changes.base_kind(popup.doc) {
                     Some(BaseKind::Saved(_)) => self.compare_with_saved(),
-                    _ => self.git_show_changes(),
+                    Some(BaseKind::Plugin(_)) => {
+                        if let Some(base) = self.plugin_line_baseline(popup.doc) {
+                            self.compare_with_baseline(base.title.clone(), base.text.clone());
+                        }
+                    }
+                    Some(BaseKind::Head) => self.git_show_changes(),
+                    None => {}
                 }
             }
             ChangeTarget::Close => self.git.changes.popup = None,
@@ -835,10 +924,10 @@ impl App {
             return;
         };
         let doc = &self.editor.documents[index];
-        let Some(h) = self.git.changes.hunks(doc.id).get(hunk).cloned() else {
+        let Some(h) = self.change_hunks(doc.id).get(hunk).cloned() else {
             return;
         };
-        let Some(base) = self.git.changes.base_of(doc) else {
+        let Some(base) = self.change_base_text(doc) else {
             return;
         };
         let inserted = lines_of(&base, h.old.clone());
@@ -860,7 +949,7 @@ impl App {
         let Some(doc) = self.editor.active() else {
             return false;
         };
-        let hunks = self.git.changes.hunks(doc.id);
+        let hunks = self.change_hunks(doc.id);
         if hunks.is_empty() {
             return false;
         }
@@ -890,9 +979,7 @@ impl App {
         };
         let caret = doc.text().line_of(doc.selection.head);
         let hit = self
-            .git
-            .changes
-            .hunks(doc.id)
+            .change_hunks(doc.id)
             .iter()
             .position(|h| h.new.contains(&caret) || (h.new.is_empty() && h.new.start == caret));
         match hit {

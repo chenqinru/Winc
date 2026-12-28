@@ -386,6 +386,9 @@ impl Runner {
             "info",
             "--force-interactive",
             "--no-auth-cache",
+            // Realm and fingerprint probes use piped prompts. Don't open a platform keychain UI.
+            "--config-option",
+            "config:auth:password-stores=",
             "--xml",
             "--",
             url,

@@ -1,4 +1,5 @@
 mod auth;
+mod blame;
 mod branches;
 mod commit;
 mod conflict;
@@ -49,6 +50,7 @@ struct OpenDocument {
     baseline: Option<String>,
     modified: bool,
     marked: bool,
+    sent_baseline: bool,
 }
 
 pub struct Workspace<W> {
@@ -62,6 +64,7 @@ pub struct Workspace<W> {
     active_file: Option<PathBuf>,
     documents: BTreeMap<u64, OpenDocument>,
     dirty_documents: BTreeSet<u64>,
+    line_baseline_limit: usize,
     refresh: Option<(Instant, bool)>,
     refresh_revision: u64,
     next_manual_refresh: Option<Instant>,
@@ -82,6 +85,7 @@ pub struct Workspace<W> {
     history_view: Option<history::View>,
     output_revision: Option<u64>,
     blamed: BTreeSet<u64>,
+    inline_blame: blame::Inline,
     pending_blame: BTreeSet<PathBuf>,
     merges: BTreeMap<u64, PathBuf>,
     scope_generation: u64,
@@ -133,6 +137,7 @@ impl<W: Write + 'static> Workspace<W> {
             active_file: None,
             documents: BTreeMap::new(),
             dirty_documents: BTreeSet::new(),
+            line_baseline_limit: 0,
             refresh: None,
             refresh_revision: 0,
             next_manual_refresh: None,
@@ -153,6 +158,7 @@ impl<W: Write + 'static> Workspace<W> {
             history_view: None,
             output_revision: None,
             blamed: BTreeSet::new(),
+            inline_blame: blame::Inline::default(),
             pending_blame: BTreeSet::new(),
             merges: BTreeMap::new(),
             scope_generation: 0,
@@ -188,6 +194,7 @@ impl<W: Write + 'static> Workspace<W> {
         self.incoming_diff = None;
         self.pending_branch = None;
         self.recent_task = None;
+        self.reset_inline_blame();
         self.repositories.clear();
         self.externals.clear();
         self.preferences = Preferences::load(self.scope());
@@ -240,6 +247,7 @@ impl<W: Write + 'static> Workspace<W> {
             self.runner.version = None;
             self.auth = auth::Session::default();
             self.recent_task = None;
+            self.reset_inline_blame();
             for repo in self.repositories.values_mut() {
                 repo.recent = None;
             }
@@ -256,6 +264,7 @@ impl<W: Write + 'static> Workspace<W> {
             }
         }
         self.ignore = patterns.build().unwrap_or_else(|_| GlobSet::empty());
+        self.watch_inline_blame(settings["inlineBlame"] != false);
     }
 
     pub fn event(&mut self, event: Value) {
@@ -270,6 +279,11 @@ impl<W: Write + 'static> Workspace<W> {
         self.auth_required = false;
         let result = match event["method"].as_str().unwrap_or("") {
             "winc/initialize" => {
+                self.line_baseline_limit = p["capabilities"]["limits"]["lineBaselineBytes"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .unwrap_or(0)
+                    .min(512 << 10);
                 self.root = path(&p["workspace"]);
                 self.folders = folders(&p["folders"]);
                 self.chinese = p["locale"]
@@ -448,6 +462,10 @@ impl<W: Write + 'static> Workspace<W> {
                 self.active_editor_changed(p);
                 Ok(())
             }
+            "winc/selectionChanged" => {
+                self.inline_blame.selection(p);
+                Ok(())
+            }
             "winc/documentOpened"
             | "winc/documentChanged"
             | "winc/documentSaved"
@@ -481,6 +499,7 @@ impl<W: Write + 'static> Workspace<W> {
         self.poll_job();
         self.expire_generation();
         self.poll_recent();
+        self.poll_inline_blame();
         if self.job.is_some() {
             let cached: Vec<_> = self
                 .dirty_documents
@@ -708,6 +727,7 @@ impl<W: Write + 'static> Workspace<W> {
     fn run(&mut self, cwd: Option<&Path>, args: &[String]) -> Result<Output, String> {
         let client = &mut self.client;
         let mut notices = Vec::new();
+        let login = self.auth.login_generation();
         let result = self.auth.run(
             &mut self.runner,
             cwd,
@@ -720,7 +740,12 @@ impl<W: Write + 'static> Workspace<W> {
             self.notice(&message, false);
         }
         match result {
-            Ok(output) => Ok(output),
+            Ok(output) => {
+                if self.auth.login_generation() != login {
+                    self.inline_blame.retry_after_login();
+                }
+                Ok(output)
+            }
             Err(auth::AuthError::Failed(error)) => Err(error),
             Err(auth::AuthError::Declined) => {
                 self.auth_declined = true;

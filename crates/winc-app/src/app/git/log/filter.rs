@@ -131,7 +131,12 @@ impl App {
             line if line > first && text.line_start(line) == to => line - 1,
             line => line,
         };
-        let hunks = self.git.changes.hunks(doc.id);
+        // 插件基准的行号不能用于 Git 的 HEAD 历史。
+        let hunks = if self.has_plugin_line_marks(doc.id) {
+            &[]
+        } else {
+            self.change_hunks(doc.id)
+        };
         let range = (head_line(hunks, first) + 1, head_line(hunks, last) + 1);
         self.open_history(&path, Some(range));
     }

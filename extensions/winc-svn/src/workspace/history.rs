@@ -975,6 +975,7 @@ impl<W: Write + 'static> Workspace<W> {
         };
         let revision = doc.revision;
         if self.blamed.remove(&id) {
+            self.inline_blame.retry();
             self.client.notify(
                 "winc/setDecorations",
                 json!({"document":id,"revision":revision,"items":[]}),
@@ -995,13 +996,14 @@ impl<W: Write + 'static> Workspace<W> {
         )?;
         let lines = xml::blame(output.text()?)?;
         let positions = blame_positions(&base, &current);
-        let items: Vec<_> = lines.iter().filter_map(|line| {
-            let current = positions.get(&line.line)?;
-            Some(json!({"line":current,"id":format!("svn-r{}",line.revision),
-                "text":format!("{} · r{} · {}",line.author,line.revision,line.date.split('T').next().unwrap_or("")),
-                "tooltip":format!("{} · r{}\n{}",line.author,line.revision,line.date),"tone":"muted",
-                "menu":[{"id":"log","title":self.tr("Show SVN revision","查看 SVN 修订")}]}))
-        }).take(10_000).collect();
+        let items: Vec<_> = lines
+            .iter()
+            .filter_map(|line| {
+                let current = positions.get(&line.line)?;
+                Some(self.blame_note(*current, line))
+            })
+            .take(10_000)
+            .collect();
         self.blamed.insert(id);
         self.client.notify(
             "winc/setDecorations",
@@ -1151,7 +1153,7 @@ pub(super) fn local_date(date: &str, format: &str) -> String {
     )
 }
 
-fn blame_positions(base: &str, current: &str) -> BTreeMap<usize, usize> {
+pub(super) fn blame_positions(base: &str, current: &str) -> BTreeMap<usize, usize> {
     let base = base.replace("\r\n", "\n");
     let current = current.replace("\r\n", "\n");
     let diff = similar::TextDiff::configure()

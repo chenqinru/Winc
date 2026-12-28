@@ -35,6 +35,7 @@ impl<W: Write + 'static> Workspace<W> {
                         baseline: None,
                         modified: params["modified"] == true,
                         marked: false,
+                        sent_baseline: false,
                     },
                 );
             }
@@ -118,15 +119,31 @@ impl<W: Write + 'static> Workspace<W> {
             None
         };
         let doc = self.documents.get_mut(&id).unwrap();
-        let marks = baseline
-            .as_ref()
-            .map_or_else(Vec::new, |base| line_marks(base, &doc.text));
-        doc.marked = !marks.is_empty();
+        let interactive = baseline.as_ref().filter(|base| {
+            self.line_baseline_limit != 0
+                && base.len() <= self.line_baseline_limit
+                && !base.contains('\0')
+        });
+        if interactive.is_some() && doc.sent_baseline && doc.baseline.is_some() {
+            return;
+        }
+        let marks = if interactive.is_some() {
+            Vec::new()
+        } else {
+            baseline
+                .as_ref()
+                .map_or_else(Vec::new, |base| line_marks(base, &doc.text))
+        };
+        let mut params = json!({"document":id,"revision":doc.revision,"marks":marks});
+        if let Some(base) = interactive {
+            params["baseline"] = json!({"text":base,"title":"SVN BASE"});
+        } else if doc.sent_baseline {
+            params["baseline"] = Value::Null;
+        }
+        doc.sent_baseline = interactive.is_some();
+        doc.marked = doc.sent_baseline || !marks.is_empty();
         doc.baseline = baseline;
-        self.client.notify(
-            "winc/setLineMarks",
-            json!({"document":id,"revision":doc.revision,"marks":marks}),
-        );
+        self.client.notify("winc/setLineMarks", params);
     }
 }
 

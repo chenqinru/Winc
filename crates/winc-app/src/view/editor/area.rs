@@ -167,7 +167,7 @@ pub(super) fn draw_text_area(app: &mut App, frame: &mut Frame<'_>, index: usize)
         } else if let Some(hunks) = plugin_hunks.as_deref() {
             hunks
         } else {
-            app.git.changes.hunks(id)
+            app.change_hunks(id)
         };
         let doc = &app.editor.documents[index];
         let text = doc.text();

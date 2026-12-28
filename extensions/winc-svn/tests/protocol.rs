@@ -50,6 +50,9 @@ fn sidebar_follows_working_copy_metadata() {
         json!({"workspace":{"path":root}}),
     )
     .unwrap();
+    let selection = protocol::read(&mut output).unwrap().unwrap();
+    assert_eq!(selection["method"], "winc/watchSelection");
+    assert_eq!(selection["params"]["enabled"], true);
     let watch = protocol::read(&mut output).unwrap().unwrap();
     assert_eq!(watch["method"], "winc/watchFiles");
     protocol::request(&mut input, 99, "test/unused", json!({})).unwrap();
@@ -821,6 +824,15 @@ impl Plugin {
     }
 
     fn start_localized(workspace: &std::path::Path, state: &std::path::Path, locale: &str) -> Self {
+        Self::start_with_capabilities(workspace, state, locale, Value::Null)
+    }
+
+    fn start_with_capabilities(
+        workspace: &std::path::Path,
+        state: &std::path::Path,
+        locale: &str,
+        capabilities: Value,
+    ) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_winc-svn"))
             .env("WINC_SVN_STATE_DIR", state)
             .stdin(Stdio::piped())
@@ -844,7 +856,7 @@ impl Plugin {
         };
         plugin.notify(
             "winc/initialize",
-            json!({"workspace":{"path":workspace},"locale":locale}),
+            json!({"workspace":{"path":workspace},"locale":locale,"capabilities":capabilities}),
         );
         plugin
     }
@@ -1003,6 +1015,199 @@ fn create_copy(dir: &std::path::Path, repo: &str, copy: &std::path::Path) {
             copy.to_str().unwrap(),
         ],
     );
+}
+
+#[test]
+fn inline_blame_tracks_edits_and_restores_after_full_file_blame() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let file = copy.join("lines.txt");
+    fs::write(&file, "first\nsecond\n").unwrap();
+    svn(&copy, "svn", &["add", "lines.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "first revision"]);
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    assert_eq!(
+        plugin.next("winc/watchSelection")["params"]["enabled"],
+        true
+    );
+    plugin.notify(
+        "winc/documentOpened",
+        json!({
+            "document":7,"revision":1,"path":file,"text":"first\nsecond\n"
+        }),
+    );
+    let caret = |plugin: &mut Plugin, revision, line| {
+        plugin.notify(
+            "winc/selectionChanged",
+            json!({
+                "document":7,"revision":revision,
+                "selections":[{"start":{"line":line,"column":1},"end":{"line":line,"column":1}}]
+            }),
+        );
+    };
+    let note = |plugin: &Plugin, line| {
+        let frame = no_auth_prompt(plugin, |frame| {
+            if frame["method"] != "winc/setDecorations" {
+                return false;
+            }
+            assert_ne!(
+                frame["params"]["items"],
+                json!([]),
+                "cleared while typing or moving"
+            );
+            frame["params"]["items"][0]["line"] == line
+        });
+        assert_eq!(frame["params"]["items"].as_array().unwrap().len(), 1);
+        frame["params"]["items"][0].clone()
+    };
+    caret(&mut plugin, 1, 1);
+    let first = note(&plugin, 1);
+    assert_eq!(first["id"], "svn-r1");
+    assert_eq!(first["color"], "muted");
+    assert!(first.get("tone").is_none());
+    assert_eq!(first["menu"][0]["id"], "log");
+    assert!(first["tooltip"].as_str().unwrap().contains("r1"));
+    caret(&mut plugin, 1, 2);
+    assert_eq!(note(&plugin, 2)["id"], "svn-r1");
+
+    plugin.notify(
+        "winc/documentChanged",
+        json!({
+            "document":7,"revision":2,"text":"local\nfirst\nsecond\n","modified":true
+        }),
+    );
+    no_auth_prompt(&plugin, |frame| {
+        assert_ne!(
+            frame["method"], "winc/setDecorations",
+            "cleared before the new caret"
+        );
+        frame["method"] == "winc/setLineMarks" && frame["params"]["revision"] == 2
+    });
+    caret(&mut plugin, 2, 1);
+    let uncommitted = note(&plugin, 1);
+    assert_eq!(uncommitted["text"], "Uncommitted changes");
+    assert_eq!(uncommitted["color"], "muted");
+    assert!(uncommitted.get("tone").is_none());
+    caret(&mut plugin, 2, 3);
+    assert_eq!(note(&plugin, 3)["id"], "svn-r1");
+
+    let action = json!({"action":"blame","context":{"path":file}});
+    plugin.notify("winc/action", action.clone());
+    let full = plugin.next("winc/setDecorations");
+    assert_eq!(full["params"]["items"].as_array().unwrap().len(), 2);
+    assert_eq!(full["params"]["items"][0]["color"], "muted");
+    caret(&mut plugin, 2, 2);
+    plugin.notify("winc/action", action);
+    assert_eq!(
+        plugin.next("winc/setDecorations")["params"]["items"],
+        json!([])
+    );
+    assert_eq!(note(&plugin, 2)["id"], "svn-r1");
+
+    fs::write(&file, "new base\nsecond\n").unwrap();
+    svn(&copy, "svn", &["commit", "-m", "second revision"]);
+    plugin.notify("winc/filesChanged", json!({"files":[{"path":file}]}));
+    plugin.notify(
+        "winc/documentChanged",
+        json!({
+            "document":7,"revision":3,"text":"new base\nsecond\n","modified":false
+        }),
+    );
+    caret(&mut plugin, 3, 1);
+    no_auth_prompt(&plugin, |frame| {
+        frame["method"] == "winc/setDecorations" && frame["params"]["items"][0]["id"] == "svn-r2"
+    });
+    plugin.notify(
+        "winc/settingsChanged",
+        json!({"settings":{"inlineBlame":false}}),
+    );
+    assert_eq!(
+        plugin.next("winc/setDecorations")["params"]["items"],
+        json!([])
+    );
+    plugin.finish();
+}
+
+#[test]
+fn line_marks_send_baselines_to_capable_hosts_and_clear_them_on_detach() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let (small, large) = (copy.join("small.txt"), copy.join("large.txt"));
+    fs::write(&small, "base\n").unwrap();
+    fs::write(&large, "this base is bigger than the test limit\n").unwrap();
+    svn(&copy, "svn", &["add", "small.txt", "large.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "seed"]);
+
+    let mut plugin = Plugin::start_with_capabilities(
+        &copy,
+        &temp.path().join("state"),
+        "en-US",
+        json!({"limits":{"lineBaselineBytes":16}}),
+    );
+    let line_marks = |plugin: &Plugin, id, revision| {
+        plugin.until(|frame| {
+            frame["method"] == "winc/setLineMarks"
+                && frame["params"]["document"] == id
+                && frame["params"]["revision"] == revision
+        })["params"]
+            .clone()
+    };
+    plugin.notify(
+        "winc/documentOpened",
+        json!({
+            "document":7,"revision":1,"path":small,"text":"base\n"
+        }),
+    );
+    let initial = line_marks(&plugin, 7, 1);
+    assert_eq!(
+        initial["baseline"],
+        json!({"title":"SVN BASE","text":"base\n"})
+    );
+    assert_eq!(initial["marks"], json!([]));
+    plugin.notify(
+        "winc/documentChanged",
+        json!({
+            "document":7,"revision":2,"text":"local only\n","modified":true
+        }),
+    );
+    plugin.notify(
+        "winc/documentOpened",
+        json!({
+            "document":8,"revision":1,"path":large,"text":"unsaved\n","modified":true
+        }),
+    );
+    let fallback = plugin.until(|frame| {
+        if frame["method"] != "winc/setLineMarks" {
+            return false;
+        }
+        assert_ne!(
+            frame["params"]["document"], 7,
+            "resent marks for the same baseline"
+        );
+        frame["params"]["document"] == 8 && frame["params"]["revision"] == 1
+    })["params"]
+        .clone();
+    assert!(fallback.get("baseline").is_none());
+    assert_eq!(
+        fallback["marks"][0],
+        json!({"kind":"modified","start":1,"end":1})
+    );
+    plugin.notify(
+        "winc/settingsChanged",
+        json!({"settings":{"ignoredRepositories":"copy"}}),
+    );
+    let cleared = line_marks(&plugin, 7, 2);
+    assert_eq!(cleared.get("baseline"), Some(&Value::Null));
+    assert_eq!(cleared["marks"], json!([]));
+    plugin.finish();
 }
 
 #[test]
@@ -1229,6 +1434,81 @@ fn authenticate(plugin: &mut Plugin, repository: &str, prefilled: &str, password
     plugin.answer(&ask, json!({"value":password}));
     let remember = plugin.next("winc/showPick");
     plugin.answer(&remember, json!({"index":1}));
+}
+
+#[test]
+fn svnserve_inline_blame_retries_after_foreground_and_background_login() {
+    if !auth_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    secure_repository(root, "repo", "Inline blame login", TEST_SVN_PASSWORD);
+    let repo = repo_url(&root.join("repo"));
+    svn(
+        root,
+        "svn",
+        &[
+            "copy",
+            &format!("{repo}/client.txt"),
+            &format!("{repo}/peer.txt"),
+            "-m",
+            "copy fixture",
+        ],
+    );
+    let server = AuthServer::start(root);
+    let copy = root.join("copy");
+    server.checkout("repo", &copy, TEST_SVN_PASSWORD);
+    for foreground in [false, true] {
+        let state = root.join(if foreground {
+            "foreground"
+        } else {
+            "background"
+        });
+        let mut plugin = Plugin::start(&copy, &state);
+        plugin.notify(
+            "winc/documentOpened",
+            json!({
+                "document":7,"revision":1,"path":copy.join("client.txt"),"text":"after\n"
+            }),
+        );
+        plugin.notify(
+            "winc/selectionChanged",
+            json!({
+                "document":7,"revision":1,
+                "selections":[{"start":{"line":1,"column":1},"end":{"line":1,"column":1}}]
+            }),
+        );
+
+        if foreground {
+            let peer = copy.join("peer.txt");
+            plugin.notify(
+                "winc/documentOpened",
+                json!({
+                    "document":8,"revision":1,"path":peer,"text":"after\n"
+                }),
+            );
+            plugin.notify(
+                "winc/action",
+                json!({"action":"blame","context":{"path":peer}}),
+            );
+        } else {
+            plugin.notify("winc/pageOpened", json!({"page":"history"}));
+            no_auth_prompt(&plugin, |frame| {
+                find_node(&frame["params"]["nodes"], "log-auth-required").is_some()
+            });
+            plugin.click("history", "log-refresh");
+        }
+        authenticate(&mut plugin, "copy", "", TEST_SVN_PASSWORD);
+
+        // The host hasn't moved the caret or sent a new document revision since login.
+        let decoration = no_auth_prompt(&plugin, |frame| {
+            frame["method"] == "winc/setDecorations" && frame["params"]["document"] == 7
+        });
+        assert_eq!(decoration["params"]["items"][0]["id"], "svn-r2");
+        assert_eq!(decoration["params"]["items"][0]["color"], "muted");
+        plugin.finish();
+    }
 }
 
 #[test]
@@ -2594,6 +2874,14 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     );
     assert!(find_node(&running["params"]["nodes"], "svn-task").is_none());
     let connection = accept_stalled("update");
+    plugin.notify(
+        "winc/selectionChanged",
+        json!({
+            "document":7,"revision":1,
+            "selections":[{"start":{"line":1,"column":1},"end":{"line":1,"column":1}}]
+        }),
+    );
+    let inline_connection = accept_stalled("inline blame during update");
     assert_eq!(page_node(&running, "toggle-fold-all")["disabled"], false);
     plugin.click("changes", "toggle-fold-all");
     let collapsed = plugin.render("changes");
@@ -2628,6 +2916,8 @@ fn slow_network_update_and_log_can_be_cancelled_while_document_events_continue()
     let busy = plugin.next("winc/notify");
     assert_eq!(busy["params"]["message"], "已有 SVN 操作正在运行");
     plugin.notify("winc/filesChanged", json!({"files":[{"path":endpoint}]}));
+    plugin.notify("winc/selectionChanged", json!({"document":null}));
+    drop(inline_connection);
     plugin.click("changes", "cancel-job");
     plugin.status("正在取消 (copy)…");
     let resumed = plugin.status("copy · r1 (1)");

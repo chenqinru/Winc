@@ -5,6 +5,7 @@
 //! 文档时右侧是发起比较时的快照，只读。读取和比较在后台进行。
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
 use ropey::Rope;
@@ -24,14 +25,16 @@ enum Reference {
     Clipboard,
     /// 磁盘上已保存的版本。
     Saved,
-    /// 指定分支或标签中的版本（参数为显示名称）。
-    Branch(String),
+    /// 指定版本的显示名称。
+    Named(String),
 }
 
 /// 参照内容的来源：剪贴板中的文字在界面线程上取出，已保存的版本在后台读取。
 enum Left {
     /// 剪贴板中的文字。
     Text(String),
+    /// 已在内存中的具名版本。
+    Baseline(String, Arc<str>),
     /// 按编码读取的文件。
     File(PathBuf, Encoding),
 }
@@ -115,6 +118,12 @@ impl App {
         self.compare_active(Reference::Saved, Left::File(path, encoding));
     }
 
+    pub(in crate::app) fn compare_with_baseline(&mut self, title: String, text: Arc<str>) {
+        if self.active_comparable() {
+            self.compare_active(Reference::Named(title.clone()), Left::Baseline(title, text));
+        }
+    }
+
     /// 打开分支选择器，将当前标签页对应的文件与选中的分支或标签比较。
     pub(in crate::app) fn git_compare_active_with_branch(&mut self) {
         let Some(path) = self.editor.active().and_then(|d| d.path.clone()) else {
@@ -168,7 +177,7 @@ impl App {
                 Err(e) => (String::new(), Err(e)),
             };
             let _ = sender.send(Compared {
-                reference: Reference::Branch(label),
+                reference: Reference::Named(label),
                 selection: false,
                 name,
                 view,
@@ -227,7 +236,7 @@ impl App {
                     )
                 });
             let _ = sender.send(Compared {
-                reference: Reference::Branch(label),
+                reference: Reference::Named(label),
                 selection: false,
                 name,
                 view,
@@ -366,7 +375,7 @@ impl App {
                         t!("editor-compare-clipboard-identical", name = name)
                     }
                     (Reference::Saved, _) => t!("editor-compare-saved-identical", name = name),
-                    (Reference::Branch(branch), _) => {
+                    (Reference::Named(branch), _) => {
                         t!("git-compare-branch-identical", name = name, branch = branch)
                     }
                 });
@@ -375,7 +384,7 @@ impl App {
             let title = match &compared.reference {
                 Reference::Clipboard => t!("editor-compare-clipboard-title", name = name),
                 Reference::Saved => t!("editor-compare-saved-title", name = name),
-                Reference::Branch(branch) => {
+                Reference::Named(branch) => {
                     t!("git-compare-branch-title", name = name, branch = branch)
                 }
             };
@@ -415,17 +424,19 @@ fn compare(
     name: &str,
     indent_heuristic: bool,
 ) -> Result<DiffView, String> {
-    let (title, text) = match left {
-        Left::Text(text) => (t!("editor-compare-side-clipboard"), text),
+    let old = match left {
+        Left::Text(text) => {
+            DiffSide::new(t!("editor-compare-side-clipboard"), &text, None, language)
+        }
+        Left::Baseline(title, text) => DiffSide::new(title, &text, None, language),
         Left::File(path, encoding) => {
             let text = winc_editor::saved_text(&path, encoding).map_err(|e| {
                 let error = e.to_string();
                 t!("editor-compare-saved-failed", name = name, error = error)
             })?;
-            (t!("editor-compare-side-saved"), text)
+            DiffSide::new(t!("editor-compare-side-saved"), &text, None, language)
         }
     };
-    let old = DiffSide::new(title, &text, None, language);
     let path = right.source.as_ref().map(|(path, _)| path.clone());
     let new = DiffSide::new(right.title, &right.text.to_string(), path, language);
     let mut view = DiffView::new_with(old, new, indent_heuristic);

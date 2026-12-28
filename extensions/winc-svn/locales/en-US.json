@@ -1,6 +1,8 @@
 {
   "description": "Manage Subversion working copies",
   "alwaysVisible": "Always show the SVN sidebar",
+  "inlineBlame": "Show SVN blame on the current line",
+  "uncommittedLine": "Uncommitted changes",
   "svnPath": "SVN executable path",
   "ignoredRepositories": "Ignored SVN repository path patterns (one per line)",
   "output": "SVN Output",

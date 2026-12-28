@@ -298,8 +298,12 @@ impl App {
             code.documents.reconsider(now);
         }
         if !followed.is_empty() {
+            let affected: Vec<_> = followed.keys().copied().collect();
             code.mark_epoch = code.mark_epoch.wrapping_add(1);
             code.documents.retire(plugin, generation, followed);
+            for id in affected {
+                self.discard_stale_line_changes(id);
+            }
             self.request_redraw();
         } else if repaint {
             self.request_redraw();
@@ -368,6 +372,7 @@ impl App {
         plugins.timers = Default::default();
         self.preview.pages = Default::default();
         self.editor.watch_plugin_documents(false);
+        self.git.changes.forget_plugin_bases();
         for id in plugins_stopped {
             self.fail_plugin_formats(&id);
         }

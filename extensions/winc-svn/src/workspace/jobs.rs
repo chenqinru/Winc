@@ -259,7 +259,11 @@ impl<W: Write + 'static> Workspace<W> {
                             self.runner.record(record);
                         }
                         if self.runner.executable == runner.executable {
+                            let logged_in = auth.login_generation() != self.auth.login_generation();
                             self.auth = auth;
+                            if logged_in {
+                                self.inline_blame.retry_after_login();
+                            }
                         }
                         if let Err(error) = finish(self)
                             && !auth_declined
@@ -349,6 +353,7 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub fn shutdown(&mut self) {
+        self.inline_blame.stop();
         self.cancel_generation();
         self.cancel_job();
         if let Some(job) = self.job.take() {
