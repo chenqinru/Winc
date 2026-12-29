@@ -308,7 +308,7 @@ pub(super) fn draw_sections(app: &App, frame: &mut Frame<'_>, list: Rect, block:
     frame.rect_clipped(card, RADIUS_ROW, current_fill(app), clip);
 }
 
-/// 当前仓库一节卡片的底色（保持透明，仅用标题蓝色图标与顶栏区分当前仓库）。
+/// FORK-TWEAK(T1): 当前仓库一节卡片的底色（原值为 0.08，改为透明，仅用标题蓝色图标与顶栏区分当前仓库）。
 pub(super) fn current_fill(app: &App) -> Color {
     app.palette.accent.alpha(0.0)
 }

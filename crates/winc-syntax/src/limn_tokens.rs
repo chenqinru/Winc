@@ -273,6 +273,7 @@ fn convert(
     });
 }
 
+/// FORK-TWEAK(T2): Java 本地词法高亮补齐 `@` 注解（`Decorator`）与全大写常量（`Constant`）。
 fn java_color(
     source: &str,
     span: &Range<usize>,
