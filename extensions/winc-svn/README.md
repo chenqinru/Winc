@@ -116,6 +116,7 @@ Release 同时发布对应版本的 SSH 远端服务程序。启用更新的应�
 | --- | --- | --- | --- |
 | 去掉多仓库 Git 当前活动仓库的淡蓝底色 | `7a61d51d7` | `crates/winc-app/src/view/git/commit/others.rs` 将 `current_fill` 改为 `alpha(0.0)` | 上游取消该底色或提供配置开关后，还原为上游实现。 |
 | Java 本地词法高亮补齐 `@` 注解（`Decorator`）与全大写常量（`Constant`） | `1fe457c1a` | `crates/winc-syntax/src/limn_tokens.rs`、`crates/winc-syntax/src/tests/repairs.rs` 和 `crates/winc-syntax/languages/tests/java/` | 上游 `winc-syntax` 或 `limn-hl` 原生支持 Java 注解与常量的词法高亮后，移除本地补丁。 |
+| 提高 Git 提交面板增删行数（`+N −M`）的颜色浓度 | 与本条记录同提交 | `crates/winc-app/src/view/git/commit.rs` 将 `STAT_INK` 从 `0.6` 改为 `0.85` | 上游提高增删行数的对比度或提供颜色浓度配置后，还原为上游实现。 |
 
 上线前建议在各系统打开含两个 SVN 工作副本和一个 Git 仓库的工作区，检查内置启动、侧栏显隐、外部更新、中文路径、提交、AI 生成提交说明和历史日志。对 HTTPS SVN 测试证书确认和 SVN 自身缓存，对文本冲突检查「完成合并」保存结果并清除 SVN 冲突状态。目录结构冲突可保留当前结构或标记已解决；常见的更新冲突支持采用传入的删除或编辑，其他结构变动由用户先调整实际文件再标记已解决。
 
