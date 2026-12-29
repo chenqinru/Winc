@@ -158,6 +158,8 @@ fn convert(
     let mut flags_start = usize::MAX;
     let mut through = 0;
     let jsx = matches!(grammar.name(), "jsx" | "tsx");
+    let java = language.id == "java";
+    let mut annotation_end = None;
     let mut emit = |span: Range<usize>, kind, flags| span.end <= first || emit(span, kind, flags);
     scan(first, &mut |mut span, kind| {
         span.start = span.start.max(through);
@@ -170,6 +172,9 @@ fn convert(
         }
         let mut state = state.borrow_mut();
         let kind = state.doc_comment(&source[span.clone()], kind);
+        if java && let Some(tint) = java_color(source, &span, kind, &mut annotation_end) {
+            return emit(span, Some(tint), NO_BRACKETS);
+        }
         let tint = if kind != L::Comment
             && language.id == "arkts"
             && source[span.clone()] == *"constructor"
@@ -266,6 +271,39 @@ fn convert(
         }
         emit(span, tint, if tint.is_some() { NO_BRACKETS } else { 0 })
     });
+}
+
+fn java_color(
+    source: &str,
+    span: &Range<usize>,
+    kind: L,
+    annotation_end: &mut Option<usize>,
+) -> Option<TokenKind> {
+    let token = &source[span.clone()];
+    // limn 把 @名称识别为变量，把全限定名称的其余部分识别为点和成员。
+    // 只延续紧邻的词法范围，因此不需要在行首续扫状态中保存。
+    let follows_annotation = annotation_end.take() == Some(span.start);
+    if kind == L::Variable && token == "@interface" {
+        return Some(TokenKind::Keyword);
+    }
+    if (kind == L::Variable && token.starts_with('@'))
+        || (follows_annotation
+            && match kind {
+                L::Punctuation => token == ".",
+                L::Property | L::Func | L::Type | L::Variable => {
+                    source[..span.start].ends_with('.')
+                }
+                _ => false,
+            })
+    {
+        *annotation_end = Some(span.end);
+        return Some(TokenKind::Decorator);
+    }
+    // 点后的普通成员名也是标识符，例如 ActivityConvert.INSTANCE。
+    (matches!(kind, L::Variable | L::Type | L::Property)
+        && matches!(token.as_bytes(), [b'A'..=b'Z', rest @ ..] if !rest.is_empty()
+            && rest.iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')))
+    .then_some(TokenKind::Constant)
 }
 
 /// 在普通范围中按字节找出完整的标识符，保留两端的普通文字。

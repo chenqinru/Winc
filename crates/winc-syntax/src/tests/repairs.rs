@@ -49,6 +49,10 @@ fn arbitrary_edit_batches_match_a_fresh_scan_everywhere() {
             "sample.go",
             "package main\nfunc f() {\n  s := `a\nb`\n  _ = s\n}\n",
         ),
+        (
+            "sample.java",
+            "/**\n * @return MAX_RETRY_COUNT\n */\n@org.example.Check(Limits.HTTP_200)\nclass Sample<T> {}\n",
+        ),
     ];
     let mut random = 0x3c19_6ab5;
     for (path, sample) in samples {

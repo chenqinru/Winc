@@ -1,0 +1,118 @@
+  1 | public @interface MyAnno {}
+    | ^^^^^^ keyword
+    |        ^^^^^^^^^^ keyword
+    |                   ^^^^^^ type
+  2 | class Example {
+    | ^^^^^ keyword
+    |       ^^^^^^^ type
+  3 |     @Override
+    |     ^^^^^^^^^ decorator
+  4 |     @PostMapping("/create")
+    |     ^^^^^^^^^^^^ decorator
+    |                  ^^^^^^^^^ string
+  5 |     @RateLimiter(count = 120)
+    |     ^^^^^^^^^^^^ decorator
+    |                        ^ operator
+    |                          ^^^ number
+  6 |     @org.springframework.lang.Nullable
+    |     ^^^^ decorator
+    |         ^ decorator
+    |          ^^^^^^^^^^^^^^^ decorator
+    |                         ^ decorator
+    |                          ^^^^ decorator
+    |                              ^ decorator
+    |                               ^^^^^^^^ decorator
+  7 |     @org.example.Policy(HTTP_200)
+    |     ^^^^ decorator
+    |         ^ decorator
+    |          ^^^^^^^ decorator
+    |                 ^ decorator
+    |                  ^^^^^^ decorator
+    |                         ^^^^^^^^ constant
+  8 |     public CommonResult<T> create(IPage<K> page, List<V> values) {
+    |     ^^^^^^ keyword
+    |            ^^^^^^^^^^^^ type
+    |                        ^ operator
+    |                         ^ type
+    |                          ^ operator
+    |                            ^^^^^^ function
+    |                                   ^^^^^ type
+    |                                        ^ operator
+    |                                         ^ type
+    |                                          ^ operator
+    |                                                  ^^^^ type
+    |                                                      ^ operator
+    |                                                       ^ type
+    |                                                        ^ operator
+  9 |         var converter = ActivityConvert.INSTANCE;
+    |         ^^^ keyword
+    |                       ^ operator
+    |                         ^^^^^^^^^^^^^^^ type
+    |                                         ^^^^^^^^ constant
+ 10 |         var limit = MAX_RETRY_COUNT + HTTP_200;
+    |         ^^^ keyword
+    |                   ^ operator
+    |                     ^^^^^^^^^^^^^^^ constant
+    |                                     ^ operator
+    |                                       ^^^^^^^^ constant
+ 11 |         var auth = "@ss.hasScope(...)";
+    |         ^^^ keyword
+    |                  ^ operator
+    |                    ^^^^^^^^^^^^^^^^^^^ string
+ 12 |         var text = """
+    |         ^^^ keyword
+    |                  ^ operator
+    |                    ^^^ string
+ 13 |             @PostMapping MAX_RETRY_COUNT
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ string
+ 14 |             """;
+    | ^^^^^^^^^^^^^^^ string
+ 15 |         char marker = '@';
+    |         ^^^^ type
+    |                     ^ operator
+    |                       ^^^ string
+ 16 |         // @Override MAX_RETRY_COUNT
+    |         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^ comment
+ 17 |         return converter.convert(page);
+    |         ^^^^^^ keyword
+    |                          ^^^^^^^ function
+ 18 |     }
+ 19 |     /**
+    |     ^^^ comment
+ 20 |      * @param input @Override
+    | ^^^^^^^ comment
+    |        ^^^^^^ keyword
+    |              ^ comment
+    |               ^^^^^ comment
+    |                    ^ comment
+    |                     ^^^^^^^^^ keyword
+ 21 |      * @return MAX_RETRY_COUNT
+    | ^^^^^^^ comment
+    |        ^^^^^^^ keyword
+    |               ^^^^^^^^^^^^^^^^ comment
+ 22 |      */
+    | ^^^^^^^ comment
+ 23 |     void boundaries() {
+    |     ^^^^ type
+    |          ^^^^^^^^^^ function
+ 24 |         List<DTO> types;
+    |         ^^^^ type
+    |             ^ operator
+    |              ^^^ constant
+    |                 ^ operator
+ 25 |         var ignored = A + _MAX + $MAX + MAX$RETRY + HTTP_200é + ÉMAX;
+    |         ^^^ keyword
+    |                     ^ operator
+    |                         ^ operator
+    |                                ^ operator
+    |                                  ^^^^ variable
+    |                                       ^ operator
+    |                                                   ^ operator
+    |                                                     ^^^^^^^^^ type
+    |                                                               ^ operator
+ 26 |         var result = value.HTTP_200();
+    |         ^^^ keyword
+    |                    ^ operator
+    |                            ^^^^^^^^ function
+ 27 |     }
+ 28 | }
