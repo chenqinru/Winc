@@ -1,11 +1,9 @@
 use super::*;
 use std::time::SystemTime;
 
-pub(super) type WorkingCopyStamp = [Option<SystemTime>; 2];
-
 #[derive(Default)]
 pub(super) struct BranchCache {
-    stamp: WorkingCopyStamp,
+    stamp: [Option<SystemTime>; 2],
     info: Option<xml::Info>,
 }
 
@@ -36,8 +34,8 @@ impl BranchCache {
         self.info.as_ref().and_then(branch_label)
     }
 
-    pub fn info(&self) -> Option<(&xml::Info, WorkingCopyStamp)> {
-        Some((self.info.as_ref()?, self.stamp))
+    pub fn info(&self) -> Option<&xml::Info> {
+        self.info.as_ref()
     }
 }
 
@@ -173,6 +171,48 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn branch_card_is_a_fallback_for_elapsed_grants_and_picker_errors() {
+        for elapsed in [Duration::ZERO, Duration::from_secs(4)] {
+            let log = tempfile::NamedTempFile::new().unwrap();
+            let mut output = std::io::BufReader::new(log.reopen().unwrap());
+            let (reply, input) = std::sync::mpsc::channel();
+            let mut app = Workspace::new(Client::new(log.reopen().unwrap(), input));
+            app.open.insert("changes".into());
+            let root = PathBuf::from("copy");
+            app.repositories.insert(root.clone(), Repository::default());
+            let pending = Pending::SwitchAfterCopy {
+                root,
+                url: "file:///repo/branches/created".into(),
+            };
+            reply
+                .send(json!({"id":1,"error":{"message":"Picker unavailable"}}))
+                .unwrap();
+            let result = app.branch_pending(pending, Instant::now() - elapsed);
+
+            let mut next = || crate::protocol::read(&mut output).unwrap();
+            if elapsed.is_zero() {
+                assert_eq!(result.unwrap_err(), "Picker unavailable");
+                assert_eq!(next().unwrap()["method"], "winc/showPick");
+            } else {
+                result.unwrap();
+            }
+            let frame = next().unwrap();
+            assert_eq!(frame["method"], "winc/render");
+            let card = app.branch_bar().unwrap();
+            assert!(frame["params"]["nodes"].as_array().unwrap().contains(&card));
+            if !elapsed.is_zero() {
+                let notice = next().unwrap();
+                assert_eq!(notice["method"], "winc/notify");
+                assert_eq!(
+                    notice["params"]["message"],
+                    "Continue the branch operation from the SVN sidebar"
+                );
+            }
+            assert!(next().is_none());
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -279,21 +319,24 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     fn branch_pending(&mut self, pending: Pending, started: Instant) -> Result<(), String> {
-        self.pending_branch = Some(pending);
-        self.render();
         // The host's UI grant may expire during a network request.
         if started.elapsed() < Duration::from_secs(4) {
-            self.resume_branch()?;
-        } else {
-            self.notice(
-                self.tr(
-                    "Continue the branch operation from the SVN sidebar",
-                    "请在 SVN 侧栏继续分支操作",
-                ),
-                false,
-            );
+            return self.run_branch_step(pending);
         }
+        self.defer_branch_step(pending);
         Ok(())
+    }
+
+    fn defer_branch_step(&mut self, pending: Pending) {
+        self.pending_branch = Some(pending);
+        self.render();
+        self.notice(
+            self.tr(
+                "Continue the branch operation from the SVN sidebar",
+                "请在 SVN 侧栏继续分支操作",
+            ),
+            false,
+        );
     }
 
     pub(super) fn branch_bar(&self) -> Option<Value> {
@@ -345,17 +388,22 @@ impl<W: Write + 'static> Workspace<W> {
         let Some(pending) = self.pending_branch.take() else {
             return Ok(());
         };
+        self.render();
+        self.run_branch_step(pending)
+    }
+
+    fn run_branch_step(&mut self, pending: Pending) -> Result<(), String> {
         let response = match &pending {
             Pending::Choose {
                 operation,
                 candidates,
                 ..
-            } if *operation != Operation::Copy => self.client.pick(
+            } if *operation != Operation::Copy => self.client.pick_with_error(
                 operation.title(self),
                 std::iter::once(self.tr("Enter URL manually…", "手动输入仓库地址…"))
                     .chain(candidates.iter().map(|(label, _)| label.as_str())),
             ),
-            Pending::Choose { operation, .. } => self.client.pick(
+            Pending::Choose { operation, .. } => self.client.pick_with_error(
                 operation.title(self),
                 [
                     self.tr("Branch under branches/", "创建分支（branches/）"),
@@ -363,7 +411,7 @@ impl<W: Write + 'static> Workspace<W> {
                     self.tr("Custom URL…", "自定义仓库地址…"),
                 ],
             ),
-            Pending::Preview { summary, .. } => self.client.pick(
+            Pending::Preview { summary, .. } => self.client.pick_with_error(
                 self.tr("Apply SVN merge?", "确认执行 SVN 合并？"),
                 [
                     self.tr("Cancel", "取消").into(),
@@ -371,7 +419,7 @@ impl<W: Write + 'static> Workspace<W> {
                     self.tr("View full SVN output", "查看完整 SVN 输出").into(),
                 ],
             ),
-            Pending::SwitchAfterCopy { .. } => self.client.pick(
+            Pending::SwitchAfterCopy { .. } => self.client.pick_with_error(
                 self.tr("Branch or tag created", "分支或标签已创建"),
                 [
                     self.tr("Keep current working copy", "保持当前工作副本"),
@@ -381,10 +429,14 @@ impl<W: Write + 'static> Workspace<W> {
         };
         let index = match response {
             Ok(value) => value,
+            Err(error) if error.is_no_interaction() => {
+                self.defer_branch_step(pending);
+                return Ok(());
+            }
             Err(error) => {
                 self.pending_branch = Some(pending);
                 self.render();
-                return Err(error);
+                return Err(error.message);
             }
         };
         let Some(index) = index else {

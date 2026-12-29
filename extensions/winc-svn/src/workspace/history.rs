@@ -252,24 +252,11 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn load_history(&mut self, target: Target) -> Result<(), String> {
-        self.load_history_select(target, None, auth::PromptMode::Interactive)
+        self.load_history_with_prompts(target, auth::PromptMode::Interactive)
     }
 
     pub(super) fn load_history_silently(&mut self, target: Target) -> Result<(), String> {
-        self.load_history_select(target, None, auth::PromptMode::Silent)
-    }
-
-    pub(super) fn open_recent_revision(
-        &mut self,
-        root: PathBuf,
-        revision: u64,
-    ) -> Result<(), String> {
-        self.open_history_page()?;
-        self.load_history_select(
-            Target::Repository(root),
-            Some(revision),
-            auth::PromptMode::Interactive,
-        )
+        self.load_history_with_prompts(target, auth::PromptMode::Silent)
     }
 
     fn start_history_job<T: Send + 'static>(
@@ -306,10 +293,9 @@ impl<W: Write + 'static> Workspace<W> {
         result
     }
 
-    fn load_history_select(
+    fn load_history_with_prompts(
         &mut self,
         target: Target,
-        requested: Option<u64>,
         prompts: auth::PromptMode,
     ) -> Result<(), String> {
         self.require_idle()?;
@@ -370,44 +356,15 @@ impl<W: Write + 'static> Workspace<W> {
                         Err(reason) => error = Some(reason),
                     }
                 }
-                let (mut entries, page_error) =
+                let (entries, page_error) =
                     fetch_page(worker, &job_target, &mut streams, BTreeSet::new());
-                if let Some(revision) = requested
-                    && !entries
-                        .iter()
-                        .any(|entry| entry.commit.revision == revision)
-                    && let Some(stream) = streams.first()
-                    && !worker.cancelled()
-                {
-                    let exact = Target::Revision(stream.scope.clone(), revision);
-                    let mut source = Stream {
-                        end: None,
-                        done: false,
-                        buffered: VecDeque::new(),
-                        ..stream.clone()
-                    };
-                    let (extra, exact_error) = fetch_page(
-                        worker,
-                        &exact,
-                        std::slice::from_mut(&mut source),
-                        BTreeSet::new(),
-                    );
-                    entries.extend(extra);
-                    error = error.or(exact_error);
-                }
                 (!worker.cancelled(), streams, entries, page_error.or(error))
             },
             move |app, (completed, streams, entries, error)| {
                 if !completed {
                     return Ok(());
                 }
-                let selected = if let Some(revision) = requested {
-                    entries
-                        .iter()
-                        .position(|entry| entry.commit.revision == revision)
-                        .into_iter()
-                        .collect()
-                } else if target == app.history.target {
+                let selected = if target == app.history.target {
                     let previous: BTreeSet<_> = app
                         .history
                         .selected
@@ -427,18 +384,13 @@ impl<W: Write + 'static> Workspace<W> {
                 } else {
                     BTreeSet::new()
                 };
-                let filter = if requested.is_some() {
-                    String::new()
-                } else {
-                    std::mem::take(&mut app.history.filter)
-                };
                 app.history = History {
                     target,
                     streams,
                     entries,
                     initialized: true,
                     selected,
-                    filter,
+                    filter: std::mem::take(&mut app.history.filter),
                     base: app.history.base.take(),
                     extra: None,
                     auth_required: false,
@@ -537,7 +489,7 @@ impl<W: Write + 'static> Workspace<W> {
         let mut toolbar = vec![
             self.repository_select("log-repository", picked),
             json!({"type":"input","id":"log-filter","value":self.history.filter,
-                "placeholder":self.tr("Search · author:name · r123","搜索 · author:作者 · r123")}),
+                "placeholder":ui::localized_text(self.chinese,"historyFilterPlaceholder")}),
             self.refresh_or_cancel("log-refresh", self.tr("Refresh log", "刷新日志")),
             icon_button("log-move-view", label, icon, false),
         ];
@@ -594,7 +546,7 @@ impl<W: Write + 'static> Workspace<W> {
             }).collect();
         let loading = self.history_load();
         let loading_list = self.pending_history || loading == Some(LoadKind::List);
-        if rows.is_empty() && loading_list {
+        if self.history.entries.is_empty() && loading_list {
             nodes.push(
                 json!({"type":"box","id":"log-loading-state","grow":true,"center":true,"children":[
                     {"type":"box","id":"log-loading","center":true,"gap":6,"children":[
@@ -615,11 +567,14 @@ impl<W: Write + 'static> Workspace<W> {
             .collect();
         let shown = rows.len();
         let mut list = if rows.is_empty() {
-            let text = if filter.is_empty() {
-                self.tr("No revisions", "暂无修订")
-            } else {
-                self.tr("No matching revisions", "没有匹配的修订")
-            };
+            let text = ui::localized_text(
+                self.chinese,
+                if filter.is_empty() {
+                    "historyNoRevisions"
+                } else {
+                    "historyNoMatches"
+                },
+            );
             vec![json!({"type":"text","muted":true,"text":text})]
         } else {
             vec![
@@ -651,6 +606,11 @@ impl<W: Write + 'static> Workspace<W> {
                     {"text":self.tr("Load more","加载更多"),"link":"log-more"}
                 ]}
             ]}));
+        }
+
+        if shown == 0 {
+            nodes.push(json!({"type":"box","id":"log-empty-state","grow":true,"center":true,"gap":4,"children":list}));
+            return nodes;
         }
 
         let detail = if selected.len() > 1 {
@@ -740,7 +700,6 @@ impl<W: Write + 'static> Workspace<W> {
             self.repositories
                 .get(&entry.root)
                 .and_then(|repo| repo.branch.info())
-                .map(|(info, _)| info)
                 .filter(|info| info.uuid == entry.info.uuid)
         }
     }
@@ -1214,9 +1173,6 @@ fn revision_mark(action: char) -> &'static str {
 }
 
 fn matches_filter(commit: &xml::LogEntry, filter: &str) -> bool {
-    if let Some(author) = filter.strip_prefix("author:") {
-        return commit.author.to_lowercase().contains(author.trim());
-    }
     if let Some(revision) = filter.strip_prefix('r').and_then(|n| n.parse::<u64>().ok()) {
         return commit.revision == revision;
     }
@@ -1225,7 +1181,7 @@ fn matches_filter(commit: &xml::LogEntry, filter: &str) -> bool {
         || commit.revision.to_string().contains(filter)
 }
 
-pub(super) fn local_date(date: &str, format: &str) -> String {
+fn local_date(date: &str, format: &str) -> String {
     DateTime::parse_from_rfc3339(date).map_or_else(
         |_| date.to_owned(),
         |date| date.with_timezone(&Local).format(format).to_string(),
@@ -1281,19 +1237,14 @@ mod tests {
         let assert_empty = |app: &Workspace<Vec<u8>>, message| {
             for size in sizes {
                 let nodes = app.history_nodes(Page::Dock, size);
-                let panels = if size.split() {
-                    assert_eq!(nodes.len(), 2);
-                    node(&nodes, "log-columns")["children"].as_array().unwrap()
-                } else {
-                    assert_eq!(nodes.len(), 3);
-                    &nodes[1..]
-                };
-                let list = node(panels, "log-list");
+                assert_eq!(nodes.len(), 2);
+                assert_eq!(nodes[0]["id"], "log-header");
                 assert_eq!(
-                    list["children"],
-                    json!([{"type":"text","muted":true,"text":message}])
+                    nodes[1],
+                    json!({"type":"box","id":"log-empty-state","grow":true,"center":true,"gap":4,"children":[
+                        {"type":"text","muted":true,"text":message}
+                    ]})
                 );
-                assert_eq!(node(panels, "log-detail")["style"], "card");
             }
         };
 
@@ -1303,7 +1254,7 @@ mod tests {
         assert!(!app.pending_history);
         assert_empty(&app, "No revisions");
 
-        app.history.set_filter("author:test");
+        app.history.set_filter("test");
         app.start_history_job(
             LoadKind::List,
             auth::PromptMode::Silent,
@@ -1367,11 +1318,17 @@ mod tests {
                 let toolbar = rows[0]["children"].as_array().unwrap();
                 assert_eq!(toolbar[1]["id"], "log-filter");
                 assert_eq!(toolbar[1]["type"], "input");
+                assert_eq!(
+                    toolbar[1]["placeholder"],
+                    if chinese {
+                        "按说明、作者或修订号筛选"
+                    } else {
+                        "Filter by message, author, or revision"
+                    }
+                );
                 assert_eq!(toolbar[3]["id"], "log-move-view");
                 let filter = if wide {
                     assert_eq!(rows.len(), 1);
-                    let panels = node(&nodes, "log-columns")["children"].as_array().unwrap();
-                    assert!(panels.iter().all(|panel| panel["maxHeight"] == 260));
                     &toolbar[4..]
                 } else {
                     assert_eq!(rows.len(), 2);
@@ -1479,7 +1436,8 @@ mod tests {
         };
         app.history.ensure_selection();
         assert_eq!(app.history.single_selection(), Some(0));
-        app.history.set_filter("author:tester");
+        app.history.set_filter(" TEsT ");
+        assert_eq!(app.history.single_selection(), Some(0));
 
         let wide = app.history_nodes(Page::Editor, wide_size);
         let columns = node(&wide, "log-columns");
@@ -1613,18 +1571,36 @@ mod tests {
         app.history.set_filter("not in this revision");
         assert!(app.history.selected.is_empty());
         let filtered = app.history_nodes(Page::Editor, wide_size);
-        let list = node(&filtered, "log-columns")["children"][0]["children"]
-            .as_array()
-            .unwrap();
+        let empty = node(&filtered, "log-empty-state");
+        assert_eq!(empty["grow"], true);
+        assert_eq!(empty["center"], true);
+        let list = empty["children"].as_array().unwrap();
         assert_eq!(list[0]["text"], "没有匹配的修订");
         assert_eq!(list[1], pagination("已显示 0 条 · ", "加载更多"));
 
         app.history.streams[0].done = true;
         let finished = app.history_nodes(Page::Editor, wide_size);
-        let list = node(&finished, "log-columns")["children"][0]["children"]
+        let list = node(&finished, "log-empty-state")["children"]
             .as_array()
             .unwrap();
         assert_eq!(list.len(), 1);
+    }
+
+    #[test]
+    fn log_filter_matches_message_author_and_revision() {
+        let commit = xml::LogEntry {
+            revision: 123,
+            author: "Tester".into(),
+            date: String::new(),
+            message: "Build fixes for r12\n\nAlso reviewed by author:alice".into(),
+            changes: Vec::new(),
+        };
+        for filter in ["", "build fixes", "test", "23", "r123", "author:alice"] {
+            assert!(matches_filter(&commit, filter), "{filter}");
+        }
+        for filter in ["r12", "author:tester", "missing"] {
+            assert!(!matches_filter(&commit, filter), "{filter}");
+        }
     }
 
     #[test]

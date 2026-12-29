@@ -88,21 +88,7 @@
         "where": [
           "project"
         ],
-        "title": "%checkout%"
-      },
-      {
-        "command": "main:winc.svn.add-repo",
-        "where": [
-          "project"
-        ],
-        "title": "%addRepo%"
-      },
-      {
-        "command": "main:winc.svn.history",
-        "where": [
-          "project"
-        ],
-        "title": "%history%",
+        "title": "%checkout%",
         "when": {
           "remote": false
         }
@@ -114,7 +100,8 @@
         ],
         "title": "%fileHistory%",
         "when": {
-          "remote": false
+          "remote": false,
+          "inScope": true
         }
       },
       {
@@ -124,7 +111,8 @@
         ],
         "title": "%fileHistory%",
         "when": {
-          "remote": false
+          "remote": false,
+          "inScope": true
         }
       },
       {
@@ -135,7 +123,8 @@
         ],
         "title": "%blame%",
         "when": {
-          "remote": false
+          "remote": false,
+          "inScope": true
         }
       },
       {
@@ -145,7 +134,8 @@
         ],
         "title": "%merge%",
         "when": {
-          "remote": false
+          "remote": false,
+          "inScope": true
         }
       },
       {
@@ -155,7 +145,8 @@
         ],
         "title": "%baseDiff%",
         "when": {
-          "remote": false
+          "remote": false,
+          "inScope": true
         }
       },
       {
@@ -165,7 +156,8 @@
         ],
         "title": "%revert%",
         "when": {
-          "remote": false
+          "remote": false,
+          "inScope": true
         }
       },
       {
@@ -175,7 +167,8 @@
         ],
         "title": "%update%",
         "when": {
-          "remote": false
+          "remote": false,
+          "inScope": true
         }
       },
       {
@@ -185,7 +178,8 @@
         ],
         "title": "%cleanup%",
         "when": {
-          "remote": false
+          "remote": false,
+          "inScope": true
         }
       },
       {
@@ -195,7 +189,8 @@
         ],
         "title": "%history%",
         "when": {
-          "remote": false
+          "remote": false,
+          "inScope": true
         }
       }
     ]

@@ -74,7 +74,7 @@ impl<W> Worker<W> {
     }
 
     pub fn prompt(&self, method: &'static str, params: Value) -> Result<Value, String> {
-        prompt(&self.events, &self.cancel, method, params).map_err(|error| error.message)
+        prompt(&self.events, &self.cancel, method, params).map_err(CallError::into_error_string)
     }
 
     pub fn set_auth_prompts(&mut self, mode: auth::PromptMode) {
@@ -288,7 +288,7 @@ impl<W: Write + 'static> Workspace<W> {
                             && !auth_declined
                             && !auth_required
                         {
-                            self.notice(&error, true);
+                            self.report_error(&error);
                         }
                         if auth_declined {
                             self.notice(
@@ -384,9 +384,6 @@ impl<W: Write + 'static> Workspace<W> {
         self.cancel_job();
         if let Some(job) = self.job.take() {
             let _ = job.worker.join();
-        }
-        if let Some(task) = self.recent_task.take() {
-            task.stop();
         }
     }
 }

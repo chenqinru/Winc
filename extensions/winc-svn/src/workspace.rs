@@ -3,20 +3,20 @@ mod blame;
 mod branches;
 mod commit;
 mod conflict;
+mod errors;
 mod generate;
 mod history;
 mod ignore;
 mod incoming;
 mod jobs;
 mod marks;
-mod recent;
 mod sidebar;
 mod ui;
 
 use crate::{
     discovery,
     preferences::Preferences,
-    protocol::Client,
+    protocol::{self, Client},
     svn::{
         self,
         runner::{Auth, Failure, Output, Runner, classify},
@@ -37,7 +37,6 @@ struct Repository {
     changes: BTreeMap<PathBuf, Change>,
     incoming: BTreeMap<PathBuf, xml::Incoming>,
     branch: branches::BranchCache,
-    recent: Option<recent::Cache>,
     error: Option<String>,
     external: bool,
 }
@@ -59,6 +58,7 @@ pub struct Workspace<W> {
     folders: Vec<PathBuf>,
     repositories: BTreeMap<PathBuf, Repository>,
     externals: BTreeSet<PathBuf>,
+    reported_scope: (Vec<PathBuf>, Vec<PathBuf>),
     selected: BTreeSet<PathBuf>,
     pick: Option<PathBuf>,
     active_file: Option<PathBuf>,
@@ -77,6 +77,7 @@ pub struct Workspace<W> {
     open: BTreeSet<String>,
     actions: BTreeMap<String, sidebar::Row>,
     changes_expanded: BTreeMap<String, bool>,
+    quiet_expanded: Option<bool>,
     message: String,
     generation: Option<generate::Generation>,
     always_visible: bool,
@@ -97,7 +98,6 @@ pub struct Workspace<W> {
     pending_branch: Option<branches::Pending>,
     output_page: usize,
     changes_width: u32,
-    recent_task: Option<recent::Task>,
 }
 
 fn path(place: &Value) -> Option<PathBuf> {
@@ -133,6 +133,7 @@ impl<W: Write + 'static> Workspace<W> {
             folders: Vec::new(),
             repositories: BTreeMap::new(),
             externals: BTreeSet::new(),
+            reported_scope: Default::default(),
             selected: BTreeSet::new(),
             pick: None,
             active_file: None,
@@ -151,6 +152,7 @@ impl<W: Write + 'static> Workspace<W> {
             open: BTreeSet::new(),
             actions: BTreeMap::new(),
             changes_expanded: BTreeMap::new(),
+            quiet_expanded: None,
             message: String::new(),
             generation: None,
             always_visible: false,
@@ -171,7 +173,6 @@ impl<W: Write + 'static> Workspace<W> {
             pending_branch: None,
             output_page: 0,
             changes_width: sidebar::DEFAULT_WIDTH,
-            recent_task: None,
         }
     }
 
@@ -195,13 +196,14 @@ impl<W: Write + 'static> Workspace<W> {
         self.pending_history = false;
         self.incoming_diff = None;
         self.pending_branch = None;
-        self.recent_task = None;
         self.reset_inline_blame();
         self.repositories.clear();
         self.externals.clear();
+        self.report_scope();
         self.preferences = Preferences::load(self.scope());
         self.selected.clear();
         self.changes_expanded.clear();
+        self.quiet_expanded = None;
         self.history = history::History::default();
         self.runner.clear_output();
         self.output_page = 0;
@@ -212,6 +214,33 @@ impl<W: Write + 'static> Workspace<W> {
     fn hide_page(&mut self, page: &str) {
         self.client
             .notify("winc/setPageVisible", json!({"page":page,"visible":false}));
+    }
+
+    fn report_scope(&mut self) {
+        const MAX_SCOPE_PATHS: usize = 256;
+        let mut roots: Vec<_> = self
+            .repositories
+            .keys()
+            .take(MAX_SCOPE_PATHS)
+            .cloned()
+            .collect();
+        let mut exclude: Vec<_> = self
+            .externals
+            .iter()
+            .filter(|path| !self.repositories.contains_key(*path))
+            .cloned()
+            .collect();
+        if exclude.len() > MAX_SCOPE_PATHS {
+            // Dropping exclusions would expose commands inside unmanaged externals.
+            roots.clear();
+            exclude.clear();
+        }
+        let scope = (roots, exclude);
+        if self.reported_scope != scope {
+            self.client
+                .notify("winc/setScope", json!({"roots":scope.0,"exclude":scope.1}));
+            self.reported_scope = scope;
+        }
     }
 
     fn close_workspace_pages(&mut self) {
@@ -248,11 +277,7 @@ impl<W: Write + 'static> Workspace<W> {
             self.runner.executable = PathBuf::from(executable);
             self.runner.version = None;
             self.auth = auth::Session::default();
-            self.recent_task = None;
             self.reset_inline_blame();
-            for repo in self.repositories.values_mut() {
-                repo.recent = None;
-            }
         }
         let mut patterns = GlobSetBuilder::new();
         for pattern in settings["ignoredRepositories"]
@@ -391,8 +416,6 @@ impl<W: Write + 'static> Workspace<W> {
                     self.open.remove(page);
                     if page == "output" {
                         self.output_revision = None;
-                    } else if page == "changes" {
-                        self.recent_task = None;
                     }
                 }
                 Ok(())
@@ -492,7 +515,7 @@ impl<W: Write + 'static> Workspace<W> {
             } else if self.auth_required {
                 self.report_auth_required();
             } else {
-                self.notice(&error, true);
+                self.report_error(&error);
             }
         }
         self.render_output();
@@ -506,7 +529,6 @@ impl<W: Write + 'static> Workspace<W> {
     pub fn tick(&mut self) {
         self.poll_job();
         self.expire_generation();
-        self.poll_recent();
         self.poll_inline_blame();
         if self.job.is_some() {
             let cached: Vec<_> = self
@@ -527,7 +549,7 @@ impl<W: Write + 'static> Workspace<W> {
         }
         for params in std::mem::take(&mut self.pending_resolutions) {
             if let Err(error) = self.merge_resolved(&params) {
-                self.notice(&error, true);
+                self.report_error(&error);
             }
         }
         if std::mem::take(&mut self.pending_history)
@@ -535,7 +557,7 @@ impl<W: Write + 'static> Workspace<W> {
             && !self.history.initialized()
             && let Err(error) = self.load_history_silently(history::Target::All)
         {
-            self.notice(&error, true);
+            self.report_error(&error);
         }
         if self.job.is_some() {
             return;
@@ -561,6 +583,14 @@ impl<W: Write + 'static> Workspace<W> {
             "winc/notify",
             json!({"message":message,"level":if error {"error"} else {"info"}}),
         );
+    }
+
+    fn report_error(&mut self, error: &str) {
+        if error == protocol::NO_INTERACTION || protocol::is_no_interaction_message(error) {
+            self.notice(ui::localized_text(self.chinese, "operationTimedOut"), false);
+        } else {
+            self.notice(&errors::display_error(error, self.chinese), true);
+        }
     }
 
     fn report_auth_required(&mut self) {
@@ -674,6 +704,7 @@ impl<W: Write + 'static> Workspace<W> {
         for root in blocked {
             self.repositories.remove(&root);
         }
+        self.report_scope();
         if self.repositories.is_empty() {
             self.close_workspace_pages();
             self.history = history::History::default();

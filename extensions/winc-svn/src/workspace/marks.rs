@@ -79,7 +79,7 @@ impl<W: Write + 'static> Workspace<W> {
             && self.pending_blame.remove(&file)
             && let Err(error) = self.blame_file(&file)
         {
-            self.notice(&error, true);
+            self.report_error(&error);
         }
     }
 

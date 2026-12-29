@@ -4,7 +4,7 @@ use super::*;
 struct CommitResult {
     committed: Vec<PathBuf>,
     count: usize,
-    error: Option<String>,
+    error: Option<(PathBuf, String)>,
     conflicts: Vec<PathBuf>,
     cancelled: bool,
 }
@@ -50,7 +50,8 @@ impl<W: Write + 'static> Workspace<W> {
                 let preflight = plan
                     .into_iter()
                     .map(|(root, selected)| {
-                        let changes = current_status(worker, &root)?;
+                        let changes =
+                            current_status(worker, &root).map_err(|error| (root.clone(), error))?;
                         result.conflicts.extend(
                             changes
                                 .iter()
@@ -62,7 +63,7 @@ impl<W: Write + 'static> Workspace<W> {
                         );
                         Ok((root, selected, changes))
                     })
-                    .collect::<Result<Vec<_>, String>>();
+                    .collect::<Result<Vec<_>, _>>();
                 match preflight {
                     Ok(plan) if result.conflicts.is_empty() => {
                         for (root, selected, changes) in plan {
@@ -73,7 +74,7 @@ impl<W: Write + 'static> Workspace<W> {
                                 commit_repository(worker, &root, &selected, &changes, &written)
                             {
                                 if !worker.cancelled() {
-                                    result.error = Some(format!("{}: {error}", root.display()));
+                                    result.error = Some((root, error));
                                 }
                                 break;
                             }
@@ -159,7 +160,7 @@ impl<W: Write + 'static> Workspace<W> {
             self.preferences.messages.insert(0, message);
             self.preferences.messages.truncate(30);
             if let Err(error) = self.save_preferences() {
-                self.notice(&error, true);
+                self.report_error(&error);
             }
         }
         if result.count == total && self.message == draft {
@@ -173,13 +174,10 @@ impl<W: Write + 'static> Workspace<W> {
         if !result.conflicts.is_empty() {
             return Err(self.conflict_message(&result.conflicts));
         }
-        if let Some(error) = result.error {
-            let failure = self.tr(
-                "Couldn't finish the SVN commit. See SVN Output for details.",
-                "SVN 提交未完成，详见 SVN 输出。",
-            );
+        if let Some((root, error)) = result.error {
+            let failure = self.svn_operation_failure("svnCommitFailed", &error);
             let summary = if result.count == 0 {
-                failure.to_owned()
+                failure
             } else {
                 let committed = self.commit_summary(result.count, total);
                 if self.chinese {
@@ -188,7 +186,8 @@ impl<W: Write + 'static> Workspace<W> {
                     format!("{committed}. {failure}")
                 }
             };
-            self.runner.record(format!("{summary}\n{error}"));
+            self.runner
+                .record(format!("{summary}\n{}: {error}", root.display()));
             return Err(summary);
         }
         if !result.cancelled || result.count > 0 {

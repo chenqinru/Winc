@@ -1,4 +1,5 @@
 use roxmltree::{Document, Node};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,6 +78,24 @@ pub fn status(xml: &str) -> Result<Vec<Change>, String> {
                 tree_conflict,
                 copied: status.attribute("copied") == Some("true"),
             })
+        })
+        .collect())
+}
+
+pub fn changelists(xml: &str) -> Result<BTreeMap<String, Vec<PathBuf>>, String> {
+    let doc = parse(xml)?;
+    Ok(doc
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("changelist"))
+        .filter_map(|list| {
+            let name = list.attribute("name")?.to_owned();
+            let paths = list
+                .children()
+                .filter(|node| node.has_tag_name("entry"))
+                .filter_map(|node| node.attribute("path").map(PathBuf::from))
+                .collect();
+            Some((name, paths))
         })
         .collect())
 }
@@ -168,6 +187,16 @@ pub fn info(xml: &str) -> Result<Info, String> {
             .unwrap_or(0),
         file: entry.attribute("kind") == Some("file"),
     })
+}
+
+pub fn info_file_paths(xml: &str) -> Result<Vec<PathBuf>, String> {
+    let doc = parse(xml)?;
+    Ok(doc
+        .root_element()
+        .children()
+        .filter(|node| node.has_tag_name("entry") && node.attribute("kind") == Some("file"))
+        .filter_map(|node| node.attribute("path").map(PathBuf::from))
+        .collect())
 }
 
 pub fn directories(xml: &str) -> Result<Vec<String>, String> {

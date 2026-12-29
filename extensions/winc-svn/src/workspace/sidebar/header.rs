@@ -35,16 +35,6 @@ impl<W: Write + 'static> Workspace<W> {
             + u32::from(show_history);
         let buttons_width = gaps * ICON_BUTTON_WIDTH;
         let pending = self.pending_incoming();
-        let count = format!("↓ {pending}");
-        let wide_download = (50 + label_width(&count)).max(72);
-        let count_width = buttons_width - ICON_BUTTON_WIDTH + wide_download;
-        let show_count =
-            show_incoming && pending > 0 && self.changes_width >= count_width + SELECT_WIDTH;
-        let buttons_width = if show_count {
-            count_width
-        } else {
-            buttons_width
-        };
         let (select, gap) = self.toolbar_repository_select(buttons_width, gaps);
         let busy = self.job.is_some();
         let no_repositories = self.repositories.is_empty();
@@ -52,10 +42,9 @@ impl<W: Write + 'static> Workspace<W> {
         let caption = self.tr("Check incoming", "检查远端更新");
         let mut incoming = icon_button("incoming-check", caption, "winc:download", disabled);
         if pending > 0 {
-            incoming["text"] = count.clone().into();
-            incoming["tooltip"] = format!("{} · {count}", self.tr("Update", "更新工作副本")).into();
+            incoming["tooltip"] =
+                format!("{} · ↓ {pending}", self.tr("Update", "更新工作副本")).into();
             incoming["primary"] = true.into();
-            incoming["compact"] = (!show_count).into();
         }
         let (layout_label, layout_icon) = if self.preferences.directory_tree {
             (
@@ -287,17 +276,18 @@ mod tests {
                 "manage"
             ]
         );
-        assert_eq!(toolbar["children"][2]["primary"], true);
-        assert_eq!(toolbar["children"][2]["compact"], true);
+        let pending_button = &toolbar["children"][2];
+        assert_eq!(pending_button["text"], "检查远端更新");
+        assert_eq!(pending_button["primary"], true);
+        assert_eq!(pending_button["compact"], true);
+        assert_eq!(pending_button["tooltip"], "更新工作副本 · ↓ 1");
         assert_eq!(toolbar["children"][5]["tooltip"], "全部折叠");
         assert_eq!(toolbar["children"][5]["icon"], "icons/collapse-all.svg");
         assert_eq!(toolbar["children"][5]["disabled"], false);
         app.pick = Some(root);
-        app.changes_width = 280;
+        app.changes_width = 264;
         let toolbar = app.toolbar();
-        assert_eq!(toolbar["children"][2]["text"], "↓ 1");
-        assert_eq!(toolbar["children"][2]["compact"], false);
-        assert_eq!(toolbar["children"][2]["tooltip"], "更新工作副本 · ↓ 1");
+        assert_eq!(&toolbar["children"][2], pending_button);
         app.pick = Some("workspace/another".into());
         let toolbar = app.toolbar();
         assert_eq!(toolbar["children"][2]["tooltip"], "检查远端更新");

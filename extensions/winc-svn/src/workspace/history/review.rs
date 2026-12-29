@@ -51,27 +51,6 @@ impl<'a> ReviewRepository<'a> {
         )
     }
 
-    fn range(&self) -> String {
-        let revisions: Vec<_> = self
-            .entries
-            .iter()
-            .map(|entry| entry.commit.revision)
-            .collect();
-        if revisions.len() > 1
-            && revisions
-                .windows(2)
-                .all(|pair| pair[0].checked_add(1) == Some(pair[1]))
-        {
-            format!("r{}–r{}", revisions[0], revisions.last().unwrap())
-        } else {
-            revisions
-                .iter()
-                .map(|revision| format!("r{revision}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        }
-    }
-
     fn file_id(&self, change: &ReviewChange<'_>) -> String {
         let mut hash = DefaultHasher::new();
         (
@@ -97,33 +76,12 @@ impl<W: Write + 'static> Workspace<W> {
         let group_name = |group: &ReviewRepository<'_>| {
             names[group.entries.last().unwrap().root.as_path()].as_str()
         };
-        let range = groups
-            .iter()
-            .map(|group| {
-                let range = group.range();
-                if multiple {
-                    format!("{} · {range}", group_name(group))
-                } else {
-                    range
-                }
-            })
-            .collect::<Vec<_>>()
-            .join(" / ");
         let count = self.history.selected.len();
         let title = if self.chinese {
             format!("已选 {count} 条修订")
         } else {
             format!("{count} revisions selected")
         };
-        let commits: Vec<_> = self.history.selected.iter().filter_map(|&index| self.history.entries.get(index)).map(|entry| {
-            let commit = &entry.commit;
-            let summary = commit.message.lines().next().unwrap_or_default();
-            let date = local_date(&commit.date, "%Y-%m-%d %H:%M");
-            let mut detail = format!("{} · {date}", commit.author);
-            if multiple { detail.push_str(&format!(" · {}", names[entry.root.as_path()])); }
-            json!({"id":format!("review-revision:{}:{}", entry.info.uuid, commit.revision),
-                "text":format!("r{} · {summary}", commit.revision),"detail":detail,"icon":"winc:git-commit"})
-        }).collect();
         let mut files = Vec::new();
         let mut file_count = 0;
         for (index, group) in groups.iter().enumerate() {
@@ -165,8 +123,6 @@ impl<W: Write + 'static> Workspace<W> {
         }
         vec![
             json!({"type":"heading","text":title}),
-            json!({"type":"text","muted":true,"text":range}),
-            json!({"type":"tree","id":"log-review-revisions","items":commits}),
             json!({"type":"separator"}),
             self.history_files_header(file_count, false),
             json!({"type":"tree","id":"log-review-files","searchable":true,"items":files}),

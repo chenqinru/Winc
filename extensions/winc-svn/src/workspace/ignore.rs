@@ -30,68 +30,56 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn edit_ignore(&mut self, root: &Path) -> Result<(), String> {
-        const FIRST_RULE: usize = 3;
         let original = self.ignore_rules(root, root)?;
-        let mut rules = original.clone();
+        let shown_rules = &original[..original.len().min(999)];
         let title = format!(
             "{} · {}",
             self.tr("Edit ignore rules", "编辑忽略规则"),
             name(root)
         );
-        loop {
-            let mut options = vec![
-                self.tr("Cancel", "取消").to_owned(),
-                self.tr("Add rule…", "添加规则…").to_owned(),
-                self.tr("Save rules", "保存规则").to_owned(),
-            ];
-            options.extend(
-                rules
-                    .iter()
-                    .take(1000 - FIRST_RULE)
-                    .map(|rule| format!("{}  {rule}", self.tr("Remove rule", "删除规则"))),
-            );
-            match self.client.pick(&title, options)? {
-                Some(1) => {
-                    if let Some(rule) = self.client.input(
-                        self.tr("Add ignore rule", "添加忽略规则"),
-                        self.tr("Ignore rule", "忽略规则"),
-                        self.tr("e.g. *.log or build", "例如 *.log 或 build"),
-                        "",
-                    )? {
-                        if rule.trim().is_empty() || rule.contains(['\r', '\n', '\0']) {
-                            self.notice(
-                                self.tr(
-                                    "Enter a non-empty, single-line ignore rule",
-                                    "请输入一条非空的单行忽略规则",
-                                ),
-                                true,
-                            );
-                        } else if !rules.contains(&rule) {
-                            rules.push(rule);
-                        }
-                    }
-                }
-                Some(2) => {
-                    if rules != original {
-                        // Avoid overwriting rules changed externally while the dialog was open.
-                        if self.ignore_rules(root, root)? != original {
-                            return Err(self
-                                .tr(
-                                    "The ignore rules changed while this dialog was open. Reopen it to try again.",
-                                    "编辑期间忽略规则已被修改。请重新打开此窗口后再试。",
-                                )
-                                .into());
-                        }
-                        self.write_ignore(root, root, &rules)?;
-                    }
+        let remove = self.tr("Remove rule", "删除规则");
+        let options = std::iter::once(self.tr("Add rule…", "添加规则…").to_owned())
+            .chain(shown_rules.iter().map(|rule| format!("{remove}  {rule}")));
+        match self.client.pick(&title, options)? {
+            Some(0) => {
+                let Some(rule) = self.client.input(
+                    self.tr("Add ignore rule", "添加忽略规则"),
+                    self.tr("Ignore rule", "忽略规则"),
+                    self.tr("e.g. *.log or build", "例如 *.log 或 build"),
+                    "",
+                )?
+                else {
+                    return Ok(());
+                };
+                if rule.trim().is_empty() || rule.contains(['\r', '\n', '\0']) {
+                    self.notice(
+                        self.tr(
+                            "Enter a non-empty, single-line ignore rule",
+                            "请输入一条非空的单行忽略规则",
+                        ),
+                        true,
+                    );
                     return Ok(());
                 }
-                Some(index) if index >= FIRST_RULE && index - FIRST_RULE < rules.len() => {
-                    rules.remove(index - FIRST_RULE);
+                let mut rules = self.ignore_rules(root, root)?;
+                if !rules.contains(&rule) {
+                    rules.push(rule);
+                    self.write_ignore(root, root, &rules)?;
                 }
-                _ => return Ok(()),
             }
+            Some(index) => {
+                let Some(rule) = shown_rules.get(index - 1) else {
+                    return Ok(());
+                };
+                let mut rules = self.ignore_rules(root, root)?;
+                if let Some(index) = rules.iter().position(|current| current == rule) {
+                    rules.remove(index);
+                    self.write_ignore(root, root, &rules)?;
+                }
+            }
+            None => {}
         }
+        Ok(())
     }
 
     fn ignore_rules(&mut self, root: &Path, path: &Path) -> Result<Vec<String>, String> {

@@ -55,14 +55,7 @@ pub(super) enum PromptMode {
 
 impl From<CallError> for AuthError {
     fn from(error: CallError) -> Self {
-        // New hosts send a stable code. Older responses may only carry a localized message.
-        if error.code == Some(-32004)
-            || (error.code.is_none()
-                && (error
-                    .message
-                    .contains("is only allowed once within 5 seconds")
-                    || error.message.contains("之后的 5 秒内有效，且只能用一次")))
-        {
+        if error.is_no_interaction() {
             Self::Required
         } else {
             Self::Failed(error.message)

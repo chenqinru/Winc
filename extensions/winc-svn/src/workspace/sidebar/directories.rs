@@ -105,9 +105,11 @@ pub(super) fn items(
     let text = |key| ui::localized_text(chinese, key);
     let history = || item("folder-history", text("viewFolderHistory"));
     let menu = match group {
-        Group::Modified | Group::Changelist(_) => {
-            vec![history(), item("revert-group", text("revertFolderChanges"))]
-        }
+        Group::Modified | Group::Changelist(_) => vec![
+            history(),
+            item("changelist-group", text("moveFolderToChangelist")),
+            item("revert-group", text("revertFolderChanges")),
+        ],
         Group::Unversioned => vec![item("add-group", text("addFolderItems"))],
         Group::Conflict | Group::Incoming => vec![history()],
     };
@@ -172,6 +174,7 @@ mod tests {
                 Group::Modified,
                 json!([
                     {"id":"folder-history","title":"查看此目录日志"},
+                    {"id":"changelist-group","title":"将此目录移至变更列表…"},
                     {"id":"revert-group","title":"还原此目录改动"}
                 ]),
                 true,
@@ -180,6 +183,7 @@ mod tests {
                 Group::Changelist("review".into()),
                 json!([
                     {"id":"folder-history","title":"查看此目录日志"},
+                    {"id":"changelist-group","title":"将此目录移至变更列表…"},
                     {"id":"revert-group","title":"还原此目录改动"}
                 ]),
                 true,

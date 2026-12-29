@@ -111,7 +111,9 @@ impl<W: Write + 'static> Workspace<W> {
             },
             |app, result| {
                 let Some((dest, files, deleted)) = result.map_err(|error| {
-                    if app.chinese {
+                    if error == protocol::NO_INTERACTION {
+                        error
+                    } else if app.chinese {
                         format!("无法导出 ZIP：{error}")
                     } else {
                         format!("Couldn't export ZIP: {error}")

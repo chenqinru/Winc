@@ -2,6 +2,7 @@ use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
 
 const MAX_BODY: usize = 16 << 20;
+pub(crate) const NO_INTERACTION: &str = "\0no-interaction";
 
 pub fn read(input: &mut impl BufRead) -> io::Result<Option<Value>> {
     let mut length = None;
@@ -69,6 +70,27 @@ pub struct CallError {
     pub message: String,
 }
 
+impl CallError {
+    pub fn is_no_interaction(&self) -> bool {
+        // Older hosts may only send a localized message instead of an error code.
+        self.code == Some(-32004)
+            || (self.code.is_none() && is_no_interaction_message(&self.message))
+    }
+
+    pub(crate) fn into_error_string(self) -> String {
+        if self.is_no_interaction() {
+            NO_INTERACTION.into()
+        } else {
+            self.message
+        }
+    }
+}
+
+pub(crate) fn is_no_interaction_message(message: &str) -> bool {
+    message.contains("is only allowed once within 5 seconds")
+        || message.contains("之后的 5 秒内有效，且只能用一次")
+}
+
 impl From<String> for CallError {
     fn from(message: String) -> Self {
         Self {
@@ -126,7 +148,7 @@ impl<W: Write> Client<W> {
 
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, String> {
         self.call_with_error(method, params)
-            .map_err(|error| error.message)
+            .map_err(CallError::into_error_string)
     }
 
     pub fn call_with_error(&mut self, method: &str, params: Value) -> Result<Value, CallError> {
@@ -171,15 +193,44 @@ impl<W: Write> Client<W> {
         title: &str,
         options: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Option<usize>, String> {
+        self.pick_with_error(title, options)
+            .map_err(CallError::into_error_string)
+    }
+
+    pub fn pick_with_error(
+        &mut self,
+        title: &str,
+        options: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Option<usize>, CallError> {
         let items: Vec<_> = options
             .into_iter()
             .map(|label| json!({"label":label.as_ref()}))
             .collect();
-        Ok(
-            self.call("winc/showPick", json!({"title":title,"items":items}))?["index"]
-                .as_u64()
-                .and_then(|n| usize::try_from(n).ok()),
-        )
+        self.pick_items(title, items)
+    }
+
+    pub fn pick_detailed(
+        &mut self,
+        title: &str,
+        options: impl IntoIterator<Item = (impl AsRef<str>, Option<impl AsRef<str>>)>,
+    ) -> Result<Option<usize>, String> {
+        let items = options
+            .into_iter()
+            .map(|(label, detail)| match detail {
+                Some(detail) => json!({"label":label.as_ref(),"detail":detail.as_ref()}),
+                None => json!({"label":label.as_ref()}),
+            })
+            .collect();
+        self.pick_items(title, items)
+            .map_err(CallError::into_error_string)
+    }
+
+    fn pick_items(&mut self, title: &str, items: Vec<Value>) -> Result<Option<usize>, CallError> {
+        let response =
+            self.call_with_error("winc/showPick", json!({"title":title,"items":items}))?;
+        Ok(response["index"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok()))
     }
 }
 

@@ -142,7 +142,7 @@ impl<W: Write + 'static> Workspace<W> {
                 let mut label = names[root.as_path()].clone();
                 if let Some(branch) = repo.branch.label() {
                     label.push_str(&format!(" · {branch}"));
-                } else if let Some((info, _)) = repo.branch.info() {
+                } else if let Some(info) = repo.branch.info() {
                     label.push_str(&format!(" · r{}", info.revision));
                 }
                 (root.as_path(), (label, counts))

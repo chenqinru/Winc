@@ -125,14 +125,16 @@ impl<W: Write + 'static> Workspace<W> {
             return false;
         };
         if let Some(error) = frame.get("error") {
-            if !matches!(
-                error["code"].as_i64(),
-                Some(HOST_NOTIFIED | REQUEST_CANCELLED)
-            ) {
+            let code = error["code"].as_i64();
+            if !matches!(code, Some(HOST_NOTIFIED | REQUEST_CANCELLED)) {
                 let message = error["message"].as_str().unwrap_or_else(|| {
                     self.tr("Couldn't generate the commit message", "无法生成提交说明")
                 });
-                self.notice(message, true);
+                let error = protocol::CallError {
+                    code,
+                    message: message.into(),
+                };
+                self.report_error(&error.into_error_string());
             }
         } else if let Some(message) = frame["result"]["message"]
             .as_str()

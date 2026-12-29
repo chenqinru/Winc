@@ -1,3 +1,4 @@
+mod changelists;
 mod directories;
 mod header;
 
@@ -9,6 +10,7 @@ use super::{
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 pub(super) const DEFAULT_WIDTH: u32 = 280;
+const QUIET_REPOSITORIES: &str = "quiet-repositories";
 
 #[derive(Clone)]
 pub enum Row {
@@ -21,11 +23,39 @@ pub enum Row {
         path: PathBuf,
     },
     Incoming(PathBuf, PathBuf, xml::Incoming),
-    Revision(PathBuf, u64),
 }
 
 fn item(id: &str, title: &str) -> Value {
     json!({"id":id,"title":title})
+}
+
+#[cfg(test)]
+#[test]
+fn changelist_actions_precede_revert_on_eligible_groups() {
+    let (_, input) = std::sync::mpsc::channel();
+    let mut app = Workspace::new(Client::new(Vec::new(), input));
+    assert_eq!(
+        Group::Modified.menu(&app),
+        [
+            item("changelist-group", "Move all to changelist…"),
+            item("revert-group", "Revert all changes in this group"),
+        ]
+    );
+    app.chinese = true;
+    assert_eq!(
+        Group::Changelist("review".into()).menu(&app),
+        [
+            item("rename-changelist", "重命名变更列表…"),
+            item("delete-changelist", "删除变更列表"),
+            item("changelist-group", "将此分组移至变更列表…"),
+            item("revert-group", "还原此分组全部改动"),
+        ]
+    );
+    assert!(Group::Conflict.menu(&app).is_empty());
+    assert_eq!(
+        Group::Unversioned.menu(&app),
+        [item("add-group", "全部加入版本控制")]
+    );
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,6 +95,31 @@ impl Group {
             self,
             Self::Modified | Self::Changelist(_) | Self::Unversioned
         )
+    }
+
+    fn menu<W: Write + 'static>(&self, workspace: &Workspace<W>) -> Vec<Value> {
+        let text = |key| ui::localized_text(workspace.chinese, key);
+        let move_all = || item("changelist-group", text("moveGroupToChangelist"));
+        let revert = || {
+            item(
+                "revert-group",
+                workspace.tr("Revert all changes in this group", "还原此分组全部改动"),
+            )
+        };
+        match self {
+            Self::Modified => vec![move_all(), revert()],
+            Self::Changelist(_) => vec![
+                item("rename-changelist", text("renameChangelistMenu")),
+                item("delete-changelist", text("deleteChangelist")),
+                move_all(),
+                revert(),
+            ],
+            Self::Unversioned => vec![item(
+                "add-group",
+                workspace.tr("Add all to SVN", "全部加入版本控制"),
+            )],
+            Self::Conflict | Self::Incoming => Vec::new(),
+        }
     }
 }
 
@@ -149,7 +204,7 @@ fn only_branches_keep_fold_state_and_reset_payload_keeps_ids() {
 
 #[cfg(test)]
 #[test]
-fn quiet_repositories_group_only_in_the_mixed_sidebar() {
+fn quiet_repositories_group_follows_activity_until_the_user_folds_it() {
     use std::io::BufReader;
 
     let fixture = tempfile::tempdir().unwrap();
@@ -204,12 +259,10 @@ fn quiet_repositories_group_only_in_the_mixed_sidebar() {
                     .iter()
                     .find(|node| node["id"] == "changes-scroll")
                     .unwrap();
-                let tree = scroll["children"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .find(|node| node["id"] == "changes-tree")
-                    .unwrap();
+                let children = scroll["children"].as_array().unwrap();
+                assert_eq!(children.len(), 1);
+                let tree = &children[0];
+                assert_eq!(tree["id"], "changes-tree");
                 break tree["items"].as_array().unwrap().clone();
             }
         }
@@ -219,11 +272,6 @@ fn quiet_repositories_group_only_in_the_mixed_sidebar() {
             .map(|row| row["text"].clone())
             .collect::<Vec<_>>()
     };
-    let fold = |expanded| {
-        json!({"id":"changes-tree","property":"expanded",
-        "item":"quiet-repositories","value":expanded})
-    };
-    assert!(!app.clean_sidebar());
     app.render_changes();
     let rows = render_items(&mut output);
     assert_eq!(
@@ -238,6 +286,7 @@ fn quiet_repositories_group_only_in_the_mixed_sidebar() {
     assert_eq!(rows[0]["checked"], false);
     assert_eq!(rows[1]["detail"], "SVN error");
     assert_eq!(rows[2]["detail"], "↓ 1");
+    assert!(rows[2].get("count").is_none());
     let group = &rows[3];
     assert_eq!(group["id"], "quiet-repositories");
     assert_eq!(group["count"], 2);
@@ -261,23 +310,17 @@ fn quiet_repositories_group_only_in_the_mixed_sidebar() {
     }
     assert!(!app.actions.contains_key("quiet-repositories"));
 
-    for open in [true, false] {
-        app.change(&fold(open));
-        app.render_changes();
-        assert_eq!(render_items(&mut output)[3]["expanded"], open);
-    }
-    for open in [false, true] {
-        app.toggle_fold_all();
-        let rows = render_items(&mut output);
-        assert_eq!(rows[0]["expanded"], open);
-        assert_eq!(rows[3]["expanded"], open);
-    }
-
     app.pick = Some(quiet.clone());
-    assert!(app.clean_sidebar());
     app.render_changes();
-    assert_eq!(render_items(&mut output), [quiet_rows[0].clone()]);
+    let picked = render_items(&mut output);
+    assert_eq!(picked.len(), 1);
+    assert_eq!(picked[0]["id"], "quiet-repositories");
+    assert_eq!(picked[0]["expanded"], true);
+    assert_eq!(picked[0]["items"], json!([quiet_rows[0]]));
     app.pick = None;
+    app.render_changes();
+    assert_eq!(render_items(&mut output)[3]["expanded"], false);
+
     app.repositories.get_mut(&changed).unwrap().changes.clear();
     app.repositories.get_mut(&failed).unwrap().error = None;
     app.repositories
@@ -285,18 +328,41 @@ fn quiet_repositories_group_only_in_the_mixed_sidebar() {
         .unwrap()
         .incoming
         .clear();
-    assert!(app.clean_sidebar());
     app.render_changes();
     let clean = render_items(&mut output);
+    assert_eq!(clean.len(), 1);
+    assert_eq!(clean[0]["id"], "quiet-repositories");
+    assert_eq!(clean[0]["count"], 5);
+    assert_eq!(clean[0]["expanded"], true);
+    let clean_repos = clean[0]["items"].as_array().unwrap();
     assert_eq!(
-        texts(&clean),
+        texts(clean_repos),
         ["a-quiet", "b-changes", "c-error", "d-incoming", "z-quiet"]
     );
     assert!(
-        clean
+        clean_repos
             .iter()
             .all(|row| row.get("count").is_none() && row.get("expanded").is_none())
     );
+    assert_eq!(app.quiet_expanded, None);
+    assert_eq!(
+        app.changes_expanded,
+        BTreeMap::from([("quiet-repositories".into(), true)])
+    );
+
+    app.change(&json!({"id":"changes-tree","property":"expanded",
+        "item":"quiet-repositories","value":false}));
+    app.render_changes();
+    assert_eq!(render_items(&mut output)[0]["expanded"], false);
+    assert_eq!(app.quiet_expanded, Some(false));
+    for open in [true, false] {
+        app.toggle_fold_all();
+        assert_eq!(render_items(&mut output)[0]["expanded"], open);
+        assert_eq!(app.quiet_expanded, Some(open));
+    }
+
+    app.reset_scope();
+    assert_eq!(app.quiet_expanded, None);
     assert!(app.changes_expanded.is_empty());
     app.shutdown();
 }
@@ -342,13 +408,6 @@ impl<W: Write + 'static> Workspace<W> {
         self.sidebar_repositories()
             .map(|(_, repo)| repo.incoming.len())
             .sum()
-    }
-
-    pub(super) fn clean_sidebar(&self) -> bool {
-        !self.repositories.is_empty()
-            && self
-                .sidebar_repositories()
-                .all(|(root, repo)| self.repository_is_quiet(root, repo))
     }
 
     fn repository_is_quiet(&self, root: &Path, repo: &Repository) -> bool {
@@ -531,7 +590,10 @@ impl<W: Write + 'static> Workspace<W> {
                         item("diff", self.tr("Compare with BASE", "与 BASE 对比")),
                         open,
                         history(),
-                        item("changelist", self.tr("Move to changelist", "移入变更列表")),
+                        item(
+                            "changelist",
+                            ui::localized_text(self.chinese, "moveToChangelist"),
+                        ),
                     ];
                     if change.changelist.is_some() {
                         menu.push(item(
@@ -585,19 +647,9 @@ impl<W: Write + 'static> Workspace<W> {
                             )
                             .into();
                     }
-                    let menu = match &group {
-                        Group::Unversioned => Some(item(
-                            "add-group",
-                            self.tr("Add all to SVN", "全部加入版本控制"),
-                        )),
-                        Group::Modified | Group::Changelist(_) => Some(item(
-                            "revert-group",
-                            self.tr("Revert all changes in this group", "还原此分组全部改动"),
-                        )),
-                        _ => None,
-                    };
-                    if let Some(menu) = menu {
-                        row["menu"] = json!([menu]);
+                    let menu = group.menu(self);
+                    if !menu.is_empty() {
+                        row["menu"] = json!(menu);
                     }
                     actions.insert(key, Row::Group(root.clone(), group));
                     row
@@ -622,35 +674,39 @@ impl<W: Write + 'static> Workspace<W> {
                 );
             }
             let menu = self.repository_menu(root, repo);
-            let detail = if let Some(error) = &repo.error {
-                match classify(error) {
-                    Failure::Authentication => self.tr("Authentication required", "需要认证"),
-                    Failure::Forbidden => self.tr("Access forbidden", "没有访问权限"),
-                    Failure::Upgrade => self.tr("Upgrade required", "需要升级"),
-                    _ => error.lines().next().unwrap_or_default(),
+            let error = repo.error.as_ref().map(|error| {
+                if classify(error) == Failure::Authentication {
+                    self.tr("Authentication required", "需要认证").to_owned()
+                } else {
+                    errors::display_error(error, self.chinese)
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned()
                 }
-            } else if repo.external {
-                self.tr("External", "外链")
-            } else {
-                ""
-            };
+            });
+            let detail = error
+                .as_deref()
+                .or_else(|| repo.external.then(|| self.tr("External", "外链")));
             let detail = repo
                 .branch
                 .label()
                 .into_iter()
                 .chain((!repo.incoming.is_empty()).then(|| format!("↓ {}", repo.incoming.len())))
-                .chain((!detail.is_empty()).then(|| detail.to_owned()))
+                .chain(detail.filter(|text| !text.is_empty()).map(str::to_owned))
                 .collect::<Vec<_>>()
                 .join(" · ");
             let mut row = json!({
-                "id":id,"text":names[root.as_path()],"detail":detail,"tooltip":repo.error.as_ref().cloned()
+                "id":id,"text":names[root.as_path()],"detail":detail,"tooltip":error
                     .unwrap_or_else(||root.to_string_lossy().into_owned()),
                 "icon":"winc:folder","expanded":true,"items":children,"menu":menu
             });
             if self.repository_is_quiet(root, repo) {
                 quiet.push(row);
             } else {
-                row["count"] = repo.changes.len().into();
+                if !repo.changes.is_empty() {
+                    row["count"] = repo.changes.len().into();
+                }
                 if count > 0 {
                     row["checked"] = checked.into();
                 }
@@ -658,35 +714,25 @@ impl<W: Write + 'static> Workspace<W> {
             }
         }
         let no_repositories = self.repositories.is_empty();
-        let clean = self.clean_sidebar();
-        if rows.is_empty() {
-            rows = quiet;
-        } else if !quiet.is_empty() {
+        if !quiet.is_empty() {
+            let expanded = self.quiet_expanded.unwrap_or(rows.is_empty());
             rows.push(json!({
-                "id":"quiet-repositories",
+                "id":QUIET_REPOSITORIES,
                 "text":self.tr("Repositories without changes", "没有更改的仓库"),
-                "count":quiet.len(),"expanded":false,"items":quiet
+                "count":quiet.len(),"expanded":expanded,"items":quiet
             }));
         }
         let mut content = Vec::new();
-        if no_repositories || clean {
-            let text = if no_repositories {
-                self.tr("No SVN working copies", "没有 SVN 工作副本")
-            } else {
-                self.tr("No local changes", "没有本地改动")
-            };
+        if no_repositories {
+            let text = self.tr("No SVN working copies", "没有 SVN 工作副本");
             content.push(json!({"type":"text","text":text,"muted":true}));
         }
-        if clean {
-            let busy = self.job.is_some();
-            content.push(json!({"type":"box","id":"clean-actions","direction":"row","gap":4,"children":[
-                icon_button("clean-incoming",self.tr("Check incoming","检查远端更新"),"winc:download",busy),
-                icon_button("clean-history",self.tr("View log","查看日志"),"winc:history",busy)
-            ]}));
-            content.extend(self.recent_card(&mut actions));
-        }
         if !rows.is_empty() {
-            let previous = std::mem::take(&mut self.changes_expanded);
+            let mut previous = std::mem::take(&mut self.changes_expanded);
+            // Until the user chooses a fold, the visible repositories determine the default.
+            if self.quiet_expanded.is_none() {
+                previous.remove(QUIET_REPOSITORIES);
+            }
             apply_folds(&mut rows, &previous, &mut self.changes_expanded);
             let tree = json!({"type":"tree","id":"changes-tree","searchable":true,"items":rows});
             if reset_given_folds {
@@ -756,7 +802,7 @@ impl<W: Write + 'static> Workspace<W> {
 
     fn set_checked(&mut self, row: &Row, checked: bool) {
         let paths: Vec<_> = match row {
-            Row::Incoming(..) | Row::Revision(..) => return,
+            Row::Incoming(..) => return,
             Row::File(path) => self
                 .change_at(path)
                 .filter(|change| change.selectable() || !checked && change.conflict())
@@ -801,12 +847,13 @@ impl<W: Write + 'static> Workspace<W> {
             self.pick = self.repository_at(&params["value"]);
         } else if params["id"] == "changes-tree" && params["property"] == "expanded" {
             let was_open = self.any_changes_expanded();
-            if let Some((expanded, open)) = params["item"]
-                .as_str()
-                .and_then(|id| self.changes_expanded.get_mut(id))
-                .zip(params["value"].as_bool())
+            if let Some((id, open)) = params["item"].as_str().zip(params["value"].as_bool())
+                && let Some(expanded) = self.changes_expanded.get_mut(id)
             {
                 *expanded = open;
+                if id == QUIET_REPOSITORIES {
+                    self.quiet_expanded = Some(open);
+                }
             }
             if was_open != self.any_changes_expanded() {
                 let toolbar = self.toolbar();
@@ -947,6 +994,9 @@ impl<W: Write + 'static> Workspace<W> {
     fn toggle_fold_all(&mut self) {
         if !self.changes_expanded.is_empty() {
             let open = !self.any_changes_expanded();
+            if self.changes_expanded.contains_key(QUIET_REPOSITORIES) {
+                self.quiet_expanded = Some(open);
+            }
             self.changes_expanded
                 .values_mut()
                 .for_each(|fold| *fold = open);
@@ -1226,10 +1276,7 @@ impl<W: Write + 'static> Workspace<W> {
                 self.render_output();
                 Ok(())
             }
-            ("history" | "clean-history", _) => self.open_repository_history(),
-            ("recent-commits", Some(Row::Revision(root, revision))) => {
-                self.open_recent_revision(root, revision)
-            }
+            ("history", _) => self.open_repository_history(),
             ("file-history", _) => file.map_or(Ok(()), |path| self.open_path_history(path)),
             ("folder-history", Some(Row::Directory { group, path, .. }))
                 if group != Group::Unversioned =>
@@ -1261,9 +1308,7 @@ impl<W: Write + 'static> Workspace<W> {
             ("incoming-check", _) if self.pending_incoming() > 0 => {
                 self.batch("update", self.roots())
             }
-            ("check-incoming" | "incoming-check" | "clean-incoming", _) => {
-                self.check_incoming(self.roots())
-            }
+            ("check-incoming" | "incoming-check", _) => self.check_incoming(self.roots()),
             ("changes-tree", Some(Row::Incoming(root, path, kind))) => {
                 self.show_incoming_diff(root, path, kind)
             }
@@ -1273,19 +1318,30 @@ impl<W: Write + 'static> Workspace<W> {
             ("remove-repo", Some(Row::Repo(root))) => self.remove_repo(&root),
             ("revert-repo", Some(Row::Repo(root))) => self.revert_all(root),
             ("edit-ignore", Some(Row::Repo(root))) => self.edit_ignore(&root),
-            ("add-group" | "revert-group", Some(Row::Group(root, group))) => {
-                self.group_action(action, &root, &group, None)
-            }
-            ("add-group" | "revert-group", Some(Row::Directory { root, group, path })) => {
-                self.group_action(action, &root, &group, Some(&path))
-            }
+            (
+                "add-group" | "revert-group" | "changelist-group" | "rename-changelist"
+                | "delete-changelist",
+                Some(Row::Group(root, group)),
+            ) => self.group_action(action, &root, &group, None),
+            (
+                "add-group" | "revert-group" | "changelist-group",
+                Some(Row::Directory { root, group, path }),
+            ) => self.group_action(action, &root, &group, Some(&path)),
             ("commit", _) => self.commit(),
             ("messages", _) => {
+                let options = self.preferences.messages.iter().map(|message| {
+                    let mut lines = message
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty());
+                    let label = lines.next().unwrap_or(message);
+                    let detail = lines.collect::<Vec<_>>().join(" · ");
+                    (label, (!detail.is_empty()).then_some(detail))
+                });
                 if !self.preferences.messages.is_empty()
-                    && let Some(index) = self.client.pick(
-                        self.tr("Recent commit messages", "历史提交说明"),
-                        &self.preferences.messages,
-                    )?
+                    && let Some(index) = self
+                        .client
+                        .pick_detailed(self.tr("Recent commit messages", "历史提交说明"), options)?
                     && let Some(message) = self.preferences.messages.get(index)
                 {
                     self.message.clone_from(message);
@@ -1357,7 +1413,10 @@ impl<W: Write + 'static> Workspace<W> {
         group: &Group,
         directory: Option<&Path>,
     ) -> Result<(), String> {
-        let mut paths: Vec<_> = self.repositories[root]
+        let Some(repo) = self.repositories.get(root) else {
+            return Ok(());
+        };
+        let mut paths: Vec<_> = repo
             .changes
             .values()
             .filter(|change| {
@@ -1367,6 +1426,18 @@ impl<W: Write + 'static> Workspace<W> {
             })
             .map(|change| change.path.as_path())
             .collect();
+        if matches!(
+            action,
+            "changelist-group" | "rename-changelist" | "delete-changelist"
+        ) {
+            let source = match group {
+                Group::Modified => None,
+                Group::Changelist(name) => Some(name.as_str()),
+                _ => return Ok(()),
+            };
+            let paths = paths.into_iter().map(Path::to_path_buf).collect();
+            return self.changelist_action(action, root, source, paths);
+        }
         if paths.is_empty() {
             return Ok(());
         }
@@ -1440,12 +1511,9 @@ impl<W: Write + 'static> Workspace<W> {
 
     fn report_revert(&mut self, result: Result<(), String>) -> Result<(), String> {
         if let Err(error) = result {
-            let message = self.tr(
-                "Couldn't revert the changes. See SVN Output for details.",
-                "未能还原改动，详见 SVN 输出。",
-            );
+            let message = self.svn_operation_failure("svnRevertFailed", &error);
             self.runner.record(format!("{message}\n{error}"));
-            return Err(message.into());
+            return Err(message);
         }
         self.notice(self.tr("Changes reverted", "已还原改动"), false);
         Ok(())
@@ -1569,14 +1637,7 @@ impl<W: Write + 'static> Workspace<W> {
         let names = short_repo_names(failures.iter().map(|(path, _)| path.as_path()));
         let list = failures
             .iter()
-            .map(|(path, error)| {
-                let name = &names[path.as_path()];
-                if classify(error) == Failure::Forbidden {
-                    format!("{name} ({})", self.tr("access forbidden", "无访问权限"))
-                } else {
-                    name.clone()
-                }
-            })
+            .map(|(path, _)| names[path.as_path()].as_str())
             .collect::<Vec<_>>()
             .join(", ");
         let list: String = if list.chars().count() > 360 {
@@ -1584,22 +1645,42 @@ impl<W: Write + 'static> Workspace<W> {
         } else {
             list
         };
-        let details = match (self.chinese, succeeded > 0) {
-            (true, true) => format!("{summary}。未完成：{list}。详见 SVN 输出。"),
-            (true, false) => format!("{summary}：{list}。详见 SVN 输出。"),
-            (false, true) => format!("{summary}. Failed: {list}. See SVN Output for details."),
-            (false, false) => format!("{summary}: {list}. See SVN Output for details."),
+        let prefix = if succeeded > 0 {
+            self.tr(". Failed: ", "。未完成：")
+        } else {
+            self.tr(": ", "：")
         };
-        Err(details)
+        let details = failures.iter().map(|(_, error)| error.as_str());
+        if let Some(reason) = errors::common_svn_error_summary(details, self.chinese) {
+            let (open, close) = if self.chinese {
+                ("（", "）")
+            } else {
+                (" (", ")")
+            };
+            return Err(format!("{summary}{prefix}{list}{open}{reason}{close}"));
+        }
+        let separator = self.tr(". ", "。");
+        let fallback = ui::localized_text(self.chinese, "svnSeeOutput");
+        Err(format!("{summary}{prefix}{list}{separator}{fallback}"))
     }
 
     fn file_action(&mut self, action: &str, path: &Path) -> Result<(), String> {
         let Some(root) = self.owner(path).map(Path::to_path_buf) else {
             return Ok(());
         };
-        let changelist = self
-            .change_at(path)
-            .and_then(|change| change.changelist.clone());
+        if matches!(action, "changelist" | "unchangelist") {
+            let source = match self.change_at(path).map(Group::of) {
+                Some(Group::Modified) => None,
+                Some(Group::Changelist(name)) => Some(name),
+                _ => return Ok(()),
+            };
+            return self.changelist_action(
+                action,
+                &root,
+                source.as_deref(),
+                vec![path.to_path_buf()],
+            );
+        }
         let target = svn::target(path);
         let operands = [target];
         let command = match action {
@@ -1630,38 +1711,6 @@ impl<W: Write + 'static> Workspace<W> {
                 }
                 args(&[action], operands)
             }
-            "changelist" => {
-                let Some(list) = self.client.input(
-                    self.tr("Changelist", "变更列表"),
-                    self.tr("Name", "名称"),
-                    self.tr(
-                        "Enter a name, or leave blank to remove from the changelist",
-                        "输入名称，留空则移出变更列表",
-                    ),
-                    changelist.as_deref().unwrap_or(""),
-                )?
-                else {
-                    return Ok(());
-                };
-                let list = list.trim();
-                if list.is_empty() {
-                    if changelist.is_none() {
-                        return Ok(());
-                    }
-                    args(&["changelist", "--remove"], operands)
-                } else {
-                    if list.starts_with('-') {
-                        return Err(self
-                            .tr(
-                                "A changelist name cannot start with a hyphen",
-                                "变更列表名称不能以连字符（-）开头",
-                            )
-                            .into());
-                    }
-                    args(&["changelist", list], operands)
-                }
-            }
-            "unchangelist" => args(&["changelist", "--remove"], operands),
             "ignore" => return self.ignore_path(&root, path),
             _ => return Ok(()),
         };
