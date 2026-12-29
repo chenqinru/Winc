@@ -81,7 +81,7 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 
 3. 推送新标签。工作流把 `v0.4.0-svn.3` 映射到 `WINC_BUILD_VERSION=0.4.0.3`，保留根 `VERSION`。标签修订号 `N` 从 1 到 255，前三段各不超过 255。版本按数字段递增，例如 `0.4.0 < 0.4.0.3 < 0.4.0.4 < 0.4.1.1`。Windows MSI 只比较三段，因此将第三段存为 `上游修订号 × 256 + N`。无标签的构建仍使用根 `VERSION`。
 
-4. 启用密钥后，发布会包含三端的 x64、arm64 安装包，以及对应的六份签名 appcast。客户端从 `https://github.com/OWNER/Winc/releases/latest/download` 查找 appcast，校验内置公钥对应的签名后再从该标签下载安装包。请确保签名发布处于本仓库的 Latest Release。macOS 首次安装仍按 Release 说明处理隔离属性，后续可直接在应用内升级。Windows 便携版与 Linux deb、RPM、Arch 包沿用下载或包管理器更新。
+4. 启用密钥后，默认发布 macOS arm64、macOS x64、Windows x64 和 Linux x64 四个构建目标及对应的四份签名 appcast。手动在标签上运行工作流并勾选 `include_arm64_linux_windows` 时，会增加 Windows 和 Linux ARM64，合计六个目标和六份 appcast。客户端从 `https://github.com/OWNER/Winc/releases/latest/download` 查找 appcast，校验内置公钥对应的签名后再从该标签下载安装包。请确保签名发布处于本仓库的 Latest Release。macOS 首次安装仍按 Release 说明处理隔离属性，后续可直接在应用内升级。Windows 便携版与 Linux deb、RPM、Arch 包沿用下载或包管理器更新。
 
 启用更新的 Release 同时发布对应版本的 SSH 远端服务程序。应用从自己的标签下载服务程序，再按包内记录的哈希校验。
 

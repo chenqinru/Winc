@@ -36,7 +36,7 @@ export function buildInputs(env) {
     update_public_key: enabled ? publicKey(signingKey(env)) : "",
     update_download_url: latest,
     remote_servers_url: enabled ? `${releases}/download/${env.GITHUB_REF_NAME}` : "",
-    extra_arches: JSON.stringify(enabled || env.INCLUDE_ARM64 === "true" ? ["x64", "arm64"] : ["x64"]),
+    extra_arches: JSON.stringify(env.INCLUDE_ARM64 === "true" ? ["x64", "arm64"] : ["x64"]),
   };
 }
 

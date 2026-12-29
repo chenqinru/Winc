@@ -41,7 +41,10 @@ test("only tagged builds with a valid fork secret configure updates", () => {
   assert.equal(inputs.update_channels, "stable=https://github.com/example/Winc/releases/latest/download");
   assert.equal(inputs.update_download_url, "https://github.com/example/Winc/releases/latest");
   assert.equal(inputs.remote_servers_url, "https://github.com/example/Winc/releases/download/v0.4.0-svn.3");
-  assert.equal(inputs.extra_arches, '["x64","arm64"]');
+  assert.equal(inputs.extra_arches, '["x64"]');
+  const arm64 = buildInputs({ ...env, INCLUDE_ARM64: "true" });
+  assert.equal(arm64.extra_arches, '["x64","arm64"]');
+  assert.equal(arm64.update_channels, inputs.update_channels);
   assert.equal(Buffer.from(inputs.update_public_key, "base64").length, 32);
   assert.ok(!JSON.stringify(inputs).includes(env.WINC_UPDATE_PRIVATE_KEY));
   const disabled = buildInputs({ ...env, WINC_UPDATE_PRIVATE_KEY: " " });
