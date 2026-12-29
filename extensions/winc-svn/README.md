@@ -49,18 +49,25 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 
 ## 三端自动构建与发布
 
-独立工作流位于 [.github/workflows/svn-release.yml](../../.github/workflows/svn-release.yml)（未修改官方 `release*.yml`，保持与上游零冲突），无需配置任何签名密钥即可在 GitHub Actions 上自动构建 macOS（arm64 / x64）、Windows（x64，可选 arm64）和 Linux（x64，可选 arm64）安装包：
+独立工作流位于 [.github/workflows/svn-release.yml](../../.github/workflows/svn-release.yml)。默认采用混合发布，GitHub Actions 构建 Windows、Linux 和六个远端服务程序，本机补齐 macOS arm64 和 x64 安装包。
 
-- **推送代码并打标签自动发布 Release**：推送形如 `v0.4.0-svn.3` 的标签即可自动构建并创建 GitHub Release 与 `SHA256SUMS.txt`：
+- **推送代码并打标签自动发布 Release**：推送形如 `v0.4.0-svn.3` 的标签会自动构建 Windows 和 Linux 并创建 GitHub Release 与 `SHA256SUMS.txt`：
   ```sh
   # 1. 推送代码到个人 fork
   git push origin dev
 
-  # 2. 打标签并推送，自动触发三端构建与 Release 发布
+  # 2. 打标签并推送，触发 CI 构建与 Release 发布
   git tag v0.4.0-svn.3
   git push origin v0.4.0-svn.3
   ```
-- **手动触发试构建**：在 GitHub Actions 中手动运行 `SVN Fork Release` 工作流，可按需选择构建平台与是否包含 Linux/Windows arm64 架构；分支触发仅上传构建产物（Artifacts），不创建 Release。
+- **手动触发构建**：选 `targets=macos` 或勾选 `include_macos` 可让 GitHub Actions 构建 macOS。勾选 `include_arm64_linux_windows` 可增加 Windows 和 Linux ARM64。标签触发会发布 Release，分支试构建只上传 Artifacts。
+
+### 本机补齐 macOS 安装包
+
+1. 检出已发布的 SVN 标签。下载同一标签的六个 `winc-server-<构建版本>-<System>`，或下载同一次 CI 的远端服务 Artifacts。按 `target/remote-server/winc-server-<System>` 放好，用 `node release/common/servers.mjs manifest --dir target/remote-server` 生成 `WINC_REMOTE_SERVERS`。
+2. 使用与 CI 相同的 `WINC_BUILD_VERSION`、`WINC_UPDATE_CHANNELS`、`WINC_UPDATE_PUBLIC_KEY`、`WINC_REMOTE_SERVERS_URL` 和 `WINC_REMOTE_SERVERS`，设置 `WINC_TELEMETRY_ENDPOINT=off`。对 `aarch64-apple-darwin` 和 `x86_64-apple-darwin` 分别构建 `winc` 和 `winc-pty`，设置 `SIGNING_MODE=adhoc`，用 `release/macos/package.sh` 的 `app` 和 `dmg` 阶段打包，再运行包内的 `winc plugin check` 和 `release/macos/verify.sh`。
+3. 启用签名更新时，用与 CI 相同的私钥和标签运行 `node extensions/winc-svn/scripts/release-updates.mjs sign macos-arm64 <产物目录>` 和 `sign macos-x64 <产物目录>`。脚本同时调用 Sparkle 核验 DMG 与 appcast 签名。
+4. 用 `gh release upload` 将两份 DMG 与对应 appcast 上传到该标签。根据 Release 全部资产重新生成并覆盖 `SHA256SUMS.txt`，清单不包含自身。核对下载文件与清单后，三端发布齐全。
 
 ### 用自有密钥启用应用内更新
 
@@ -81,9 +88,9 @@ target/debug/winc plugin check target/debug/bundled-plugins/winc.svn
 
 3. 推送新标签。工作流把 `v0.4.0-svn.3` 映射到 `WINC_BUILD_VERSION=0.4.0.3`，保留根 `VERSION`。标签修订号 `N` 从 1 到 255，前三段各不超过 255。版本按数字段递增，例如 `0.4.0 < 0.4.0.3 < 0.4.0.4 < 0.4.1.1`。Windows MSI 只比较三段，因此将第三段存为 `上游修订号 × 256 + N`。无标签的构建仍使用根 `VERSION`。
 
-4. 启用密钥后，默认发布 macOS arm64、macOS x64、Windows x64 和 Linux x64 四个构建目标及对应的四份签名 appcast。手动在标签上运行工作流并勾选 `include_arm64_linux_windows` 时，会增加 Windows 和 Linux ARM64，合计六个目标和六份 appcast。客户端从 `https://github.com/OWNER/Winc/releases/latest/download` 查找 appcast，校验内置公钥对应的签名后再从该标签下载安装包。请确保签名发布处于本仓库的 Latest Release。macOS 首次安装仍按 Release 说明处理隔离属性，后续可直接在应用内升级。Windows 便携版与 Linux deb、RPM、Arch 包沿用下载或包管理器更新。
+4. 启用密钥后，CI 默认发布 Windows x64 和 Linux x64 两份签名 appcast，本机再上传 macOS arm64 和 x64 的两份 appcast，合计四份。手动勾选 `include_arm64_linux_windows` 时增加两份。客户端从 `https://github.com/OWNER/Winc/releases/latest/download` 查找 appcast，校验内置公钥对应的签名后再从该标签下载安装包。请确保签名发布处于本仓库的 Latest Release。macOS 首次安装仍按 Release 说明处理隔离属性，后续可直接在应用内升级。Windows 便携版与 Linux deb、RPM、Arch 包沿用下载或包管理器更新。
 
-启用更新的 Release 同时发布对应版本的 SSH 远端服务程序。应用从自己的标签下载服务程序，再按包内记录的哈希校验。
+Release 同时发布对应版本的 SSH 远端服务程序。启用更新的应用从自己的标签下载服务程序，再按包内记录的哈希校验。
 
 分支试构建和未配置 Secret 的标签构建不产生 appcast，应用内更新也保持关闭。已发布且内置旧公钥的版本无法验证新密钥签出的更新。换密钥后需手动安装一版含新公钥的包。启用签名之前的旧版也需先手动升级一次。
 

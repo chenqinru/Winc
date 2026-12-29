@@ -10,10 +10,14 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: "Platforms to build on branch dry-run; tag builds always include all three platforms"
+        description: "Platforms on a branch dry-run. Tags always build Windows and Linux. Select macos to also build macOS."
         type: choice
         options: [all, macos, windows, linux]
         default: all
+      include_macos:
+        description: "Also build macOS on GitHub Actions"
+        type: boolean
+        default: false
       include_arm64_linux_windows:
         description: "Also build Linux arm64 and Windows arm64 (requires arm64 runners)"
         type: boolean
@@ -58,7 +62,7 @@ jobs:
 
   remote-servers:
     name: Remote servers (Linux & macOS)
-    runs-on: ${{ inputs.macos_runner || 'macos-15' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       CARGO_INCREMENTAL: 0
@@ -71,8 +75,14 @@ jobs:
           ref: ${{ github.sha }}
       - uses: ./.github/actions/build-setup
         with:
-          target: aarch64-apple-darwin
+          target: x86_64-unknown-linux-musl
           source-sha: ${{ github.sha }}
+      - name: Setup macOS cross toolchain
+        uses: ShintoKosei/macos-cross-action/actions/setup@a4c4c3e84a9d6df1bd506a610ba6386792dfc956 # v1.2.0
+        with:
+          accept-apple-sdk-license: "true"
+          deployment-target: "11.0"
+          install-codesign-shim: "false"
       - name: Compile remote servers
         run: cargo xtask server
       - name: Verify remote servers
@@ -81,11 +91,11 @@ jobs:
             file -b "$binary" | grep -q '^ELF 64-bit'
           done
           darwin=target/remote-server/winc-server-Darwin
-          file -b "$darwin-arm64" | grep -q 'Mach-O 64-bit executable arm64'
-          file -b "$darwin-x86_64" | grep -q 'Mach-O 64-bit executable x86_64'
-          if [[ "$(uname -m)" == arm64 ]]; then
-            "$darwin-arm64" </dev/null
-          fi
+          for arch in arm64 x86_64; do
+            desc="$(file -b "$darwin-$arch")"
+            echo "$(basename "$darwin-$arch"): $desc"
+            echo "$desc" | grep -Eq "Mach-O 64-bit (executable $arch|$arch executable)"
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: svn-remote-servers
@@ -132,8 +142,8 @@ jobs:
     name: macOS (${{ matrix.arch }})
     needs: [prepare, remote-servers, windows-servers]
     if: >-
-      github.ref_type == 'tag' || inputs.targets == ''
-      || inputs.targets == 'all' || inputs.targets == 'macos'
+      github.event_name == 'workflow_dispatch'
+      && (inputs.targets == 'macos' || inputs.include_macos)
     runs-on: ${{ inputs.macos_runner || 'macos-15' }}
     timeout-minutes: 60
     strategy:
@@ -423,7 +433,12 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [prepare, macos, windows, linux]
-    if: github.ref_type == 'tag'
+    if: >-
+      !cancelled() && github.ref_type == 'tag'
+      && needs.prepare.result == 'success'
+      && needs.windows.result == 'success'
+      && needs.linux.result == 'success'
+      && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -438,14 +453,12 @@ jobs:
           path: release-assets
           merge-multiple: true
       - name: Download matching remote servers
-        if: needs.prepare.outputs.update-channels != ''
         uses: actions/download-artifact@v8
         with:
           pattern: svn-remote-servers*
           merge-multiple: true
           path: target/remote-server
       - name: Stage remote servers for this release
-        if: needs.prepare.outputs.update-channels != ''
         env:
           WINC_BUILD_VERSION: ${{ needs.prepare.outputs.build-version }}
         run: node release/common/servers.mjs stage --dir target/remote-server --out release-assets
