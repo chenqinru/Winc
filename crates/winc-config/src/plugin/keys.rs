@@ -262,6 +262,7 @@ pub const WHEN_FIELDS: &[&str] = &[
     "gitHosts",
     "settings",
     "remote",
+    "inScope",
     "platforms",
 ];
 
@@ -275,6 +276,7 @@ pub const ROW_WHEN_FIELDS: &[&str] = &[
     "settings",
     "values",
     "remote",
+    "inScope",
     "platforms",
 ];
 

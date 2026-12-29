@@ -312,6 +312,7 @@ impl App {
         self.clear_plugin_problem_sources(problems.as_slice());
         self.code_terminals_stop(terminals);
         self.code_asks_tick();
+        self.code_scope_changed();
     }
 
     /// 处理插件 `plugin` 发来的 `$/cancelRequest`：撤销在途任务、差异、终端读取、待保存终端启动与询问。
@@ -378,6 +379,7 @@ impl App {
         }
         self.code_terminals_stop(terminals);
         self.code_asks_tick();
+        self.code_scope_changed();
     }
 
     /// 无法按序交付时记录原因并终止运行。

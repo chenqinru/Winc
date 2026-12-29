@@ -16,6 +16,8 @@ pub(in crate::app) enum Clause {
     Settings,
     /// `remote`：项目是否在远端与条件不符。
     Remote,
+    /// `inScope`：目标路径是否在插件报告的范围内与条件不符。
+    InScope,
     /// `platforms`：运行命令的主机的系统不在条件之中。
     Platforms,
     /// `languages`：目标文档的语言不在条件之中。
@@ -269,6 +271,10 @@ fn clause_text(clause: Clause, when: &When, languages: &[&winc_syntax::Language]
             t!("settings-plugin-hidden-remote").to_owned()
         }
         Clause::Remote => t!("settings-plugin-hidden-local").to_owned(),
+        Clause::InScope if when.in_scope == Some(true) => {
+            t!("settings-plugin-hidden-in-scope").to_owned()
+        }
+        Clause::InScope => t!("settings-plugin-hidden-out-of-scope").to_owned(),
         Clause::Platforms => {
             let platforms = platform_names(when.platforms.unwrap_or_default());
             t!("settings-plugin-hidden-platforms", platforms = platforms)

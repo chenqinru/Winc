@@ -861,6 +861,18 @@ impl App {
             Inbound::SetPageVisible { page, visible } => {
                 self.set_plugin_page_visible(plugin, &page, visible)
             }
+            Inbound::SetScope { roots, exclude } => {
+                if let Some(plugins) = &mut self.plugins
+                    && receipt.current(&plugins.code, self.editor.root())
+                    && let Some(process) =
+                        plugins.code.running.get_mut(plugin).filter(|p| p.running())
+                    && (process.scope_roots != roots || process.scope_exclude != exclude)
+                {
+                    process.scope_roots = roots;
+                    process.scope_exclude = exclude;
+                    self.code_scope_changed();
+                }
+            }
             Inbound::RedrawCanvas { page, tab, id } => self.redraw_canvas(plugin, &page, tab, &id),
             Inbound::PostMessage(post) => self.code_post_message(plugin, post),
             Inbound::WatchSelection(enabled) => self.code_watch_selection(plugin, enabled),

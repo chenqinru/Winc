@@ -223,10 +223,16 @@ fn load_plugin_localization_rejects_symlinks_and_oversized_files() {
 }
 
 fn bundled_svn_app(editor: winc_editor::Editor) -> App {
-    let raw = include_str!("../../../../../../extensions/winc-svn/plugin.json");
+    bundled_code_app(
+        editor,
+        include_str!("../../../../../../extensions/winc-svn/plugin.json"),
+    )
+}
+
+fn bundled_code_app(editor: winc_editor::Editor, raw: &str) -> App {
     let manifest = Plugin::parse(raw, winc_version::VERSION).unwrap();
     assert!(manifest.problems.is_empty(), "{:?}", manifest.problems);
-    let mut installed = self::manifest("winc.svn", "{}");
+    let mut installed = self::manifest(&manifest.id, "{}");
     installed.manifest = Ok(manifest);
     installed.bundled = true;
 
@@ -242,6 +248,153 @@ fn bundled_svn_app(editor: winc_editor::Editor) -> App {
     }));
     app.refresh_plugins();
     app
+}
+
+#[test]
+fn scoped_context_menus_match_each_target_and_clear_when_the_plugin_stops() {
+    use crate::app::input::context_menu::{MenuCommand, MenuEntry, MenuTarget};
+    use crate::app::plugins::interface::{Conditions, PluginTarget};
+    use winc_config::Json;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let workspace = winc_config::files::canonicalize(fixture.path()).unwrap();
+    let managed = workspace.join("checkout");
+    let external = managed.join("external");
+    let nested = external.join("registered");
+    let unrelated = workspace.join("remotes");
+    let git = workspace.join("git");
+    let helper = workspace.join("test-helper.sh");
+    let first = managed.join("first.txt");
+    let second = managed.join("second.txt");
+    for dir in [&nested, &unrelated, &git.join(".git")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for file in [
+        &helper,
+        &first,
+        &second,
+        &external.join("excluded.txt"),
+        &nested.join("included.txt"),
+        &git.join("git.txt"),
+    ] {
+        std::fs::write(file, "fixture\n").unwrap();
+    }
+    let mut editor = winc_editor::Editor::default();
+    editor.open_folder(&workspace).unwrap();
+    let mut app = bundled_code_app(
+        editor,
+        r#"{
+        "id":"acme.paths", "name":"Paths", "version":"1.0.0", "winc":">=0.2.0",
+        "permissions":["process","commands"], "main":{"command":"worker"},
+        "contributes":{
+            "commands":[{"id":"batch","title":"Batch","command":"tool","args":["${files:paths}"],"in":"background"}],
+            "menus":[
+                {"title":"Manage","command":"main:acme.paths.manage","where":["file","folder","editor","tab"],"when":{"inScope":true}},
+                {"command":"acme.paths.batch","where":["file","folder"],"when":{"inScope":true}}
+            ]
+        }
+    }"#,
+    );
+    let count = |app: &App, target| {
+        let mut items = Vec::new();
+        app.add_plugin_menu(&target, &mut items);
+        items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item,
+                    MenuEntry::Item(MenuCommand::PluginContribution(_), true)
+                )
+            })
+            .count()
+    };
+    let tree = |path: &Path| MenuTarget::Tree(Some(path.to_path_buf()));
+    let plugin = "acme.paths";
+    app.code_fake_start(plugin, "worker");
+    assert_eq!(count(&app, tree(&first)), 0);
+    let send = |app: &mut App, owner, roots: &[&Path], exclude: &[&Path]| {
+        let paths = |paths: &[&Path]| {
+            Json::Array(
+                paths
+                    .iter()
+                    .map(|path| Json::String(path.to_string_lossy().into_owned()))
+                    .collect(),
+            )
+        };
+        let params = Json::object([("roots", paths(roots)), ("exclude", paths(exclude))]);
+        app.code_message(
+            owner,
+            &format!(
+                r#"{{"method":"winc/setScope","params":{}}}"#,
+                params.compact()
+            ),
+        );
+    };
+    app.code_fake_start("other.plugin", "worker");
+    send(&mut app, "other.plugin", &[&workspace], &[]);
+    assert_eq!(count(&app, tree(&first)), 0);
+    send(
+        &mut app,
+        plugin,
+        &[&managed, &nested],
+        &[&external, &nested],
+    );
+    for path in [&managed, &first, &nested, &nested.join("included.txt")] {
+        assert!(count(&app, tree(path)) > 0, "{}", path.display());
+    }
+    for path in [
+        &helper,
+        &unrelated,
+        &git.join("git.txt"),
+        &external,
+        &external.join("excluded.txt"),
+    ] {
+        assert_eq!(count(&app, tree(path)), 0, "{}", path.display());
+    }
+
+    let inside_tab = app.editor.open_tab(&first);
+    let inside_doc = app.editor.documents[inside_tab].id;
+    assert_eq!(count(&app, MenuTarget::Editor(inside_doc)), 1);
+    assert_eq!(count(&app, MenuTarget::Tab(inside_doc)), 1);
+    let outside_tab = app.editor.open_tab(&helper);
+    let outside_doc = app.editor.documents[outside_tab].id;
+    assert_eq!(count(&app, MenuTarget::Editor(outside_doc)), 0);
+    assert_eq!(count(&app, MenuTarget::Tab(outside_doc)), 0);
+    let outside = Conditions::new(
+        &winc_config::plugin::When {
+            in_scope: Some(false),
+            ..Default::default()
+        },
+        plugin,
+        true,
+    );
+    let input = app.interface_input(PluginTarget::File(&first), Some(Platform::LOCAL));
+    assert!(!outside.matches(&input));
+    assert!(outside.matches(&input.without_file()));
+
+    let ws = app.editor.workspace.as_mut().unwrap();
+    ws.toggle(ws.row_of(&managed).unwrap());
+    ws.select(ws.row_of(&first));
+    ws.toggle_selected(ws.row_of(&second).unwrap());
+    assert_eq!(count(&app, tree(&first)), 1);
+    let ws = app.editor.workspace.as_mut().unwrap();
+    ws.toggle_selected(ws.row_of(&helper).unwrap());
+    assert_eq!(count(&app, tree(&first)), 0);
+    app.editor.workspace.as_mut().unwrap().select(None);
+
+    app.code_message(
+        plugin,
+        r#"{"method":"winc/setScope","params":{"roots":["relative"]}}"#,
+    );
+    assert!(count(&app, tree(&first)) > 0);
+    app.code_fake_stop(plugin);
+    assert_eq!(count(&app, tree(&first)), 0);
+    app.code_fake_start(plugin, "worker");
+    assert_eq!(count(&app, tree(&first)), 0);
+    send(&mut app, plugin, &[&managed], &[]);
+    assert!(count(&app, tree(&first)) > 0);
+    send(&mut app, plugin, &[], &[]);
+    assert_eq!(count(&app, tree(&first)), 0);
 }
 
 #[test]

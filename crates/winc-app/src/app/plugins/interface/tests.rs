@@ -16,10 +16,12 @@ fn platforms_condition_waits_for_the_remote_system_and_follows_it() {
     )
     .unwrap();
     let conditions: Vec<_> = (plugin.menus.iter())
-        .map(|menu| Conditions::new(&menu.when, true))
+        .map(|menu| Conditions::new(&menu.when, &plugin.id, true))
         .collect();
     let holds = |platform: Option<Platform>| -> Vec<bool> {
         let input = MatchInput {
+            path: None,
+            code: None,
             language: None,
             lower_name: None,
             name: None,
@@ -62,9 +64,11 @@ fn compound_extensions_are_accepted_and_match_the_file_name_suffix() {
     }
 
     let plugin = Plugin::parse(&manifest(r#""test.ts""#), "0.2.500").unwrap();
-    let conditions = Conditions::new(&plugin.menus[0].when, true);
+    let conditions = Conditions::new(&plugin.menus[0].when, &plugin.id, true);
     let holds = |name: &str| {
         let input = MatchInput {
+            path: None,
+            code: None,
             language: None,
             lower_name: Some(name.to_lowercase()),
             name: None,

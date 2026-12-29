@@ -33,6 +33,8 @@ pub struct When {
     pub values: Option<BTreeMap<String, Vec<Json>>>,
     /// 为 `true` 时只在远端项目中成立，为 `false` 时只在本机项目或没有项目时成立。
     pub remote: Option<bool>,
+    /// 目标路径是否必须在本插件的进程报告的范围中。
+    pub in_scope: Option<bool>,
     /// 运行命令的主机的系统须在其中，不要求包含在插件声明的系统之内。
     pub platforms: Option<Platforms>,
 }
@@ -73,6 +75,10 @@ impl When {
             || self
                 .remote
                 .zip(other.remote)
+                .is_some_and(|(left, right)| left != right)
+            || self
+                .in_scope
+                .zip(other.in_scope)
                 .is_some_and(|(left, right)| left != right)
             || self
                 .platforms
@@ -195,6 +201,7 @@ impl When {
                 None
             },
             remote: optional_bool(when, "remote")?,
+            in_scope: optional_bool(when, "inScope")?,
             platforms: match when.get("platforms") {
                 Some(_) => Some(Platforms::read(when, Platforms::ALL)?),
                 None => None,

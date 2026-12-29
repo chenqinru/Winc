@@ -104,6 +104,7 @@ pub(in crate::app) struct Conditions {
     /// 条件中的设置取值不成立。设置改变时贡献随之重建，因此在收集时求值。
     settings_fail: bool,
     remote: Option<bool>,
+    in_scope: Option<(String, bool)>,
     platforms: Option<Platforms>,
 }
 
@@ -134,7 +135,7 @@ impl Conditions {
     /// 因此按模式比较即为完全相同。
     pub(super) fn of(when: &When, plugin: &Plugin, config: &Config) -> Self {
         let lookup = setting_lookup(plugin, config);
-        let mut conditions = Self::new(when, when.settings_hold(&lookup));
+        let mut conditions = Self::new(when, &plugin.id, when.settings_hold(&lookup));
         if let (Some(hosts), Some(values)) = (&mut conditions.git_hosts, &when.git_hosts) {
             hosts.extend(
                 values
@@ -148,7 +149,7 @@ impl Conditions {
     }
 
     /// 构造条件，`settings_hold` 为 `settings` 字段是否成立。`gitHosts` 只保留主机模式。
-    pub(super) fn new(when: &When, settings_hold: bool) -> Self {
+    pub(super) fn new(when: &When, plugin: &str, settings_hold: bool) -> Self {
         let exact = |values: &Option<Vec<String>>| {
             values.as_ref().map(|names| names.iter().cloned().collect())
         };
@@ -174,6 +175,7 @@ impl Conditions {
             }),
             settings_fail: !settings_hold,
             remote: when.remote,
+            in_scope: when.in_scope.map(|expected| (plugin.to_owned(), expected)),
             platforms: when.platforms,
         }
     }
@@ -193,10 +195,19 @@ impl Conditions {
         } else {
             (&self.file_names, input.name.as_deref())
         };
-        let checks: [(Clause, &dyn Fn() -> bool); 8] = [
+        let checks: [(Clause, &dyn Fn() -> bool); 9] = [
             (Clause::Settings, &|| !self.settings_fail),
             (Clause::Remote, &|| {
                 self.remote.is_none_or(|remote| remote == input.remote)
+            }),
+            (Clause::InScope, &|| {
+                self.in_scope.as_ref().is_none_or(|(plugin, expected)| {
+                    *expected
+                        == input
+                            .path
+                            .zip(input.code)
+                            .is_some_and(|(path, code)| code.in_scope(plugin, path))
+                })
             }),
             (Clause::Platforms, &|| {
                 (self.platforms).is_none_or(|platforms| matches_platform(platforms, input.platform))
@@ -236,6 +247,8 @@ impl Conditions {
 
 /// 判断显示条件时目标与项目的情况。
 pub(in crate::app) struct MatchInput<'a> {
+    path: Option<&'a Path>,
+    code: Option<&'a code::CodeProcesses>,
     language: Option<&'a str>,
     /// 小写的文件名，目标是文件夹或没有文件时为 `None`。
     lower_name: Option<String>,
@@ -252,9 +265,10 @@ pub(in crate::app) struct MatchInput<'a> {
 }
 
 impl MatchInput<'_> {
-    /// 去掉目标文件，`languages`、`extensions` 与 `fileNames` 随之不成立，项目条件不受影响。
+    /// 去掉目标文件及其路径，项目条件不受影响。
     pub(in crate::app) fn without_file(self) -> Self {
         Self {
+            path: None,
             language: None,
             lower_name: None,
             name: None,
@@ -480,24 +494,28 @@ impl App {
         target: PluginTarget<'a>,
         platform: Option<Platform>,
     ) -> MatchInput<'a> {
-        let (name, language, directory) = match target {
-            PluginTarget::Active => self.editor.active().map_or((None, None, false), |doc| {
-                (
-                    (doc.path.as_deref())
-                        .or_else(|| self.plugin_page_file(doc.id))
-                        .and_then(winc_editor::file_name),
-                    Some(doc.highlighter.language().id),
-                    false,
-                )
-            }),
-            PluginTarget::Tab(id) => (
-                self.document_file_target(id)
-                    .and_then(winc_editor::file_name),
-                self.editor
+        let (path, name, language, directory) = match target {
+            PluginTarget::Active => self
+                .editor
+                .active()
+                .map_or((None, None, None, false), |doc| {
+                    (
+                        self.document_file_target(doc.id),
+                        (doc.path.as_deref())
+                            .or_else(|| self.plugin_page_file(doc.id))
+                            .and_then(winc_editor::file_name),
+                        Some(doc.highlighter.language().id),
+                        false,
+                    )
+                }),
+            PluginTarget::Tab(id) => {
+                let path = self.document_file_target(id);
+                let language = self
+                    .editor
                     .document(id)
-                    .map(|doc| doc.highlighter.language().id),
-                false,
-            ),
+                    .map(|doc| doc.highlighter.language().id);
+                (path, path.and_then(winc_editor::file_name), language, false)
+            }
             PluginTarget::File(path) => {
                 let name = winc_editor::file_name(path);
                 let open = self
@@ -508,13 +526,13 @@ impl App {
                 let language = open
                     .map(|doc| doc.highlighter.language().id)
                     .or_else(|| Some(self.editor.detect_language(name.as_deref()?).id));
-                (name, language, false)
+                (Some(path), name, language, false)
             }
-            PluginTarget::Folder(path) => (winc_editor::file_name(path), None, true),
-            PluginTarget::Multiple(_) => (None, None, false),
+            PluginTarget::Folder(path) => (Some(path), winc_editor::file_name(path), None, true),
+            PluginTarget::Multiple(_) => (None, None, None, false),
             PluginTarget::Git(git) => match git.file() {
                 Some(path) => return self.interface_input(PluginTarget::File(path), platform),
-                None => (None, None, false),
+                None => (None, None, None, false),
             },
             PluginTarget::Picked(item) => return self.interface_input(item.document(), platform),
         };
@@ -526,6 +544,8 @@ impl App {
             .then(|| name.as_deref().map(str::to_lowercase))
             .flatten();
         MatchInput {
+            path,
+            code: self.plugins.as_ref().map(|p| &p.code),
             language,
             lower_name,
             name,
@@ -886,19 +906,25 @@ impl App {
             }
             return;
         }
-        let Some(entry) = self
-            .contributions()
-            .and_then(|all| all.interface.menus.get(index))
-        else {
+        let Some(all) = self.contributions() else {
             return;
         };
+        let Some(entry) = all.interface.menus.get(index) else {
+            return;
+        };
+        if entry.when.in_scope.is_some()
+            && self.with_plugin_menu_target(all, &menu, lists, |at, _| {
+                entry.when.matches(
+                    &self.interface_input(at, self.plugin_command_context_at(at).platform()),
+                )
+            }) != Some(true)
+        {
+            return;
+        }
         let target = entry.target.clone();
         let force = self.alt_held();
         let source = code::CodeSource::Menu;
-        let all = self.contributions();
-        if let Some(git) =
-            all.and_then(|all| self.plugin_git_target(all, &menu, lists.0, lists.1, lists.2))
-        {
+        if let Some(git) = self.plugin_git_target(all, &menu, lists.0, lists.1, lists.2) {
             return self.run_interface_target(target, PluginTarget::Git(&git), source, force);
         }
         // 树路径保存在菜单中。根目录另取副本，以便启动命令时更新窗口。

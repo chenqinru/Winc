@@ -461,6 +461,7 @@ impl App {
             && when.git_hosts.is_none()
             && when.settings.is_none()
             && when.remote.is_none()
+            && when.in_scope.is_none()
             && when.platforms.is_none()
         {
             return true;
@@ -473,7 +474,7 @@ impl App {
     }
 
     /// 重新求值打开的声明式对话框各行除 `values` 以外的条件，再更新隐藏状态。
-    fn update_plugin_dialog_rows(&mut self) {
+    pub(super) fn update_plugin_dialog_rows(&mut self) {
         let holds: Option<Vec<bool>> = self.overlays.plugin_input.as_ref().and_then(|dialog| {
             let PluginInputMode::Dialog(state) = &dialog.mode else {
                 return None;

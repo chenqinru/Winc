@@ -68,7 +68,7 @@ pub(in crate::app) struct WindowInterface {
 }
 
 impl WindowInterface {
-    pub(super) fn invalidate_buttons(&mut self) {
+    pub(in crate::app::plugins) fn invalidate_buttons(&mut self) {
         self.appearance = None;
     }
 }

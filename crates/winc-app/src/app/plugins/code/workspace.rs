@@ -208,9 +208,11 @@ impl App {
         let root = self.editor.root();
         let mut bodies: Vec<Arc<str>> = Vec::new();
         let moved = code.workspace.as_deref() != root;
+        let mut scope_changed = false;
         if moved {
             code.set_workspace(root);
             for process in code.running.values_mut() {
+                scope_changed |= process.clear_scope();
                 for job in &process.jobs {
                     job.cancel.cancel();
                 }
@@ -246,6 +248,9 @@ impl App {
         }
         if moved {
             self.code_forget_problems();
+        }
+        if scope_changed {
+            self.code_scope_changed();
         }
         if bodies.is_empty() {
             return;

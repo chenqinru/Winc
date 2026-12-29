@@ -46,3 +46,43 @@ fn invalid_setting_when_conditions_drop_only_the_affected_setting() {
         plugin.problems
     );
 }
+
+#[test]
+fn in_scope_is_a_boolean_condition_for_menus_and_dialog_rows() {
+    let manifest = r#"{
+        "id":"acme.paths", "name":"Paths", "version":"1.0.0", "winc":">=0.2.0",
+        "contributes":{
+            "settings":[{"key":"note","title":"Note","type":"string","default":""}],
+            "menus":[{"command":"selectAll","where":["editor"],"when":{"inScope":VALUE}}],
+            "dialogs":[{"id":"settings","title":"Settings","fields":[
+                {"key":"note","when":{"inScope":VALUE}}
+            ]}]
+        }
+    }"#;
+    let read = |value| Plugin::parse(&manifest.replace("VALUE", value), "0.4.0").unwrap();
+    let inside = read("true");
+    let outside = read("false");
+    for (plugin, expected) in [(&inside, true), (&outside, false)] {
+        assert!(plugin.problems.is_empty(), "{:?}", plugin.problems);
+        assert_eq!(plugin.menus[0].when.in_scope, Some(expected));
+        assert_eq!(plugin.dialogs[0].fields[0].when().in_scope, Some(expected));
+    }
+    let inside = &inside.menus[0].when;
+    let outside = &outside.menus[0].when;
+    assert!(inside.excludes(outside) && outside.excludes(inside));
+    assert!(!inside.excludes(&When::default()));
+    for value in [r#""true""#, "[true]", "1", "null"] {
+        let plugin = read(value);
+        assert!(
+            plugin.menus.is_empty() && plugin.dialogs.is_empty(),
+            "{value}"
+        );
+        assert_eq!(plugin.problems.len(), 2, "{:?}", plugin.problems);
+        assert!(
+            plugin
+                .problems
+                .iter()
+                .all(|problem| problem.contains("inScope"))
+        );
+    }
+}

@@ -21,6 +21,25 @@ fn process(app: &mut App) -> &mut Process {
         .unwrap()
 }
 
+#[test]
+fn draining_a_process_discards_its_scope_and_ignores_late_updates() {
+    let mut app = running();
+    let root = std::env::temp_dir();
+    let exclude = root.join("excluded");
+    let paths = |path: &Path| Json::Array(vec![Json::String(path.to_string_lossy().into_owned())]);
+    let message = messages::notification(
+        "winc/setScope",
+        Json::object([("roots", paths(&root)), ("exclude", paths(&exclude))]),
+    );
+    app.code_message(ID, &message);
+    assert!(process(&mut app).scope_roots.contains(&root));
+    assert!(process(&mut app).scope_exclude.contains(&exclude));
+    process(&mut app).drain_after_exit();
+    app.code_message(ID, &message);
+    assert!(process(&mut app).scope_roots.is_empty());
+    assert!(process(&mut app).scope_exclude.is_empty());
+}
+
 fn file_page(app: &mut App, plugin: &str, name: &str) -> DocumentId {
     app.code_fake_file_page(plugin, "list", &["*.py"]);
     let path = std::env::temp_dir().join(name);

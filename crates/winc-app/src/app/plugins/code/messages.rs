@@ -2,6 +2,8 @@
 
 mod overflow;
 
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use winc_config::Json;
@@ -69,6 +71,8 @@ pub(super) const MAX_TITLE: usize = 80;
 const MAX_COLORS: usize = 100_000;
 /// `winc/setColors` 中最多的种类数。
 const MAX_COLOR_KINDS: usize = 64;
+/// `winc/setScope` 每个路径数组的条数上限。
+const MAX_SCOPE_PATHS: usize = 256;
 
 /// 页面节点的类型，与 [`Reader`] 接受的类型一致，在 `winc/initialize` 中告知插件。
 pub(super) const NODE_TYPES: &[&str] = &[
@@ -127,6 +131,7 @@ const NOTIFICATIONS: &[(&str, Handler)] = &[
     ("winc/setColors", set_colors),
     ("winc/setBadge", badges::set_badge),
     ("winc/setPageVisible", set_page_visible),
+    ("winc/setScope", set_scope),
     ("winc/redrawCanvas", super::views::canvas_redraw),
     ("winc/watchSelection", selection::watch_selection),
     ("winc/postMessage", mailbox::post_message),
@@ -310,6 +315,10 @@ pub(super) enum Inbound {
     SetPageVisible {
         page: String,
         visible: bool,
+    },
+    SetScope {
+        roots: HashSet<PathBuf>,
+        exclude: HashSet<PathBuf>,
     },
     /// 取消本进程发起的异步请求。
     Cancel(Json),
@@ -773,6 +782,100 @@ fn set_page_visible(params: &Json) -> Result<Inbound, Reason> {
         page: page.into(),
         visible,
     })
+}
+
+fn set_scope(params: &Json) -> Result<Inbound, Reason> {
+    let paths = |field, required| {
+        let bad = || Reason::BadParams {
+            method: "winc/setScope",
+            field,
+        };
+        let Some(value) = params.get(field) else {
+            return if required {
+                Err(bad())
+            } else {
+                Ok(HashSet::new())
+            };
+        };
+        let items = value
+            .as_array()
+            .filter(|items| items.len() <= MAX_SCOPE_PATHS)
+            .ok_or_else(bad)?;
+        items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .filter(|path| super::place::valid_local_path(path))
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+                    .ok_or_else(bad)
+            })
+            .collect()
+    };
+    Ok(Inbound::SetScope {
+        roots: paths("roots", true)?,
+        exclude: paths("exclude", false)?,
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn set_scope_requires_bounded_absolute_path_arrays() {
+    let path = std::env::temp_dir();
+    let text = Json::String(path.to_string_lossy().into_owned());
+    let valid = Json::object([("roots", Json::Array(vec![text.clone(), text.clone()]))]);
+    assert_eq!(
+        set_scope(&valid),
+        Ok(Inbound::SetScope {
+            roots: HashSet::from([path]),
+            exclude: HashSet::new(),
+        })
+    );
+    for (params, field) in [
+        (Json::parse(r#"{}"#).unwrap(), "roots"),
+        (Json::parse(r#"{"roots":[""]}"#).unwrap(), "roots"),
+        (
+            Json::parse(r#"{"roots":["relative/path"]}"#).unwrap(),
+            "roots",
+        ),
+        (
+            Json::parse(r#"{"roots":[],"exclude":["bad\u0000path"]}"#).unwrap(),
+            "exclude",
+        ),
+        (
+            Json::parse(r#"{"roots":[],"exclude":"not an array"}"#).unwrap(),
+            "exclude",
+        ),
+        (
+            Json::object([(
+                "roots",
+                Json::Array(vec![text.clone(); MAX_SCOPE_PATHS + 1]),
+            )]),
+            "roots",
+        ),
+        (
+            Json::object([
+                ("roots", Json::Array(vec![])),
+                ("exclude", Json::Array(vec![text; MAX_SCOPE_PATHS + 1])),
+            ]),
+            "exclude",
+        ),
+    ] {
+        assert_eq!(
+            set_scope(&params),
+            Err(Reason::BadParams {
+                method: "winc/setScope",
+                field
+            })
+        );
+    }
+    let capability = capabilities().get("notifications").unwrap().clone();
+    assert!(
+        capability
+            .as_array()
+            .unwrap()
+            .contains(&Json::String("winc/setScope".into()))
+    );
 }
 
 /// 读取 `winc/notify` 的参数。

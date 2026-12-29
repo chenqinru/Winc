@@ -51,7 +51,7 @@ pub(in crate::app::plugins) mod user_files;
 pub(crate) mod views;
 mod workspace;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use winc_config::Json;
@@ -227,6 +227,9 @@ struct Process {
     status: Vec<status::StatusEntry>,
     /// 侧栏页面图标上的提示点，键为页面标识。
     badges: BTreeMap<String, badges::Badge>,
+    /// 本次运行报告的路径范围，仅用于匹配界面条件。
+    scope_roots: HashSet<PathBuf>,
+    scope_exclude: HashSet<PathBuf>,
     /// 开启了 `winc/selectionChanged` 时的发送记录。
     selection: Option<selection::Watch>,
     /// 开启了 `winc/projectsChanged` 时的发送记录。
@@ -305,6 +308,8 @@ impl Process {
             transfers: host::Transfers::default(),
             status: Vec::new(),
             badges: BTreeMap::new(),
+            scope_roots: HashSet::new(),
+            scope_exclude: HashSet::new(),
             selection: None,
             projects: None,
             watching: None,
@@ -344,6 +349,14 @@ impl Process {
         self.opening.clear();
         self.writing.clear();
         self.diffs.cancel();
+        self.clear_scope();
+    }
+
+    fn clear_scope(&mut self) -> bool {
+        let had_scope = !self.scope_roots.is_empty() || !self.scope_exclude.is_empty();
+        self.scope_roots.clear();
+        self.scope_exclude.clear();
+        had_scope
     }
 
     fn observe_exit(&mut self) {
@@ -380,6 +393,7 @@ impl Process {
             && !self.reply_wait
             && self.status.is_empty()
             && self.badges.is_empty()
+            && self.scope_roots.is_empty()
             && self.problems.is_empty()
             && self.secrets == 0
             && self.selection.is_none()
@@ -634,6 +648,34 @@ pub(crate) struct CodeProcesses {
     sending: bool,
     /// 最近一次发出 `winc/keymapChanged` 时 Vim 模式是否开启，及其前导键与映射。
     vim_keys: Option<(bool, Option<String>, Vec<winc_config::VimMapping>)>,
+}
+
+impl CodeProcesses {
+    /// 从目标本身往上找，距离最近的根或排除路径决定结果。同一路径声明为根时，以根为准。
+    pub(super) fn in_scope(&self, plugin: &str, path: &Path) -> bool {
+        let Some(process) = self.running.get(plugin).filter(|p| p.running()) else {
+            return false;
+        };
+        path.ancestors()
+            .find_map(|ancestor| {
+                if process.scope_roots.contains(ancestor) {
+                    Some(true)
+                } else {
+                    process.scope_exclude.contains(ancestor).then_some(false)
+                }
+            })
+            .unwrap_or(false)
+    }
+}
+
+impl App {
+    fn code_scope_changed(&mut self) {
+        if let Some(plugins) = &mut self.plugins {
+            plugins.interface.invalidate_buttons();
+        }
+        self.update_plugin_dialog_rows();
+        self.request_redraw();
+    }
 }
 
 impl CodeProcesses {
