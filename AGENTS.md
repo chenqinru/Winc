@@ -45,6 +45,7 @@ git diff origin/dev -- Cargo.toml Cargo.lock
 
 ## 6. 本地开发与预览实例约定
 
+- **使用标准 `target/` 预览包与真实用户配置**：本地预览一律直接构建并启动标准的 `target/<target>/release/bundle/macos/winc.app`（沿用正常 `HOME` 和用户本机 `~/Library/Application Support/Winc/` 中的主题、插件与设置）；**禁止**在 `/tmp` 下另造改名应用包（如 `Winc ... Preview.app`）或用隔离的空 `HOME` 启动常规预览（除非明确在做隔离安装/更新 PoC 实验），避免打开后配置全空。
 - **单实例预览，禁止多开**：本地开发或验收启动 Winc 预览包（`target/` 下的构建产物）时，**始终只保留 1 个预览实例**，不要反复通过 `--new-instance` 启动多个 App 窗口。
 - **已有预览实例时改完自动刷新**：代码改动并通过校验后，若检测到当前已运行来自本仓库 `target/` 的预览实例，默认原地覆盖更新并重启这唯一一个预览实例（沿用其当前打开的工作区，注意**不要**关闭用户日常运行的 `/Applications/Winc.app`）；若当前未运行任何 `target/` 预览实例，则不主动拉起新窗口，除非用户要求预览。
 - **仅改插件时的轻量更新与补签**：如果只改动了 `extensions/winc-svn/` 且宿主无变化，优先只重新构建并覆盖当前预览包内的 `winc.svn` 目录（macOS 上覆盖后须补执行 `codesign --force --deep --sign - <预览 winc.app>` 保持应用包密封资源签名有效，避免外置宗卷 TCC 权限无法记住），再重启该预览实例；临时预览工作区尽量复用同一目录，结束后及时清理。
