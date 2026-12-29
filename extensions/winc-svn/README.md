@@ -110,6 +110,13 @@ Release 同时发布对应版本的 SSH 远端服务程序。启用更新的应�
 | P8 通用确认框 | `winc/showConfirm` 复用宿主提示框，支持多行 `detail`、自定义 `confirm` 按钮和 `destructive` 样式。回复为 `{confirmed: boolean}`。与现有插件询问共用交互授权和占用检查，取消请求或插件结束时关闭对应确认框。SVN 通过 `capabilities.requests` 检测支持，旧宿主回退到 `winc/showPick`。 |
 | P9 独立更新发布 | `crates/winc-version` 和 `release/common/version.mjs` 支持 `WINC_BUILD_VERSION`。插件宿主版本范围兼容四段数字。通用更新器跟随 HTTP 跳转并可配置手动下载页。独立工作流和 `scripts/release-updates.mjs` 负责 fork 版本映射与 appcast 签名，复用原生 Sparkle、Windows 安装器和 Linux AppImage 更新机制。 |
 
+### 非 SVN 宿主微调（上游解决后可移除）
+
+| 微调 | 提交 | 文件 | 移除条件 |
+| --- | --- | --- | --- |
+| 去掉多仓库 Git 当前活动仓库的淡蓝底色 | `7a61d51d7` | `crates/winc-app/src/view/git/commit/others.rs` 将 `current_fill` 改为 `alpha(0.0)` | 上游取消该底色或提供配置开关后，还原为上游实现。 |
+| Java 本地词法高亮补齐 `@` 注解（`Decorator`）与全大写常量（`Constant`） | `1fe457c1a` | `crates/winc-syntax/src/limn_tokens.rs`、`crates/winc-syntax/src/tests/repairs.rs` 和 `crates/winc-syntax/languages/tests/java/` | 上游 `winc-syntax` 或 `limn-hl` 原生支持 Java 注解与常量的词法高亮后，移除本地补丁。 |
+
 上线前建议在各系统打开含两个 SVN 工作副本和一个 Git 仓库的工作区，检查内置启动、侧栏显隐、外部更新、中文路径、提交、AI 生成提交说明和历史日志。对 HTTPS SVN 测试证书确认和 SVN 自身缓存，对文本冲突检查「完成合并」保存结果并清除 SVN 冲突状态。目录结构冲突可保留当前结构或标记已解决；常见的更新冲突支持采用传入的删除或编辑，其他结构变动由用户先调整实际文件再标记已解决。
 
 同步记录
