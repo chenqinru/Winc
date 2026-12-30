@@ -126,6 +126,90 @@ impl<W> Worker<W> {
             }
         }
     }
+
+    pub fn run_pair_readonly(
+        &mut self,
+        cwd: &Path,
+        left: Vec<String>,
+        right: Vec<String>,
+    ) -> [Result<Output, String>; 2] {
+        self.run_batch_readonly(&[(cwd, left), (cwd, right)])
+            .try_into()
+            .expect("one SVN result per command")
+    }
+
+    pub fn run_batch_readonly(
+        &mut self,
+        tasks: &[(&Path, Vec<String>)],
+    ) -> Vec<Result<Output, String>> {
+        let cwd = match tasks {
+            [] => return Vec::new(),
+            [(cwd, command)] => return vec![self.run(Some(cwd), command)],
+            [(cwd, _), ..] => *cwd,
+        };
+        let cancelled = || {
+            tasks
+                .iter()
+                .map(|_| Err("SVN operation cancelled".into()))
+                .collect()
+        };
+        if self.cancelled() {
+            return cancelled();
+        }
+        let _ = self.events.send(Event::Progress(cwd.to_path_buf()));
+        let run = |cwd: &Path, command: &[String]| {
+            let mut runner = self.runner.background(Arc::clone(&self.cancel));
+            let result = self.auth.clone().run(
+                &mut runner,
+                Some(cwd),
+                command,
+                (self.chinese, auth::PromptMode::Silent),
+                |_, _| {
+                    Err(CallError {
+                        code: Some(-32004),
+                        message: protocol::NO_INTERACTION.into(),
+                    })
+                },
+                |_| {},
+            );
+            (result, runner.records)
+        };
+        let batch = thread::scope(|scope| {
+            let jobs: Vec<_> = tasks
+                .iter()
+                .map(|(cwd, command)| scope.spawn(|| run(cwd, command)))
+                .collect();
+            jobs.into_iter()
+                .map(|job| job.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        if self.cancelled() {
+            return cancelled();
+        }
+        if batch
+            .iter()
+            .any(|(result, _)| matches!(result, Err(auth::AuthError::Required)))
+        {
+            // Retry in order so later commands can reuse newly entered credentials or trust.
+            return tasks
+                .iter()
+                .map(|(cwd, command)| self.run(Some(cwd), command))
+                .collect();
+        }
+        batch
+            .into_iter()
+            .map(|(result, records)| {
+                for record in records {
+                    self.runner.record(record);
+                }
+                result.map_err(|error| match error {
+                    auth::AuthError::Failed(error) => error,
+                    auth::AuthError::Declined => "SVN authentication cancelled".into(),
+                    auth::AuthError::Required => unreachable!("interactive retry handled above"),
+                })
+            })
+            .collect()
+    }
 }
 
 impl<W: Write + 'static> Workspace<W> {

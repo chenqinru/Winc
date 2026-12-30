@@ -175,7 +175,7 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn review_file_action(&mut self, item: &str, action: &str) -> Result<(), String> {
-        let local_action = matches!(action, "log-local" | "log-restore");
+        let local_action = matches!(action, "log-open-local" | "log-local" | "log-restore");
         let Some((entry, file, (old, new), local)) =
             self.review_repositories().iter().find_map(|group| {
                 let change = group
@@ -202,29 +202,14 @@ impl<W: Write + 'static> Workspace<W> {
             return Ok(());
         };
         if local_action {
-            return self.review_local_action(action, &entry, &file, new, local);
+            return self.review_local_action(item, action, &entry, &file, new, local);
         }
-        self.schedule_revision_diff(item, move |worker| {
-            let left = review_revision_text(worker, &entry, &file.path, old)?;
-            let right = review_revision_text(worker, &entry, &file.path, new)?;
-            Ok(revision_diff_params(&file.path, old, new, left, right))
+        let files = [old, new].map(|revision| {
+            (revision != 0).then(|| RevisionFile::for_entry(&entry, &file.path, revision))
+        });
+        self.schedule_revision_diff(item, entry.root, files, true, move |left, right| {
+            revision_diff_params(&file.path, old, new, left, right)
         })
-    }
-}
-
-fn review_revision_text<W>(
-    worker: &mut jobs::Worker<W>,
-    entry: &Entry,
-    path: &str,
-    revision: u64,
-) -> Result<String, String> {
-    if revision == 0 {
-        return Ok(String::new());
-    }
-    match read_revision_text(worker, entry, path, revision) {
-        // For a non-contiguous selection, a path may be added or deleted in an intervening revision.
-        Err(error) if missing_revision_path(&error) => Ok(String::new()),
-        result => result,
     }
 }
 
@@ -242,7 +227,7 @@ fn namespace_directories(items: &mut [Value], prefix: &str) {
     }
 }
 
-fn missing_revision_path(error: &str) -> bool {
+pub(super) fn missing_revision_path(error: &str) -> bool {
     error.lines().any(|line| {
         let line = line
             .strip_prefix("svn: warning: ")

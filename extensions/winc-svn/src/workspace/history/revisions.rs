@@ -26,10 +26,25 @@ impl Revision {
     }
 }
 
-#[derive(Clone)]
 struct Snapshot {
+    uuid: String,
     url: String,
     number: u64,
+}
+
+impl Snapshot {
+    fn file(&self, path: &str) -> RevisionFile {
+        let url = if path.is_empty() {
+            self.url.clone()
+        } else {
+            svn::url_path(&self.url, &format!("/{path}"))
+        };
+        RevisionFile {
+            uuid: self.uuid.clone(),
+            url,
+            revision: self.number,
+        }
+    }
 }
 
 pub(super) struct Comparison {
@@ -73,6 +88,7 @@ impl<W: Write + 'static> Workspace<W> {
             menu.push(json!({"id":"log-compare","title":title}));
         }
         menu.push(json!({"id":"log-patch","title":self.tr("View commit patch","查看提交补丁")}));
+        menu.push(json!({"id":"log-reverse-merge","title":ui::localized_text(self.chinese, "reverseMergeRevision")}));
         menu
     }
 
@@ -92,6 +108,7 @@ impl<W: Write + 'static> Workspace<W> {
                 Ok(())
             }
             "log-patch" => self.open_revision_patch(index),
+            "log-reverse-merge" => self.reverse_merge_revision(index),
             "log-compare" => {
                 let Some(base) = self
                     .history
@@ -119,6 +136,82 @@ impl<W: Write + 'static> Workspace<W> {
             }
             _ => Ok(()),
         }
+    }
+
+    fn reverse_merge_revision(&mut self, index: usize) -> Result<(), String> {
+        let text = |key| ui::localized_text(self.chinese, key);
+        let entry = &self.history.entries[index];
+        let revision = entry.commit.revision;
+        if revision == 0 {
+            return Err(text("reverseMergeInvalidRevision").into());
+        }
+        let (info, target) = if entry.info.file {
+            if !entry.scope.is_file() {
+                return Err(self.missing_working_history_file().into());
+            }
+            (&entry.info, entry.scope.clone())
+        } else {
+            (
+                self.history_worktree_info(entry).unwrap_or(&entry.info),
+                entry.root.clone(),
+            )
+        };
+        let root = entry.root.clone();
+        let source = format!("{}@HEAD", info.url);
+        let summary = entry.commit.message.lines().next().unwrap_or_default();
+        let detail = format!(
+            "{}\nr{revision} · {summary}\n\n{}",
+            target.display(),
+            text("confirmReverseMergeImpact")
+        );
+        if !self.confirmed(
+            text("confirmReverseMergeRevision"),
+            &detail,
+            text("confirmReverseMerge"),
+            true,
+        )? {
+            return Ok(());
+        }
+
+        let command = args(
+            &[
+                "merge",
+                "--accept",
+                "postpone",
+                "-c",
+                &format!("-{revision}"),
+            ],
+            [source, svn::target(&target)],
+        );
+        let working_copy = root.clone();
+        self.start_job(
+            ui::localized_text(self.chinese, "reverseMergingRevision"),
+            move |worker| {
+                let result = worker.run(Some(&working_copy), &command);
+                (result, worker.cancelled())
+            },
+            move |app, (result, cancelled)| {
+                app.refresh(true);
+                if cancelled {
+                    return Ok(());
+                }
+                result?;
+                let conflicted = app.repositories.get(&root).is_some_and(|repo| {
+                    repo.changes.values().any(|change| {
+                        change.conflict()
+                            && change.path.starts_with(&target)
+                            && app.owner(&change.path) == Some(root.as_path())
+                    })
+                });
+                let key = if conflicted {
+                    "reverseMergeConflicts"
+                } else {
+                    "reverseMergeDone"
+                };
+                app.notice(ui::localized_text(app.chinese, key), false);
+                Ok(())
+            },
+        )
     }
 
     pub(super) fn open_revision_patch(&mut self, index: usize) -> Result<(), String> {
@@ -249,37 +342,23 @@ impl<W: Write + 'static> Workspace<W> {
         let Some(Extra::Compare(compared)) = &self.history.extra else {
             return Ok(());
         };
-        let Some(change) = compared.changes.get(at).filter(|file| file.file()).cloned() else {
+        let Some(change) = compared.changes.get(at).filter(|file| file.file()) else {
             return Ok(());
         };
-        let (base, target, root) = (
-            compared.base.clone(),
-            compared.target.clone(),
-            compared.root.clone(),
-        );
-        self.schedule_revision_diff(item, move |worker| {
-            let left = if change.action == 'A' {
-                String::new()
-            } else {
-                cat(worker, &root, &base, &change.path)?
-            };
-            let right = if change.action == 'D' {
-                String::new()
-            } else {
-                cat(worker, &root, &target, &change.path)?
-            };
-            let file = if change.path.is_empty() {
-                svn::decode_url(base.url.rsplit('/').next().unwrap_or(&base.url))
-            } else {
-                change.path
-            };
-            Ok(revision_diff_params(
-                &file,
-                base.number,
-                target.number,
-                left,
-                right,
-            ))
+        let (base, target) = (&compared.base, &compared.target);
+        let files = [
+            (change.action != 'A').then(|| base.file(&change.path)),
+            (change.action != 'D').then(|| target.file(&change.path)),
+        ];
+        let file = if change.path.is_empty() {
+            svn::decode_url(base.url.rsplit('/').next().unwrap_or(&base.url))
+        } else {
+            change.path.clone()
+        };
+        let (old, new) = (base.number, target.number);
+        let root = compared.root.clone();
+        self.schedule_revision_diff(item, root, files, false, move |left, right| {
+            revision_diff_params(&file, old, new, left, right)
         })
     }
 }
@@ -299,6 +378,7 @@ fn historical_url<W>(
     let output = worker.run(Some(&revision.root), &spec)?;
     let at = xml::info(output.text()?)?;
     Ok(Snapshot {
+        uuid: at.uuid,
         url: at.url,
         number: revision.number,
     })
@@ -343,25 +423,6 @@ fn compare<W>(
         target: new,
         changes,
     })
-}
-
-fn cat<W>(
-    worker: &mut jobs::Worker<W>,
-    root: &Path,
-    snapshot: &Snapshot,
-    path: &str,
-) -> Result<String, String> {
-    let url = if path.is_empty() {
-        snapshot.url.clone()
-    } else {
-        svn::url_path(&snapshot.url, &format!("/{path}"))
-    };
-    let rev = snapshot.number.to_string();
-    let output = worker.run(
-        Some(root),
-        &args(&["cat", "-r", &rev], [format!("{url}@{rev}")]),
-    )?;
-    output.text().map(str::to_owned)
 }
 
 pub(super) fn working_copy_prefix(info: &xml::Info) -> Option<String> {

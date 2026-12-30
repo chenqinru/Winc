@@ -40,12 +40,41 @@
         "default": true
       },
       {
+        "key": "logPlacement",
+        "type": "choice",
+        "title": "%logPlacement%",
+        "description": "%logPlacementDescription%",
+        "options": ["panel", "editor"],
+        "optionLabels": ["%logPlacementPanel%", "%logPlacementEditor%"],
+        "default": "panel"
+      },
+      {
+        "key": "logPageSize",
+        "type": "number",
+        "title": "%logPageSize%",
+        "description": "%logPageSizeDescription%",
+        "min": 10,
+        "max": 200,
+        "integer": true,
+        "default": 40
+      },
+      {
         "key": "svnPath",
         "type": "string",
         "title": "%svnPath%",
         "description": "%svnPathDescription%",
         "placeholder": "%svnPathPlaceholder%",
         "default": ""
+      },
+      {
+        "key": "repositoryScanDepth",
+        "type": "number",
+        "title": "%repositoryScanDepth%",
+        "description": "%repositoryScanDepthDescription%",
+        "min": 1,
+        "max": 8,
+        "integer": true,
+        "default": 3
       },
       {
         "key": "ignoredRepositories",
@@ -78,7 +107,7 @@
       },
       {
         "id": "history-tab",
-        "title": "%historyTab%",
+        "title": "%history%",
         "icon": "winc:history"
       }
     ],

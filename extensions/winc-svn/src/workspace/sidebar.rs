@@ -11,6 +11,7 @@ use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     io::ErrorKind,
+    ops::Bound::{Excluded, Unbounded},
 };
 
 pub(super) const DEFAULT_WIDTH: u32 = 280;
@@ -45,10 +46,6 @@ fn changelist_actions_precede_revert_on_eligible_groups() {
             item("revert-group", "Revert all changes in this group"),
         ]
     );
-    assert_eq!(
-        Group::Missing.menu(&app),
-        [item("revert-group", "Revert all changes in this group")]
-    );
     app.chinese = true;
     assert_eq!(
         Group::Changelist("review".into()).menu(&app),
@@ -66,12 +63,90 @@ fn changelist_actions_precede_revert_on_eligible_groups() {
     );
 }
 
+#[cfg(test)]
+#[test]
+fn removal_selection_follows_owned_descendants_and_clears_all_removal_ancestors() {
+    let (_, input) = std::sync::mpsc::channel();
+    let mut app = Workspace::new(Client::new(Vec::new(), input));
+    let root = PathBuf::from("copy");
+    let tree = root.join("tree");
+    let keep = tree.join("sub/deep/keep.txt");
+    let sibling = tree.join("sibling.txt");
+    let selected = BTreeSet::from([
+        tree.clone(),
+        tree.join("sub"),
+        tree.join("sub/deep"),
+        keep.clone(),
+        sibling.clone(),
+    ]);
+
+    app.repositories
+        .insert(tree.join("other-copy"), Repository::default());
+    app.externals.insert(tree.join("external"));
+    for status in ["missing", "deleted"] {
+        app.selected.clear();
+        let changes = [
+            ("tree", status, None, false),
+            ("tree/sub", "deleted", None, false),
+            ("tree/sub/deep", "missing", None, false),
+            ("tree/sub/deep/keep.txt", status, Some("review"), false),
+            ("tree/sibling.txt", status, None, false),
+            ("tree/local.txt", "unversioned", None, false),
+            ("tree/edited.txt", "modified", None, false),
+            ("tree/conflict.txt", status, None, true),
+            ("tree/other-copy/file.txt", status, None, false),
+            ("tree/external/file.txt", status, None, false),
+            ("tree-extra.txt", status, None, false),
+        ]
+        .into_iter()
+        .map(|(name, item, changelist, tree_conflict)| {
+            let path = root.join(name);
+            (
+                path.clone(),
+                Change {
+                    path,
+                    item: item.into(),
+                    props: "none".into(),
+                    changelist: changelist.map(str::to_owned),
+                    tree_conflict,
+                    copied: false,
+                },
+            )
+        })
+        .collect();
+        app.repositories.insert(
+            root.clone(),
+            Repository {
+                changes,
+                ..Repository::default()
+            },
+        );
+
+        let parent = Row::File(tree.clone());
+        app.set_checked(&parent, true);
+        assert_eq!(app.selected, selected);
+        app.set_checked(&Row::File(keep.clone()), false);
+        assert_eq!(app.selected, BTreeSet::from([sibling.clone()]));
+
+        app.set_checked(&parent, true);
+        app.set_checked(
+            &Row::Directory {
+                root: root.clone(),
+                group: Group::Changelist("review".into()),
+                path: tree.join("sub/deep"),
+            },
+            false,
+        );
+        assert_eq!(app.selected, BTreeSet::from([sibling.clone()]));
+    }
+    app.shutdown();
+}
+
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Group {
     Conflict,
     Modified,
     Changelist(String),
-    Missing,
     Unversioned,
     Incoming,
 }
@@ -82,8 +157,6 @@ impl Group {
             Self::Conflict
         } else if change.item == "unversioned" {
             Self::Unversioned
-        } else if change.item == "missing" {
-            Self::Missing
         } else if let Some(list) = &change.changelist {
             Self::Changelist(list.clone())
         } else {
@@ -96,7 +169,6 @@ impl Group {
             Self::Conflict => workspace.tr("Conflicts", "冲突"),
             Self::Modified => workspace.tr("Changes", "已修改"),
             Self::Changelist(name) => name,
-            Self::Missing => ui::localized_text(workspace.chinese, "missingGroup"),
             Self::Unversioned => workspace.tr("Unversioned", "未受控"),
             Self::Incoming => workspace.tr("Incoming", "远端待更新"),
         }
@@ -105,7 +177,7 @@ impl Group {
     fn directory_checkable(&self) -> bool {
         matches!(
             self,
-            Self::Modified | Self::Changelist(_) | Self::Missing | Self::Unversioned
+            Self::Modified | Self::Changelist(_) | Self::Unversioned
         )
     }
 
@@ -126,7 +198,6 @@ impl Group {
                 move_all(),
                 revert(),
             ],
-            Self::Missing => vec![revert()],
             Self::Unversioned => vec![item(
                 "add-group",
                 workspace.tr("Add all to SVN", "全部加入版本控制"),
@@ -140,6 +211,18 @@ pub(super) fn row_id(kind: &str, key: impl Hash) -> String {
     let mut hash = DefaultHasher::new();
     key.hash(&mut hash);
     format!("{kind}-{:016x}", hash.finish())
+}
+
+fn remove_unversioned_target(target: &Path, kind: fs::FileType) -> std::io::Result<()> {
+    #[cfg(windows)]
+    if std::os::windows::fs::FileTypeExt::is_symlink_dir(&kind) {
+        return fs::remove_dir(target);
+    }
+    if kind.is_dir() {
+        fs::remove_dir_all(target)
+    } else {
+        fs::remove_file(target)
+    }
 }
 
 fn apply_folds(
@@ -603,11 +686,11 @@ impl<W: Write + 'static> Workspace<W> {
                         revert(),
                     ]
                 } else {
-                    let mut menu = vec![
-                        item("diff", self.tr("Compare with BASE", "与 BASE 对比")),
-                        open,
-                        history(),
-                    ];
+                    let mut menu = vec![item("diff", self.tr("Compare with BASE", "与 BASE 对比"))];
+                    if !matches!(change.item.as_str(), "missing" | "deleted") {
+                        menu.push(open);
+                    }
+                    menu.push(history());
                     if matches!(group, Group::Modified | Group::Changelist(_)) {
                         menu.push(item(
                             "changelist",
@@ -852,13 +935,44 @@ impl<W: Write + 'static> Workspace<W> {
                 .map(|change| change.path.clone())
                 .collect(),
         };
+        let is_removal = |change: &Change| matches!(change.item.as_str(), "missing" | "deleted");
+        let mut descendants = BTreeSet::new();
         for path in paths {
+            let Some(root) = self.owner(&path) else {
+                continue;
+            };
+            let changes = &self.repositories[root].changes;
             if checked {
+                // SVN commits directory removals recursively. Check the affected
+                // descendants in every group belonging to this working copy.
+                if !descendants.contains(&path) && changes.get(&path).is_some_and(is_removal) {
+                    descendants.extend(
+                        changes
+                            .range::<Path, _>((Excluded(path.as_path()), Unbounded))
+                            .take_while(|(other, _)| other.starts_with(&path))
+                            .filter(|(_, other)| {
+                                is_removal(other)
+                                    && other.selectable()
+                                    && self.owner(&other.path) == Some(root)
+                            })
+                            .map(|(other, _)| other.clone()),
+                    );
+                }
                 self.selected.insert(path);
             } else {
                 self.selected.remove(&path);
+                for ancestor in path
+                    .ancestors()
+                    .skip(1)
+                    .take_while(|&ancestor| ancestor != root)
+                {
+                    if changes.get(ancestor).is_some_and(is_removal) {
+                        self.selected.remove(ancestor);
+                    }
+                }
             }
         }
+        self.selected.extend(descendants);
     }
 
     pub(super) fn change(&mut self, params: &Value) {
@@ -1182,7 +1296,7 @@ impl<W: Write + 'static> Workspace<W> {
         Ok(())
     }
 
-    fn open_file(&mut self, path: &Path) {
+    pub(super) fn open_file(&mut self, path: &Path) {
         self.client.notify("winc/openFile", json!({"path":path}));
     }
 
@@ -1259,6 +1373,7 @@ impl<W: Write + 'static> Workspace<W> {
             }
             if history
                 && ((params["id"] == "log-entries" && action == "log-entries")
+                    || action == "log-clear-search"
                     || history::is_revision_diff_action(params, action))
             {
                 return self.history_action(params, action);
@@ -1469,10 +1584,7 @@ impl<W: Write + 'static> Workspace<W> {
                 args(&["add", "--parents"], paths.into_iter().map(svn::target)),
             )
         } else if action == "revert-group"
-            && matches!(
-                group,
-                Group::Modified | Group::Changelist(_) | Group::Missing
-            )
+            && matches!(group, Group::Modified | Group::Changelist(_))
         {
             let text = |key| ui::localized_text(self.chinese, key);
             let detail = format!(
@@ -1764,7 +1876,15 @@ impl<W: Write + 'static> Workspace<W> {
         {
             return Ok(());
         }
-        let Some((target, kind)) = self.unversioned_deletion_target(root, path)? else {
+        self.require_idle()?;
+        let known: BTreeSet<_> = self
+            .repositories
+            .keys()
+            .chain(&self.externals)
+            .cloned()
+            .collect();
+        let Some((target, kind)) = Self::unversioned_deletion_target(root, path, &known)? else {
+            self.refresh(false);
             return Ok(());
         };
         let text = |key| ui::localized_text(self.chinese, key);
@@ -1783,68 +1903,66 @@ impl<W: Write + 'static> Workspace<W> {
             return Ok(());
         }
 
-        // Query the containing directory. Targeting a directory symlink directly
-        // makes SVN inspect its destination instead of reporting the link.
-        let output = self.runner.run(
-            Some(root),
-            &args(
-                &[
-                    "status",
-                    "--xml",
-                    "--depth",
-                    "immediates",
-                    "--ignore-externals",
-                ],
-                [svn::target(target.parent().unwrap_or(root))],
-            ),
-            &Auth::default(),
-        );
-        let Some((current_target, current_kind)) = self.unversioned_deletion_target(root, path)?
-        else {
-            return Ok(());
-        };
-        if current_target != target
-            || current_kind != kind
-            || !xml::status(output.text()?)?.into_iter().any(|change| {
-                change.item == "unversioned"
-                    && !change.conflict()
-                    && root.join(change.path) == target
-            })
-        {
-            self.refresh(false);
-            return Ok(());
-        }
-
-        let result = if kind.is_dir() {
-            fs::remove_dir_all(&target)
-        } else {
-            fs::remove_file(&target)
-        };
-        let result = match result {
-            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
-            _ => {
-                self.selected.remove(path);
-                Ok(())
-            }
-        };
-        self.refresh(false);
-        result
+        let root = root.to_path_buf();
+        let path = path.to_path_buf();
+        let selected = path.clone();
+        self.start_job(
+            self.tr("Deleting unversioned item", "正在删除未受控项"),
+            move |worker| {
+                // SVN follows a directory symlink passed as a target. Query its parent.
+                let command = args(
+                    &[
+                        "status",
+                        "--xml",
+                        "--depth",
+                        "immediates",
+                        "--ignore-externals",
+                    ],
+                    [svn::target(target.parent().unwrap_or(&root))],
+                );
+                let output = worker.run(Some(&root), &command);
+                if worker.cancelled() {
+                    return Ok(false);
+                }
+                let still_unversioned = xml::status(output?.text()?)?.into_iter().any(|change| {
+                    change.item == "unversioned"
+                        && !change.conflict()
+                        && root.join(change.path) == target
+                });
+                if !still_unversioned {
+                    return Ok(false);
+                }
+                let Some((current_target, current_kind)) =
+                    Self::unversioned_deletion_target(&root, &path, &known)?
+                else {
+                    return Ok(false);
+                };
+                if current_target != target || current_kind != kind || worker.cancelled() {
+                    return Ok(false);
+                }
+                match remove_unversioned_target(&target, kind) {
+                    Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
+                    _ => Ok(true),
+                }
+            },
+            move |app, result| {
+                if matches!(result, Ok(true)) {
+                    app.selected.remove(&selected);
+                }
+                app.refresh(false);
+                result.map(|_| ())
+            },
+        )
     }
 
     fn unversioned_deletion_target(
-        &mut self,
         root: &Path,
         path: &Path,
+        known: &BTreeSet<PathBuf>,
     ) -> Result<Option<(PathBuf, fs::FileType)>, String> {
-        if path == root || self.owner(path) != Some(root) {
-            return Ok(None);
-        }
         let kind = match path.symlink_metadata() {
             Ok(metadata) => metadata.file_type(),
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                self.refresh(false);
-                return Ok(None);
-            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.to_string()),
         };
         let target = if kind.is_symlink() {
@@ -1854,8 +1972,13 @@ impl<W: Write + 'static> Workspace<W> {
         };
         if target == root
             || !target.starts_with(root)
-            || self.owner(&target) != Some(root)
-            || kind.is_dir() && discovery::is_candidate(&target)
+            || target
+                .ancestors()
+                .take_while(|ancestor| *ancestor != root)
+                .any(|ancestor| known.contains(ancestor))
+            || kind.is_dir()
+                && (discovery::is_candidate(&target)
+                    || known.iter().any(|path| path.starts_with(&target)))
         {
             return Ok(None);
         }

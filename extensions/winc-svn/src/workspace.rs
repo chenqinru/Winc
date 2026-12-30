@@ -81,10 +81,13 @@ pub struct Workspace<W> {
     message: String,
     generation: Option<generate::Generation>,
     always_visible: bool,
+    repository_scan_depth: usize,
     show_confirm: bool,
     chinese: bool,
     history: history::History,
     history_view: Option<history::View>,
+    log_placement: history::Page,
+    log_page_size: usize,
     output_revision: Option<u64>,
     blamed: BTreeSet<u64>,
     inline_blame: blame::Inline,
@@ -156,10 +159,13 @@ impl<W: Write + 'static> Workspace<W> {
             message: String::new(),
             generation: None,
             always_visible: false,
+            repository_scan_depth: discovery::DEFAULT_SCAN_DEPTH,
             show_confirm: false,
             chinese: false,
             history: history::History::default(),
             history_view: None,
+            log_placement: history::Page::Dock,
+            log_page_size: history::DEFAULT_PAGE_SIZE,
             output_revision: None,
             blamed: BTreeSet::new(),
             inline_blame: blame::Inline::default(),
@@ -267,6 +273,13 @@ impl<W: Write + 'static> Workspace<W> {
 
     fn settings(&mut self, settings: &Value) {
         self.always_visible = settings["alwaysVisible"] == true;
+        self.repository_scan_depth = discovery::parse_scan_depth(&settings["repositoryScanDepth"]);
+        self.log_placement = if settings["logPlacement"] == "editor" {
+            history::Page::Editor
+        } else {
+            history::Page::Dock
+        };
+        self.log_page_size = history::parse_page_size(&settings["logPageSize"]);
         let executable = settings["svnPath"]
             .as_str()
             .map(str::trim)
@@ -332,7 +345,18 @@ impl<W: Write + 'static> Workspace<W> {
                 Ok(())
             }
             "winc/settingsChanged" => {
+                let previous = self.log_placement;
                 self.settings(&p["settings"]);
+                if self.log_placement != previous
+                    && self
+                        .history_view
+                        .as_ref()
+                        .is_some_and(|view| view.page != self.log_placement)
+                {
+                    // A settings notification may lack an interaction grant. Keep
+                    // the current page until the host opens the requested one.
+                    let _ = self.open_page_with_error(self.log_placement.id());
+                }
                 self.refresh(true);
                 Ok(())
             }
@@ -411,7 +435,7 @@ impl<W: Write + 'static> Workspace<W> {
                 if self.active_history_event(p) {
                     self.history_view = None;
                     self.pending_history = false;
-                    self.history.clear_revision_diff();
+                    self.history.close_page();
                 }
                 if let Some(page) = p["page"].as_str() {
                     self.open.remove(page);
@@ -453,15 +477,17 @@ impl<W: Write + 'static> Workspace<W> {
                 self.change(p);
                 Ok(())
             }
+            "winc/input" if p["id"] == "log-filter" && self.active_history_event(p) => {
+                self.input_history_filter(p["value"].as_str().unwrap_or_default())
+            }
             "winc/input" => {
                 if p["id"] == "message" {
                     self.message = p["value"].as_str().unwrap_or_default().to_owned();
-                } else if p["id"] == "log-filter" && self.active_history_event(p) {
-                    self.history
-                        .set_filter(p["value"].as_str().unwrap_or_default());
-                    self.render_history();
                 }
                 Ok(())
+            }
+            "winc/submit" if p["id"] == "log-filter" && self.active_history_event(p) => {
+                self.submit_history_search(p["value"].as_str().unwrap_or_default())
             }
             "winc/submit" if p["id"] == "message" => {
                 self.message = p["value"].as_str().unwrap_or_default().to_owned();
@@ -638,7 +664,7 @@ impl<W: Write + 'static> Workspace<W> {
                 .chain(&self.folders)
                 .map(|path| svn::normalize(path))
                 .collect();
-            let roots = discovery::scan(&folders);
+            let roots = discovery::scan(&folders, self.repository_scan_depth);
             let wanted: BTreeSet<_> = roots
                 .union(&self.preferences.manual)
                 .filter(|root| {

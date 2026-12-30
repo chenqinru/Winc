@@ -1,17 +1,31 @@
 mod export;
 mod review;
 mod revisions;
+mod search;
 
 use super::{
     ui::{diff_side_title, icon_button, short_repo_names},
     *,
 };
 use chrono::{DateTime, Local};
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
-const PAGE_SIZE: usize = 40;
+pub(super) const DEFAULT_PAGE_SIZE: usize = 40;
+const MIN_PAGE_SIZE: usize = 10;
+const MAX_PAGE_SIZE: usize = 200;
 const DIFF_OPEN_WINDOW: Duration = Duration::from_secs(4);
 const DIFF_DEBOUNCE: Duration = Duration::from_millis(800);
+const REVISION_CACHE_ENTRIES: usize = 32;
+const REVISION_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) fn parse_page_size(value: &Value) -> usize {
+    value
+        .as_f64()
+        .filter(|size| size.is_finite() && *size > 0.0 && size.fract() == 0.0)
+        .map_or(DEFAULT_PAGE_SIZE, |size| {
+            size.clamp(MIN_PAGE_SIZE as f64, MAX_PAGE_SIZE as f64) as usize
+        })
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LoadKind {
@@ -27,9 +41,13 @@ pub(super) struct History {
     entries: Vec<Entry>,
     selected: BTreeSet<usize>,
     filter: String,
+    remote_search: Option<String>,
+    saved_log: Option<search::SavedLog>,
+    pending_search_selection: Option<BTreeSet<usize>>,
     base: Option<revisions::Revision>,
     extra: Option<revisions::Extra>,
     diff: RevisionDiff,
+    revision_cache: RevisionCache,
     auth_required: bool,
 }
 
@@ -38,6 +56,82 @@ struct RevisionDiff {
     pending: Option<String>,
     ready: Option<(String, Value)>,
     recent: Option<(String, Instant)>,
+}
+
+#[derive(PartialEq, Eq)]
+struct RevisionFile {
+    uuid: String,
+    url: String,
+    revision: u64,
+}
+
+impl RevisionFile {
+    fn for_entry(entry: &Entry, path: &str, revision: u64) -> Self {
+        Self {
+            uuid: entry.info.uuid.clone(),
+            url: svn::url_path(&entry.info.repository, path),
+            revision,
+        }
+    }
+
+    fn cat_args(&self) -> Vec<String> {
+        let revision = self.revision.to_string();
+        let target = format!("{}@{revision}", self.url);
+        args(&["cat", "-r", &revision], [target])
+    }
+}
+
+#[derive(Default)]
+struct RevisionCache {
+    entries: VecDeque<(RevisionFile, Arc<str>)>,
+    total_bytes: usize,
+}
+
+impl RevisionCache {
+    fn get(&mut self, file: &RevisionFile) -> Option<Arc<str>> {
+        let at = self.entries.iter().position(|(key, _)| key == file)?;
+        let entry = self.entries.remove(at).unwrap();
+        let text = Arc::clone(&entry.1);
+        self.entries.push_back(entry);
+        Some(text)
+    }
+
+    fn insert(&mut self, file: RevisionFile, text: Arc<str>) {
+        if text.len() > REVISION_CACHE_BYTES {
+            return;
+        }
+        if let Some(at) = self.entries.iter().position(|(key, _)| *key == file) {
+            self.total_bytes -= self.entries.remove(at).unwrap().1.len();
+        }
+        self.total_bytes += text.len();
+        self.entries.push_back((file, text));
+        while self.entries.len() > REVISION_CACHE_ENTRIES || self.total_bytes > REVISION_CACHE_BYTES
+        {
+            self.total_bytes -= self.entries.pop_front().unwrap().1.len();
+        }
+    }
+}
+
+enum RevisionSide {
+    Text(Arc<str>),
+    Fetch(RevisionFile),
+}
+
+fn read_revision_sides<W>(
+    worker: &mut jobs::Worker<W>,
+    root: &Path,
+    sides: &[RevisionSide; 2],
+) -> [Result<Arc<str>, String>; 2] {
+    let text = |output: Output| output.text().map(Arc::<str>::from);
+    if let [RevisionSide::Fetch(left), RevisionSide::Fetch(right)] = sides {
+        return worker
+            .run_pair_readonly(root, left.cat_args(), right.cat_args())
+            .map(|result| result.and_then(text));
+    }
+    sides.each_ref().map(|side| match side {
+        RevisionSide::Text(text) => Ok(Arc::clone(text)),
+        RevisionSide::Fetch(file) => worker.run(Some(root), &file.cat_args()).and_then(text),
+    })
 }
 
 impl History {
@@ -59,9 +153,21 @@ impl History {
         self.ensure_selection();
     }
 
+    fn current_remote_search(&self) -> bool {
+        self.remote_search.as_deref() == Some(self.filter.trim())
+    }
+
+    fn local_filter(&self) -> String {
+        if self.current_remote_search() {
+            String::new()
+        } else {
+            self.filter.trim().to_lowercase()
+        }
+    }
+
     fn ensure_selection(&mut self) {
-        let filter = self.filter.trim().to_lowercase();
-        let visible = |entry: &Entry| matches_filter(&entry.commit, &filter);
+        let filter = self.local_filter();
+        let visible = |entry: &Entry| filter.is_empty() || matches_filter(&entry.commit, &filter);
         let count = self.selected.len();
         self.selected
             .retain(|&index| self.entries.get(index).is_some_and(visible));
@@ -89,17 +195,26 @@ impl History {
     pub(super) fn clear_revision_diff(&mut self) {
         self.diff = RevisionDiff::default();
     }
+
+    pub(super) fn close_page(&mut self) {
+        self.clear_revision_diff();
+        self.revision_cache = RevisionCache::default();
+    }
 }
 
 pub(super) fn is_revision_diff_action(params: &Value, action: &str) -> bool {
     matches!(
         (params["id"].as_str(), action),
-        (Some("log-changes"), "log-changes" | "log-diff")
-            | (Some("log-review-files"), "log-review-files" | "log-diff")
-            | (
-                Some("log-comparison"),
-                "log-comparison" | "log-compared-diff"
-            )
+        (
+            Some("log-changes"),
+            "log-changes" | "log-diff" | "log-local"
+        ) | (
+            Some("log-review-files"),
+            "log-review-files" | "log-diff" | "log-local"
+        ) | (
+            Some("log-comparison"),
+            "log-comparison" | "log-compared-diff"
+        )
     )
 }
 
@@ -201,6 +316,46 @@ struct Stream {
     buffered: VecDeque<xml::LogEntry>,
 }
 
+impl Stream {
+    fn new(root: PathBuf, scope: PathBuf, info: xml::Info) -> Self {
+        Self {
+            root,
+            scope,
+            info,
+            end: None,
+            done: false,
+            buffered: VecDeque::new(),
+        }
+    }
+
+    fn peg(&self) -> String {
+        if self.info.file {
+            self.info.revision.to_string()
+        } else {
+            "HEAD".into()
+        }
+    }
+
+    fn log_url(&self, peg: &str) -> String {
+        format!("{}@{peg}", self.info.url)
+    }
+
+    fn entry(&self, commit: xml::LogEntry) -> Entry {
+        Entry {
+            root: self.root.clone(),
+            scope: self.scope.clone(),
+            info: self.info.clone(),
+            commit,
+        }
+    }
+}
+
+struct HistorySource {
+    root: PathBuf,
+    scope: PathBuf,
+    added_remotely: bool,
+}
+
 #[derive(Clone)]
 struct Entry {
     root: PathBuf,
@@ -211,18 +366,24 @@ struct Entry {
 
 impl<W: Write + 'static> Workspace<W> {
     pub(super) fn open_page(&mut self, page: &str) -> Result<(), String> {
-        self.client.call(
-            "winc/runCommand",
-            json!({"command":format!("page:winc.svn.{page}")}),
-        )?;
-        Ok(())
+        self.open_page_with_error(page)
+            .map_err(protocol::CallError::into_error_string)
+    }
+
+    pub(super) fn open_page_with_error(&mut self, page: &str) -> Result<(), protocol::CallError> {
+        self.client
+            .call_with_error(
+                "winc/runCommand",
+                json!({"command":format!("page:winc.svn.{page}")}),
+            )
+            .map(|_| ())
     }
 
     fn open_history_page(&mut self) -> Result<(), String> {
         let page = self
             .history_view
             .as_ref()
-            .map_or(Page::Dock, |view| view.page);
+            .map_or(self.log_placement, |view| view.page);
         self.open_page(page.id())
     }
 
@@ -338,58 +499,21 @@ impl<W: Write + 'static> Workspace<W> {
             self.history.initialized = true;
             self.history.target = target.clone();
         }
-        let paths = match &target {
-            Target::All => self.repositories.keys().cloned().collect(),
-            Target::Repository(path) | Target::Path(path) | Target::Revision(path, _) => {
-                vec![path.clone()]
-            }
-        };
-        let sources: Vec<_> = paths
-            .into_iter()
-            .filter_map(|scope| {
-                let root = self.owner(&scope)?.to_path_buf();
-                let added_remotely = matches!(&target, Target::Path(_))
-                    && self.repositories[&root].incoming.get(&scope) == Some(&xml::Incoming::Added);
-                Some((root, scope, added_remotely))
-            })
-            .collect();
+        let sources = self.history_sources(&target);
         let job_target = target.clone();
+        let page_size = self.log_page_size;
         self.start_history_job(
             LoadKind::List,
             prompts,
             move |worker| {
-                let mut streams = Vec::new();
-                let mut error = None;
-                for (root, scope, added_remotely) in sources {
-                    if worker.cancelled() {
-                        break;
-                    }
-                    let source = if added_remotely {
-                        incoming::working_copy_url(worker, &root, &scope)
-                            .ok_or_else(|| "Unable to find the SVN URL for this path".to_owned())
-                            .map(|url| format!("{url}@HEAD"))
-                    } else {
-                        Ok(svn::target(&scope))
-                    };
-                    let info = source.and_then(|source| {
-                        let output =
-                            worker.run(Some(&root), &args(&["info", "--xml"], [source]))?;
-                        xml::info(output.text()?)
-                    });
-                    match info {
-                        Ok(info) => streams.push(Stream {
-                            root,
-                            scope,
-                            info,
-                            end: None,
-                            done: false,
-                            buffered: VecDeque::new(),
-                        }),
-                        Err(reason) => error = Some(reason),
-                    }
-                }
-                let (entries, page_error) =
-                    fetch_page(worker, &job_target, &mut streams, BTreeSet::new());
+                let (mut streams, error) = history_streams(worker, &sources);
+                let (entries, page_error) = fetch_page(
+                    worker,
+                    &job_target,
+                    &mut streams,
+                    BTreeSet::new(),
+                    page_size,
+                );
                 (!worker.cancelled(), streams, entries, page_error.or(error))
             },
             move |app, (completed, streams, entries, error)| {
@@ -423,15 +547,41 @@ impl<W: Write + 'static> Workspace<W> {
                     initialized: true,
                     selected,
                     filter: std::mem::take(&mut app.history.filter),
+                    remote_search: None,
+                    saved_log: None,
+                    pending_search_selection: None,
                     base: app.history.base.take(),
                     extra: None,
                     diff: RevisionDiff::default(),
+                    revision_cache: std::mem::take(&mut app.history.revision_cache),
                     auth_required: false,
                 };
                 app.history.ensure_selection();
                 error.map_or(Ok(()), Err)
             },
         )
+    }
+
+    fn history_sources(&self, target: &Target) -> Vec<HistorySource> {
+        let paths = match target {
+            Target::All => self.repositories.keys().cloned().collect(),
+            Target::Repository(path) | Target::Path(path) | Target::Revision(path, _) => {
+                vec![path.clone()]
+            }
+        };
+        paths
+            .into_iter()
+            .filter_map(|scope| {
+                let root = self.owner(&scope)?.to_path_buf();
+                let added_remotely = matches!(target, Target::Path(_))
+                    && self.repositories[&root].incoming.get(&scope) == Some(&xml::Incoming::Added);
+                Some(HistorySource {
+                    root,
+                    scope,
+                    added_remotely,
+                })
+            })
+            .collect()
     }
 
     pub(super) fn refresh_switched_history(&mut self, root: &Path) -> Result<(), String> {
@@ -469,6 +619,8 @@ impl<W: Write + 'static> Workspace<W> {
         }
         let mut streams = self.history.streams.clone();
         let target = self.history.target.clone();
+        let query = self.history.remote_search.clone();
+        let page_size = self.log_page_size;
         let seen = self
             .history
             .entries
@@ -479,11 +631,15 @@ impl<W: Write + 'static> Workspace<W> {
             LoadKind::More,
             prompts,
             move |worker| {
-                let (entries, error) = fetch_page(worker, &target, &mut streams, seen);
-                (!worker.cancelled(), streams, entries, error)
+                let (entries, error) = if let Some(query) = &query {
+                    search::fetch_search_page(worker, &mut streams, query, seen, page_size)
+                } else {
+                    fetch_page(worker, &target, &mut streams, seen, page_size)
+                };
+                (!worker.cancelled(), streams, entries, query, error)
             },
-            |app, (completed, streams, entries, error)| {
-                if !completed {
+            |app, (completed, streams, entries, query, error)| {
+                if !completed || app.history.remote_search != query {
                     return Ok(());
                 }
                 app.history.streams = streams;
@@ -556,6 +712,7 @@ impl<W: Write + 'static> Workspace<W> {
             );
         }
         let mut nodes = vec![json!({"type":"box","id":"log-header","gap":4,"children":header})];
+        let text = |key| ui::localized_text(self.chinese, key);
         let names = short_repo_names(
             self.repositories
                 .keys()
@@ -568,9 +725,11 @@ impl<W: Write + 'static> Workspace<W> {
                 )
                 .collect::<BTreeSet<_>>(),
         );
-        let filter = self.history.filter.trim().to_lowercase();
+        let trimmed = self.history.filter.trim();
+        let filter = self.history.local_filter();
+        let loaded = self.history.entries.len();
         let rows: Vec<_> = self.history.entries.iter().enumerate()
-            .filter(|(_,entry)| matches_filter(&entry.commit, &filter))
+            .filter(|(_,entry)| filter.is_empty() || matches_filter(&entry.commit, &filter))
             .take(1500).map(|(index,entry)| {
                 let commit = &entry.commit;
                 json!({"id":revision_id(index),"text":format!("r{} · {}",commit.revision,commit.message.lines().next().unwrap_or("")),
@@ -579,7 +738,7 @@ impl<W: Write + 'static> Workspace<W> {
             }).collect();
         let loading = self.history_load();
         let loading_list = self.pending_history || loading == Some(LoadKind::List);
-        if self.history.entries.is_empty() && loading_list {
+        if loaded == 0 && loading_list {
             nodes.push(
                 json!({"type":"box","id":"log-loading-state","grow":true,"center":true,"children":[
                     {"type":"box","id":"log-loading","center":true,"gap":6,"children":[
@@ -602,7 +761,7 @@ impl<W: Write + 'static> Workspace<W> {
         let mut list = if rows.is_empty() {
             let text = ui::localized_text(
                 self.chinese,
-                if filter.is_empty() {
+                if trimmed.is_empty() && self.history.remote_search.is_none() {
                     "historyNoRevisions"
                 } else {
                     "historyNoMatches"
@@ -615,29 +774,68 @@ impl<W: Write + 'static> Workspace<W> {
                 "selected":selected.first().filter(|_| selected.len() == 1), "selectedItems":selected}),
             ]
         };
-        if loading == Some(LoadKind::More) {
-            let text = if self.chinese {
-                format!("已显示 {shown} 条 · 正在加载更多…")
-            } else {
-                format!("Showing {shown} · Loading more…")
-            };
+        let remote_search = self.history.remote_search.is_some();
+        let local_filtering = !remote_search && !trimmed.is_empty();
+        let loading_more = loading == Some(LoadKind::More);
+        let pagination_count = || {
+            if remote_search {
+                let count = text("historySearchFound").replace("{count}", &shown.to_string());
+                return format!("{count} · ");
+            }
+            match (trimmed.is_empty(), self.chinese) {
+                (true, true) => format!("已显示 {shown} 条 · "),
+                (true, false) => format!("Showing {shown} · "),
+                (false, true) => format!("匹配 {shown} / {loaded} 条 · "),
+                (false, false) => format!("{shown} of {loaded} loaded · "),
+            }
+        };
+        if loading_more && !local_filtering {
+            let text = format!(
+                "{}{}",
+                pagination_count(),
+                self.tr("Loading more…", "正在加载更多…")
+            );
             list.push(
                 json!({"type":"box","id":"log-loading-more","center":true,"gap":2,"children":[
                     {"type":"progress","kind":"spinner"},
                     {"type":"text","muted":true,"text":text}
                 ]}),
             );
-        } else if !loading_list && self.history.has_more() {
-            let count = if self.chinese {
-                format!("已显示 {shown} 条 · ")
-            } else {
-                format!("Showing {shown} · ")
-            };
+        } else if !remote_search && trimmed.is_empty() && !loading_list && self.history.has_more() {
             list.push(json!({"type":"box","center":true,"children":[
                 {"type":"text","id":"log-pagination","muted":true,"spans":[
-                    count,
+                    pagination_count(),
                     {"text":self.tr("Load more","加载更多"),"link":"log-more"}
                 ]}
+            ]}));
+        }
+        if !trimmed.is_empty() && !loading_list && !self.history.current_remote_search() {
+            let label = search::parse_revision_query(trimmed).map_or_else(
+                || text("historySearchRepository").to_owned(),
+                |revision| text("historyGoToRevision").replace("{revision}", &revision.to_string()),
+            );
+            let link = json!({"text":label,"link":"log-search-remote"});
+            let spans = if local_filtering && loaded > 0 {
+                json!([pagination_count(), link])
+            } else {
+                json!([link])
+            };
+            list.push(json!({"type":"box","center":true,"children":[
+                {"type":"text","id":"log-remote-search","muted":true,"spans":spans}
+            ]}));
+        }
+        if remote_search && !loading_list {
+            let mut spans = Vec::new();
+            if shown > 0 && !loading_more {
+                spans.push(json!(pagination_count()));
+                if self.history.has_more() {
+                    spans.push(json!({"text":self.tr("Load more","加载更多"),"link":"log-more"}));
+                    spans.push(json!(" · "));
+                }
+            }
+            spans.push(json!({"text":text("historyBackToLog"),"link":"log-clear-search"}));
+            list.push(json!({"type":"box","center":true,"children":[
+                {"type":"text","id":"log-search-footer","muted":true,"spans":spans}
             ]}));
         }
 
@@ -740,6 +938,7 @@ impl<W: Write + 'static> Workspace<W> {
     fn history_file_menu(&self, deleted: bool) -> Value {
         json!([
             {"id":"log-diff","title":self.tr("Show revision diff","查看修订差异")},
+            {"id":"log-open-local","title":self.tr("Open working file","打开工作副本文件"),"disabled":deleted},
             {"id":"log-local","title":self.tr("Compare with working copy","与工作副本对比"),"disabled":deleted},
             {"id":"log-restore","title":self.tr("Restore contents to working file","恢复到工作文件"),"disabled":deleted},
         ])
@@ -791,15 +990,14 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn select_history_items<'a>(&mut self, items: impl IntoIterator<Item = &'a str>) {
-        let filter = self.history.filter.trim().to_lowercase();
+        let filter = self.history.local_filter();
         let selection = items
             .into_iter()
             .filter_map(|id| id.strip_prefix("rev:")?.parse::<usize>().ok())
             .filter(|&index| {
-                self.history
-                    .entries
-                    .get(index)
-                    .is_some_and(|entry| matches_filter(&entry.commit, &filter))
+                self.history.entries.get(index).is_some_and(|entry| {
+                    filter.is_empty() || matches_filter(&entry.commit, &filter)
+                })
             })
             .collect::<BTreeSet<_>>();
         if self.history.selected != selection {
@@ -815,6 +1013,13 @@ impl<W: Write + 'static> Workspace<W> {
         match action {
             "log-more" => return self.more_history(auth::PromptMode::Interactive),
             "log-export-zip" => return self.export_selected_revisions(),
+            "log-search-remote" if !self.history.filter.trim().is_empty() => {
+                return self.search_history(self.history.filter.trim().to_owned());
+            }
+            "log-clear-search" => return self.clear_history_search(),
+            "log-refresh" if self.history.current_remote_search() => {
+                return self.search_history(self.history.filter.trim().to_owned());
+            }
             "log-refresh" => return self.load_history(self.history.target.clone()),
             "log-clear-path" => {
                 let target = self
@@ -875,33 +1080,28 @@ impl<W: Write + 'static> Workspace<W> {
                 .cloned()
         {
             let revision = entry.commit.revision;
-            if matches!(action, "log-local" | "log-restore") {
+            if matches!(action, "log-open-local" | "log-local" | "log-restore") {
                 let local = self.local_history_file(&entry, &file);
-                return self.review_local_action(action, &entry, &file, revision, local);
+                return self.review_local_action(item, action, &entry, &file, revision, local);
             }
-            return self.schedule_revision_diff(item, move |worker| {
-                let (old_path, old_revision) = file.copy.as_ref().map_or(
-                    (file.path.as_str(), revision.saturating_sub(1)),
-                    |(source, n)| (source.as_str(), *n),
-                );
-                let left = if file.action == 'A' && file.copy.is_none() {
-                    String::new()
-                } else {
-                    read_revision_text(worker, &entry, old_path, old_revision)?
-                };
-                let right = if file.action == 'D' {
-                    String::new()
-                } else {
-                    read_revision_text(worker, &entry, &file.path, revision)?
-                };
-                Ok(revision_diff_params(
-                    &file.path,
-                    old_revision,
-                    revision,
-                    left,
-                    right,
-                ))
-            });
+            let (old_path, old_revision) = file.copy.as_ref().map_or(
+                (file.path.as_str(), revision.saturating_sub(1)),
+                |(source, n)| (source.as_str(), *n),
+            );
+            let files = [
+                (file.action != 'A' || file.copy.is_some())
+                    .then(|| RevisionFile::for_entry(&entry, old_path, old_revision)),
+                (file.action != 'D').then(|| RevisionFile::for_entry(&entry, &file.path, revision)),
+            ];
+            return self.schedule_revision_diff(
+                item,
+                entry.root,
+                files,
+                false,
+                move |left, right| {
+                    revision_diff_params(&file.path, old_revision, revision, left, right)
+                },
+            );
         }
         Ok(())
     }
@@ -909,7 +1109,10 @@ impl<W: Write + 'static> Workspace<W> {
     fn schedule_revision_diff(
         &mut self,
         key: &str,
-        read: impl FnOnce(&mut jobs::Worker<W>) -> Result<Value, String> + Send + 'static,
+        root: PathBuf,
+        files: [Option<RevisionFile>; 2],
+        allow_missing: bool,
+        build: impl FnOnce(&str, &str) -> Value + Send + 'static,
     ) -> Result<(), String> {
         let diff = &self.history.diff;
         if diff.pending.as_deref() == Some(key)
@@ -926,14 +1129,25 @@ impl<W: Write + 'static> Workspace<W> {
         }
         let clicked = Instant::now();
         let key = key.to_owned();
+        let sides = files.map(|file| match file {
+            Some(file) => self
+                .history
+                .revision_cache
+                .get(&file)
+                .map_or(RevisionSide::Fetch(file), RevisionSide::Text),
+            None => RevisionSide::Text(Arc::from("")),
+        });
+        if let [RevisionSide::Text(left), RevisionSide::Text(right)] = &sides {
+            return self.open_revision_diff(key, build(left, right));
+        }
         let pending = key.clone();
         self.start_job(
             self.tr("Reading revisions", "正在读取修订"),
             move |worker| {
-                let result = read(worker);
-                (result, worker.cancelled())
+                let results = read_revision_sides(worker, &root, &sides);
+                (sides, results, worker.cancelled())
             },
-            move |app, (result, cancelled)| {
+            move |app, (sides, results, cancelled)| {
                 if app.history.diff.pending.as_ref() != Some(&key) {
                     return Ok(());
                 }
@@ -941,7 +1155,21 @@ impl<W: Write + 'static> Workspace<W> {
                 if cancelled {
                     return Ok(());
                 }
-                let params = result?;
+                for (side, result) in sides.into_iter().zip(&results) {
+                    if let (RevisionSide::Fetch(file), Ok(text)) = (side, result) {
+                        app.history.revision_cache.insert(file, Arc::clone(text));
+                    }
+                }
+                // A path missing from an intervening revision is an empty review side.
+                // Cache only successful SVN output so that this fallback never becomes a hit.
+                let [left, right] = results.map(|result| match result {
+                    Err(error) if allow_missing && review::missing_revision_path(&error) => {
+                        Ok(Arc::from(""))
+                    }
+                    result => result,
+                });
+                let (left, right) = (left?, right?);
+                let params = build(&left, &right);
                 if clicked.elapsed() < DIFF_OPEN_WINDOW {
                     app.open_revision_diff(key, params)
                 } else {
@@ -955,16 +1183,21 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     fn open_revision_diff(&mut self, key: String, params: Value) -> Result<(), String> {
-        let result = self.client.call_with_error("winc/showDiff", params.clone());
-        // Clicks queued while the host was answering still count as duplicates.
-        self.history.diff.recent = Some((key.clone(), Instant::now()));
-        match result {
-            Ok(_) => Ok(()),
-            Err(error) if error.is_no_interaction() => {
-                self.cache_revision_diff(key, params);
+        match self.client.call_with_error("winc/showDiff", params.clone()) {
+            Ok(_) => {
+                // Debounce queued clicks only after the host opens the diff.
+                self.history.diff.recent = Some((key, Instant::now()));
                 Ok(())
             }
-            Err(error) => Err(error.into_error_string()),
+            Err(error) => {
+                self.history.diff.recent = None;
+                if error.is_no_interaction() {
+                    self.cache_revision_diff(key, params);
+                    Ok(())
+                } else {
+                    Err(error.into_error_string())
+                }
+            }
         }
     }
 
@@ -981,21 +1214,19 @@ impl<W: Write + 'static> Workspace<W> {
 
     fn review_local_action(
         &mut self,
+        item: &str,
         action: &str,
         entry: &Entry,
         file: &xml::LogChange,
         revision: u64,
         local: Option<PathBuf>,
     ) -> Result<(), String> {
+        let local = local
+            .filter(|path| path.is_file())
+            .ok_or_else(|| self.missing_working_history_file())?;
         match action {
+            "log-open-local" => self.open_file(&local),
             "log-restore" => {
-                let local = local.filter(|path| path.is_file()).ok_or_else(|| {
-                    self.tr(
-                        "No working file at this repository path",
-                        "工作副本中没有这个文件",
-                    )
-                    .to_owned()
-                })?;
                 let text = |key| ui::localized_text(self.chinese, key);
                 let detail = format!(
                     "{}\n\n{} r{revision}",
@@ -1010,44 +1241,22 @@ impl<W: Write + 'static> Workspace<W> {
                 )? {
                     return Ok(());
                 }
-                if self
-                    .documents
-                    .values()
-                    .any(|doc| doc.path == local && doc.modified)
-                {
-                    return Err(self
-                        .tr(
-                            "Save the editor buffer before restoring",
-                            "请先保存编辑器中的文件",
-                        )
-                        .into());
-                }
-                let text = self.cat_revision(entry, &file.path, revision)?;
-                let parent = local.parent().ok_or("Invalid path")?;
-                let mut temp =
-                    tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
-                temp.write_all(text.as_bytes())
-                    .map_err(|error| error.to_string())?;
-                let mode = std::fs::metadata(&local)
-                    .map_err(|error| error.to_string())?
-                    .permissions();
-                std::fs::set_permissions(temp.path(), mode).map_err(|error| error.to_string())?;
-                temp.persist(&local).map_err(|error| error.to_string())?;
-                self.schedule_refresh(false);
+                let snapshot = RevisionFile::for_entry(entry, &file.path, revision);
+                return self.restore_history_revision(entry.root.clone(), local, snapshot);
             }
             "log-local" => {
-                let local = local.filter(|path| path.is_file()).ok_or_else(|| {
-                    self.tr(
-                        "No working file at this repository path",
-                        "工作副本中没有这个文件",
-                    )
-                    .to_owned()
-                })?;
-                let text = self.cat_revision(entry, &file.path, revision)?;
                 let previous = format!("r{revision}");
                 let working_copy = self.tr("Working copy", "本地");
-                self.client.call("winc/showDiff",json!({"title":diff_title(&file.path, &previous, working_copy),
-                        "left":{"text":text,"title":previous},"right":{"path":local,"title":working_copy}}))?;
+                let title = diff_title(&file.path, &previous, working_copy);
+                let snapshot = RevisionFile::for_entry(entry, &file.path, revision);
+                return self.schedule_revision_diff(
+                    &format!("local:{item}"),
+                    entry.root.clone(),
+                    [Some(snapshot), None],
+                    false,
+                    move |text, _| json!({"title":title,
+                        "left":{"text":text,"title":previous},"right":{"path":local,"title":working_copy}}),
+                );
             }
             _ => {}
         }
@@ -1077,9 +1286,77 @@ impl<W: Write + 'static> Workspace<W> {
         .then_some(local)
     }
 
-    fn cat_revision(&mut self, entry: &Entry, path: &str, revision: u64) -> Result<String, String> {
-        let out = self.run(Some(&entry.root), &revision_cat_args(entry, path, revision))?;
-        out.text().map(str::to_owned)
+    fn missing_working_history_file(&self) -> &'static str {
+        self.tr(
+            "No working file at this repository path",
+            "工作副本中没有这个文件",
+        )
+    }
+
+    fn ensure_history_file_saved(&self, path: &Path) -> Result<(), String> {
+        if self
+            .documents
+            .values()
+            .any(|doc| doc.path == path && doc.modified)
+        {
+            return Err(self
+                .tr(
+                    "Save the editor buffer before restoring",
+                    "请先保存编辑器中的文件",
+                )
+                .into());
+        }
+        Ok(())
+    }
+
+    fn restore_history_revision(
+        &mut self,
+        root: PathBuf,
+        local: PathBuf,
+        snapshot: RevisionFile,
+    ) -> Result<(), String> {
+        if let Some(text) = self.history.revision_cache.get(&snapshot) {
+            return self.write_history_revision(&local, &text);
+        }
+        self.ensure_history_file_saved(&local)?;
+        self.start_job(
+            self.tr("Reading revisions", "正在读取修订"),
+            move |worker| {
+                let result = worker
+                    .run(Some(&root), &snapshot.cat_args())
+                    .and_then(|output| output.text().map(Arc::<str>::from));
+                (snapshot, result, worker.cancelled())
+            },
+            move |app, (snapshot, result, cancelled)| {
+                if cancelled {
+                    return Ok(());
+                }
+                let text = result?;
+                app.history
+                    .revision_cache
+                    .insert(snapshot, Arc::clone(&text));
+                app.write_history_revision(&local, &text)
+            },
+        )
+    }
+
+    fn write_history_revision(&mut self, path: &Path, text: &str) -> Result<(), String> {
+        self.ensure_history_file_saved(path)?;
+        if !path.is_file() {
+            return Err(self.missing_working_history_file().into());
+        }
+        let parent = path.parent().ok_or("Invalid path")?;
+        let mut temp =
+            tempfile::NamedTempFile::new_in(parent).map_err(|error| error.to_string())?;
+        temp.write_all(text.as_bytes())
+            .map_err(|error| error.to_string())?;
+        let permissions = std::fs::metadata(path)
+            .map_err(|error| error.to_string())?
+            .permissions();
+        std::fs::set_permissions(temp.path(), permissions).map_err(|error| error.to_string())?;
+        temp.persist(path).map_err(|error| error.to_string())?;
+        self.schedule_refresh(false);
+        Ok(())
     }
 
     pub(super) fn blame_file(&mut self, path: &Path) -> Result<(), String> {
@@ -1168,63 +1445,119 @@ impl<W: Write + 'static> Workspace<W> {
     }
 }
 
-fn fill_stream<W>(
+fn history_streams<W>(
     worker: &mut jobs::Worker<W>,
-    target: &Target,
-    stream: &mut Stream,
-) -> Result<(), String> {
-    if stream.done || !stream.buffered.is_empty() {
-        return Ok(());
+    sources: &[HistorySource],
+) -> (Vec<Stream>, Option<String>) {
+    let mut streams = Vec::new();
+    let mut error = None;
+    let mut locations = Vec::new();
+    let mut tasks = Vec::new();
+    for HistorySource {
+        root,
+        scope,
+        added_remotely,
+    } in sources
+    {
+        if worker.cancelled() {
+            break;
+        }
+        let source = if *added_remotely {
+            let Some(url) = incoming::working_copy_url(worker, root, scope) else {
+                error = Some("Unable to find the SVN URL for this path".to_owned());
+                continue;
+            };
+            format!("{url}@HEAD")
+        } else {
+            svn::target(scope)
+        };
+        locations.push((root, scope));
+        tasks.push((root.as_path(), args(&["info", "--xml"], [source])));
     }
-    let peg = if stream.info.file {
-        stream.info.revision.to_string()
-    } else {
-        "HEAD".into()
-    };
-    let url = format!("{}@{peg}", stream.info.url);
+    for ((root, scope), result) in locations.into_iter().zip(worker.run_batch_readonly(&tasks)) {
+        match result.and_then(|output| xml::info(output.text()?)) {
+            Ok(info) => streams.push(Stream::new(root.clone(), scope.clone(), info)),
+            Err(reason) => error = Some(reason),
+        }
+    }
+    (streams, error)
+}
+
+fn stream_log_args(target: &Target, stream: &Stream, page_size: usize) -> Vec<String> {
+    let peg = stream.peg();
+    let url = stream.log_url(&peg);
     let range = match (target, stream.end) {
         (Target::Revision(_, revision), _) => revision.to_string(),
         (_, Some(end)) => format!("{end}:1"),
         (_, None) => format!("{peg}:1"),
     };
-    let limit = PAGE_SIZE.to_string();
-    let command = args(
+    let limit = page_size.to_string();
+    args(
         &["log", "--xml", "--verbose", "--limit", &limit, "-r", &range],
         [url],
-    );
-    let log = worker
-        .run(Some(&stream.root), &command)
-        .and_then(|output| xml::log(output.text()?));
-    match log {
-        Ok(log) => {
-            stream.end = log.last().and_then(|entry| entry.revision.checked_sub(1));
-            stream.done = log.len() < PAGE_SIZE || stream.end == Some(0);
-            stream.buffered = log.into();
-            Ok(())
-        }
-        Err(error) => {
-            stream.done = true;
-            Err(error)
+    )
+}
+
+fn fill_streams<W>(
+    worker: &mut jobs::Worker<W>,
+    target: &Target,
+    streams: &mut [Stream],
+    page_size: usize,
+) -> Option<String> {
+    let mut indices = Vec::new();
+    let mut tasks = Vec::new();
+    for (index, stream) in streams.iter().enumerate() {
+        if !stream.done && stream.buffered.is_empty() {
+            indices.push(index);
+            tasks.push((
+                stream.root.as_path(),
+                stream_log_args(target, stream, page_size),
+            ));
         }
     }
+    let results = worker.run_batch_readonly(&tasks);
+    let mut error = None;
+    for (index, result) in indices.into_iter().zip(results) {
+        let stream = &mut streams[index];
+        match result.and_then(|output| xml::log(output.text()?)) {
+            Ok(log) => {
+                stream.end = log.last().and_then(|entry| entry.revision.checked_sub(1));
+                stream.done = log.len() < page_size || stream.end == Some(0);
+                stream.buffered = log.into();
+            }
+            Err(reason) => {
+                stream.done = true;
+                error = Some(reason);
+            }
+        }
+    }
+    error
 }
 
 fn fetch_page<W>(
     worker: &mut jobs::Worker<W>,
     target: &Target,
     streams: &mut [Stream],
+    seen: BTreeSet<(String, u64)>,
+    page_size: usize,
+) -> (Vec<Entry>, Option<String>) {
+    merge_log_page(worker, streams, seen, page_size, |worker, streams| {
+        fill_streams(worker, target, streams, page_size)
+    })
+}
+
+fn merge_log_page<W>(
+    worker: &mut jobs::Worker<W>,
+    streams: &mut [Stream],
     mut seen: BTreeSet<(String, u64)>,
+    page_size: usize,
+    mut fill: impl FnMut(&mut jobs::Worker<W>, &mut [Stream]) -> Option<String>,
 ) -> (Vec<Entry>, Option<String>) {
     let mut error = None;
-    let mut entries = Vec::new();
-    while entries.len() < PAGE_SIZE && !worker.cancelled() {
-        for stream in &mut *streams {
-            if worker.cancelled() {
-                break;
-            }
-            if let Err(reason) = fill_stream(worker, target, stream) {
-                error = Some(reason);
-            }
+    let mut entries = Vec::with_capacity(page_size);
+    while entries.len() < page_size && !worker.cancelled() {
+        if let Some(reason) = fill(worker, streams) {
+            error = Some(reason);
         }
         let next = streams
             .iter_mut()
@@ -1237,12 +1570,7 @@ fn fetch_page<W>(
         let Some(stream) = next else { break };
         let commit = stream.buffered.pop_front().unwrap();
         if seen.insert((stream.info.uuid.clone(), commit.revision)) {
-            entries.push(Entry {
-                root: stream.root.clone(),
-                scope: stream.scope.clone(),
-                info: stream.info.clone(),
-                commit,
-            });
+            entries.push(stream.entry(commit));
         }
     }
     (entries, error)
@@ -1256,28 +1584,13 @@ fn diff_file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
-fn revision_diff_params(path: &str, old: u64, new: u64, left: String, right: String) -> Value {
+fn revision_diff_params(path: &str, old: u64, new: u64, left: &str, right: &str) -> Value {
     let old = format!("r{old}");
     let new = format!("r{new}");
     let file_name = diff_file_name(path);
     json!({"title":diff_title(path, &old, &new),
         "left":{"text":left,"title":diff_side_title(&old, file_name)},
         "right":{"text":right,"title":diff_side_title(&new, file_name)}})
-}
-
-fn revision_cat_args(entry: &Entry, path: &str, revision: u64) -> Vec<String> {
-    let target = format!("{}@{revision}", svn::url_path(&entry.info.repository, path));
-    args(&["cat", "-r", &revision.to_string()], [target])
-}
-
-fn read_revision_text<W>(
-    worker: &mut jobs::Worker<W>,
-    entry: &Entry,
-    path: &str,
-    revision: u64,
-) -> Result<String, String> {
-    let out = worker.run(Some(&entry.root), &revision_cat_args(entry, path, revision))?;
-    out.text().map(str::to_owned)
 }
 
 fn diff_title(path: &str, left: &str, right: &str) -> String {
@@ -1327,7 +1640,85 @@ pub(super) fn blame_positions(base: &str, current: &str) -> BTreeMap<usize, usiz
 mod tests {
     use super::*;
 
-    fn node<'a>(nodes: &'a [Value], id: &str) -> &'a Value {
+    #[test]
+    fn log_page_size_defaults_for_invalid_values_and_clamps_whole_numbers() {
+        for (value, expected) in [
+            (Value::Null, 40),
+            (json!("20"), 40),
+            (json!(false), 40),
+            (json!(-1), 40),
+            (json!(-10.0), 40),
+            (json!(10.5), 40),
+            (json!(200.5), 40),
+            (json!(f64::INFINITY), 40),
+            (json!(0), 40),
+            (json!(0.0), 40),
+            (json!(-0.0), 40),
+            (json!(9), 10),
+            (json!(10), 10),
+            (json!(31), 31),
+            (json!(31.0), 31),
+            (json!(200), 200),
+            (json!(201), 200),
+            (json!(1e30), 200),
+            (json!(u64::MAX), 200),
+        ] {
+            assert_eq!(parse_page_size(&value), expected, "{value}");
+        }
+    }
+
+    fn revision_file(revision: u64) -> RevisionFile {
+        RevisionFile {
+            uuid: "test-repository".into(),
+            url: "svn://example.test/project/file.txt".into(),
+            revision,
+        }
+    }
+
+    #[test]
+    fn revision_cache_refreshes_lru_order_and_evicts_at_the_entry_limit() {
+        let mut cache = RevisionCache::default();
+        for revision in 0..REVISION_CACHE_ENTRIES as u64 {
+            cache.insert(revision_file(revision), Arc::from("txt"));
+        }
+        assert_eq!(cache.get(&revision_file(0)).as_deref(), Some("txt"));
+        cache.insert(
+            revision_file(REVISION_CACHE_ENTRIES as u64),
+            Arc::from("new"),
+        );
+        assert_eq!(cache.entries.len(), REVISION_CACHE_ENTRIES);
+        assert_eq!(cache.total_bytes, REVISION_CACHE_ENTRIES * 3);
+        assert!(cache.get(&revision_file(1)).is_none());
+        assert_eq!(cache.get(&revision_file(0)).as_deref(), Some("txt"));
+        cache.insert(revision_file(0), Arc::from(""));
+        assert_eq!(cache.total_bytes, (REVISION_CACHE_ENTRIES - 1) * 3);
+        assert_eq!(cache.get(&revision_file(0)).as_deref(), Some(""));
+    }
+
+    #[test]
+    fn revision_cache_enforces_the_byte_limit_and_skips_oversized_content() {
+        let mut cache = RevisionCache::default();
+        let half: Arc<str> = Arc::from("x".repeat(REVISION_CACHE_BYTES / 2));
+        cache.insert(revision_file(1), Arc::clone(&half));
+        cache.insert(revision_file(2), half);
+        assert_eq!(cache.total_bytes, REVISION_CACHE_BYTES);
+
+        cache.get(&revision_file(1)).unwrap();
+        cache.insert(revision_file(3), Arc::from("中"));
+        assert_eq!(cache.total_bytes, REVISION_CACHE_BYTES / 2 + 3);
+        assert!(cache.get(&revision_file(2)).is_none());
+        assert_eq!(cache.entries.front().unwrap().0.revision, 1);
+
+        cache.insert(
+            revision_file(4),
+            Arc::from("x".repeat(REVISION_CACHE_BYTES + 1)),
+        );
+        assert!(cache.get(&revision_file(4)).is_none());
+        assert_eq!(cache.total_bytes, REVISION_CACHE_BYTES / 2 + 3);
+        assert_eq!(cache.entries.len(), 2);
+    }
+
+    pub(super) fn node<'a>(nodes: &'a [Value], id: &str) -> &'a Value {
         nodes.iter().find(|node| node["id"] == id).unwrap()
     }
 
@@ -1355,16 +1746,19 @@ mod tests {
                 );
             }
         };
-        let assert_empty = |app: &Workspace<Vec<u8>>, message| {
+        let assert_empty = |app: &Workspace<Vec<u8>>, message, has_search| {
             for size in sizes {
                 let nodes = app.history_nodes(Page::Dock, size);
                 assert_eq!(nodes.len(), 2);
                 assert_eq!(nodes[0]["id"], "log-header");
+                let empty = node(&nodes, "log-empty-state");
                 assert_eq!(
-                    nodes[1],
-                    json!({"type":"box","id":"log-empty-state","grow":true,"center":true,"gap":4,"children":[
-                        {"type":"text","muted":true,"text":message}
-                    ]})
+                    empty["children"][0],
+                    json!({"type":"text","muted":true,"text":message})
+                );
+                assert_eq!(
+                    empty["children"].as_array().unwrap().len(),
+                    if has_search { 2 } else { 1 }
                 );
             }
         };
@@ -1373,7 +1767,7 @@ mod tests {
         assert_loading(&app);
         app.cancel_job();
         assert!(!app.pending_history);
-        assert_empty(&app, "No revisions");
+        assert_empty(&app, "No revisions", false);
 
         app.history.set_filter("test");
         app.start_history_job(
@@ -1386,13 +1780,13 @@ mod tests {
         assert_loading(&app);
         app.cancel_job();
         assert!(app.job.is_some());
-        assert_empty(&app, "No matching revisions");
+        assert_empty(&app, "No matching revisions", true);
 
         app.reset_scope();
         app.chinese = true;
-        assert_empty(&app, "暂无修订");
+        assert_empty(&app, "暂无修订", false);
         app.history.set_filter("r12");
-        assert_empty(&app, "没有匹配的修订");
+        assert_empty(&app, "没有匹配的修订", true);
         app.shutdown();
     }
 
@@ -1547,6 +1941,13 @@ mod tests {
                 ]}
             ]})
         };
+        let search = |count, label| {
+            json!({"type":"box","center":true,"children":[
+                {"type":"text","id":"log-remote-search","muted":true,"spans":[
+                    count, {"text":label,"link":"log-search-remote"}
+                ]}
+            ]})
+        };
         assert_eq!(
             node(&stacked, "log-list")["children"][1],
             pagination("Showing 1 · ", "Load more")
@@ -1580,7 +1981,7 @@ mod tests {
         assert_eq!(panels[1]["maxHeight"], 250);
         assert_eq!(
             panels[0]["children"][1],
-            pagination("Showing 1 · ", "Load more")
+            search("1 of 1 loaded · ", "Search repository")
         );
         // Both boxes share the available row width and keep independent scroll areas.
         let expanded = app.history_nodes(
@@ -1669,18 +2070,13 @@ mod tests {
         let loading = app.history_nodes(Page::Dock, narrow_size);
         let rows = node(&loading, "log-list")["children"].as_array().unwrap();
         assert_eq!(&rows[0], list);
-        assert_eq!(
-            rows[1],
-            json!({"type":"box","id":"log-loading-more","center":true,"gap":2,"children":[
-                {"type":"progress","kind":"spinner"},
-                {"type":"text","muted":true,"text":"Showing 1 · Loading more…"}
-            ]})
-        );
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1], search("1 of 1 loaded · ", "Search repository"));
         app.cancel_job();
         let cancelled = app.history_nodes(Page::Dock, narrow_size);
         assert_eq!(
             node(&cancelled, "log-list")["children"][1],
-            pagination("Showing 1 · ", "Load more")
+            search("1 of 1 loaded · ", "Search repository")
         );
         app.shutdown();
 
@@ -1696,15 +2092,111 @@ mod tests {
         assert_eq!(empty["grow"], true);
         assert_eq!(empty["center"], true);
         let list = empty["children"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
         assert_eq!(list[0]["text"], "没有匹配的修订");
-        assert_eq!(list[1], pagination("已显示 0 条 · ", "加载更多"));
+        assert_eq!(list[1], search("匹配 0 / 1 条 · ", "在仓库中搜索"));
 
         app.history.streams[0].done = true;
         let finished = app.history_nodes(Page::Editor, wide_size);
         let list = node(&finished, "log-empty-state")["children"]
             .as_array()
             .unwrap();
-        assert_eq!(list.len(), 1);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1], search("匹配 0 / 1 条 · ", "在仓库中搜索"));
+    }
+
+    #[test]
+    fn history_local_filter_merges_the_count_with_the_repository_search_link() {
+        let (_, input) = std::sync::mpsc::channel();
+        let mut app = Workspace::new(Client::new(Vec::new(), input));
+        let root = PathBuf::from("/workspace/copy");
+        let info = xml::Info {
+            url: "file:///repo".into(),
+            repository: "file:///repo".into(),
+            uuid: "copy".into(),
+            revision: 3,
+            file: false,
+        };
+        app.history.entries = [(3, "fix docs"), (2, "update tests")]
+            .into_iter()
+            .map(|(revision, message)| Entry {
+                root: root.clone(),
+                scope: root.clone(),
+                info: info.clone(),
+                commit: xml::LogEntry {
+                    revision,
+                    author: "tester".into(),
+                    date: String::new(),
+                    message: message.into(),
+                    changes: Vec::new(),
+                },
+            })
+            .collect();
+        app.history.streams.push(Stream {
+            root: root.clone(),
+            scope: root,
+            info,
+            end: Some(1),
+            done: false,
+            buffered: VecDeque::new(),
+        });
+        for loading in [false, true] {
+            if loading {
+                app.start_history_job(
+                    LoadKind::More,
+                    auth::PromptMode::Silent,
+                    |_| (),
+                    |_, ()| Ok(()),
+                )
+                .unwrap();
+            }
+            for (chinese, filter, container, count) in [
+                (false, "", "log-list", "Showing 2"),
+                (true, "", "log-list", "已显示 2 条"),
+                (false, "docs", "log-list", "1 of 2 loaded"),
+                (true, "docs", "log-list", "匹配 1 / 2 条"),
+                (false, "absent", "log-empty-state", "0 of 2 loaded"),
+                (true, "absent", "log-empty-state", "匹配 0 / 2 条"),
+            ] {
+                app.chinese = chinese;
+                app.history.set_filter(filter);
+                let nodes = app.history_nodes(Page::Dock, Size::default());
+                let children = node(&nodes, container)["children"].as_array().unwrap();
+                if !filter.is_empty() {
+                    assert_eq!(children.len(), 2);
+                    assert_eq!(children[1]["center"], true);
+                    let search = &children[1]["children"][0];
+                    assert_eq!(search["id"], "log-remote-search");
+                    let label = if chinese {
+                        "在仓库中搜索"
+                    } else {
+                        "Search repository"
+                    };
+                    assert_eq!(
+                        search["spans"],
+                        json!([format!("{count} · "), {"text":label,"link":"log-search-remote"}])
+                    );
+                } else if loading {
+                    let label = if chinese {
+                        "正在加载更多…"
+                    } else {
+                        "Loading more…"
+                    };
+                    assert_eq!(
+                        node(children, "log-loading-more")["children"][1]["text"],
+                        format!("{count} · {label}")
+                    );
+                } else {
+                    let label = if chinese { "加载更多" } else { "Load more" };
+                    let spans = &children[1]["children"][0]["spans"];
+                    assert_eq!(
+                        *spans,
+                        json!([format!("{count} · "), {"text":label,"link":"log-more"}])
+                    );
+                }
+            }
+        }
+        app.shutdown();
     }
 
     #[test]

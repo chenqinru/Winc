@@ -41,6 +41,9 @@ fn svn_error_reason(error: &str, chinese: bool) -> Option<&str> {
     let key = match classify(error) {
         Failure::Upgrade => Some("svnErrorUpgrade"),
         Failure::Forbidden => Some("svnErrorForbidden"),
+        _ if has_code(&["E195020"]) || message.contains("mixed-revision working copy") => {
+            Some("svnErrorMixedRevision")
+        }
         _ if has_code(&["E155011", "E160028", "E170004"]) || message.contains("out of date") => {
             Some("svnErrorOutOfDate")
         }
@@ -77,7 +80,7 @@ fn is_svn_error(error: &str) -> bool {
         })
 }
 
-fn error_codes(error: &str) -> impl Iterator<Item = &str> {
+pub(super) fn error_codes(error: &str) -> impl Iterator<Item = &str> {
     error
         .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
         .filter(|word| word.starts_with('E') && diagnostic_code(word))
@@ -147,6 +150,14 @@ mod tests {
                 ][..],
                 "Working copy is out of date. Update first",
                 "工作副本已过期，请先更新",
+            ),
+            (
+                &[
+                    "E195020",
+                    "svn: Cannot merge into mixed-revision working copy [1:2]",
+                ],
+                "Working copy has mixed revisions; update first",
+                "工作副本包含混合修订，请先更新后再合并",
             ),
             (
                 &["E155015", "svn: 'file' remains in conflict"],

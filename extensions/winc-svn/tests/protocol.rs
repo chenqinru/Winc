@@ -913,6 +913,18 @@ impl Plugin {
         locale: &str,
         capabilities: Value,
     ) -> Self {
+        Self::start_initialized(
+            workspace,
+            state,
+            json!({"locale":locale,"capabilities":capabilities}),
+        )
+    }
+
+    fn start_initialized(
+        workspace: &std::path::Path,
+        state: &std::path::Path,
+        mut params: Value,
+    ) -> Self {
         let mut child = Command::new(env!("CARGO_BIN_EXE_winc-svn"))
             .env("WINC_SVN_STATE_DIR", state)
             .stdin(Stdio::piped())
@@ -934,10 +946,8 @@ impl Plugin {
             input,
             messages,
         };
-        plugin.notify(
-            "winc/initialize",
-            json!({"workspace":{"path":workspace},"locale":locale,"capabilities":capabilities}),
-        );
+        params["workspace"] = json!({"path":workspace});
+        plugin.notify("winc/initialize", params);
         plugin
     }
 
@@ -1136,6 +1146,53 @@ fn scope_follows_discovery_removal_addition_and_workspace_switches() {
     assert_eq!(plugin.next("winc/setScope")["params"], empty);
     plugin.notify("winc/workspaceChanged", json!({"path":workspace}));
     assert_eq!(plugin.next("winc/setScope")["params"], managed);
+    plugin.finish();
+}
+
+#[test]
+fn repository_scan_depth_limits_discovery_and_updates_immediately() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("workspace");
+    create_copy(temp.path(), "shallow-repo", &workspace.join("shallow"));
+    create_copy(
+        temp.path(),
+        "deep-repo",
+        &workspace.join("projects/team/deep"),
+    );
+    let mut plugin = Plugin::start_initialized(
+        &workspace,
+        &temp.path().join("state"),
+        json!({"settings":{"repositoryScanDepth":1}}),
+    );
+    let check_scope = |frame: Value, expected: &[&str]| {
+        let roots = frame["params"]["roots"].as_array().unwrap();
+        assert_eq!(roots.len(), expected.len(), "{frame}");
+        for path in expected {
+            assert!(
+                roots
+                    .iter()
+                    .any(|root| { std::path::Path::new(root.as_str().unwrap()).ends_with(path) }),
+                "missing {path}: {frame}"
+            );
+        }
+    };
+    check_scope(plugin.next("winc/setScope"), &["workspace/shallow"]);
+    plugin.notify(
+        "winc/settingsChanged",
+        json!({"settings":{"repositoryScanDepth":3}}),
+    );
+    check_scope(
+        plugin.next("winc/setScope"),
+        &["workspace/shallow", "workspace/projects/team/deep"],
+    );
+    plugin.notify(
+        "winc/settingsChanged",
+        json!({"settings":{"repositoryScanDepth":1}}),
+    );
+    check_scope(plugin.next("winc/setScope"), &["workspace/shallow"]);
     plugin.finish();
 }
 
@@ -1844,6 +1901,142 @@ fn svnserve_session_credentials_cross_repositories_log_and_diff_jobs() {
     let output = plugin.render("output").to_string();
     assert!(output.contains("SVN access forbidden · admin"), "{output}");
     assert!(!output.contains(TEST_SVN_PASSWORD) && !output.contains(replacement));
+    plugin.finish();
+}
+
+#[test]
+fn history_parallel_log_retries_through_one_svnserve_login_for_multiple_repositories() {
+    if !auth_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let workspace = root.join("working");
+    fs::create_dir(&workspace).unwrap();
+    let realm = format!(
+        "Log fixture {}",
+        root.file_name().unwrap().to_string_lossy()
+    );
+    for repository in ["alpha", "beta"] {
+        secure_repository(root, repository, &realm, TEST_SVN_PASSWORD);
+    }
+    let server = AuthServer::start(root);
+    for repository in ["alpha", "beta"] {
+        server.checkout(repository, &workspace.join(repository), TEST_SVN_PASSWORD);
+    }
+
+    let mut plugin = Plugin::start(&workspace, &root.join("state"));
+    plugin.open_changes();
+    plugin.click("changes", "history");
+    let open = no_auth_prompt(&plugin, |frame| frame["method"] == "winc/runCommand");
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":800,"height":400}),
+    );
+    plugin.answer(&open, json!({"ran":true}));
+    authenticate(&mut plugin, "alpha", "", TEST_SVN_PASSWORD);
+    let history = no_auth_prompt(&plugin, |frame| {
+        assert_ne!(frame["method"], "winc/notify", "{frame}");
+        find_node(&frame["params"]["nodes"], "log-entries").is_some()
+    });
+    let rows = page_node(&history, "log-entries")["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(rows.len(), 4);
+    for repository in ["alpha", "beta"] {
+        let entries = rows
+            .iter()
+            .filter(|row| row["detail"].as_str().unwrap().ends_with(repository));
+        let titles: Vec<_> = entries.map(|row| row["text"].as_str().unwrap()).collect();
+        assert_eq!(titles, ["r2 · remote revision", "r1 · seed"]);
+    }
+
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = no_auth_prompt(&plugin, |frame| {
+        frame["method"] == "winc/render" && frame["params"]["page"] == "output"
+    });
+    let logs: Vec<_> = output["params"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|node| node["text"].as_str())
+        .flat_map(str::lines)
+        .filter(|line| line.starts_with("$ svn log --xml --verbose --limit 40 -r "))
+        .map(|line| {
+            line.split_once(" · ")
+                .unwrap()
+                .0
+                .rsplit('/')
+                .next()
+                .unwrap()
+        })
+        .collect();
+    // Each repository challenges once, then succeeds with the shared login.
+    // The discarded parallel attempts never appear in the command log.
+    assert_eq!(
+        logs,
+        ["beta@HEAD", "beta@HEAD", "alpha@HEAD", "alpha@HEAD"],
+        "{output}"
+    );
+    plugin.finish();
+}
+
+#[test]
+fn history_parallel_cat_retries_through_one_svnserve_login() {
+    if !auth_available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let copy = root.join("copy");
+    let realm = format!(
+        "Diff fixture {}",
+        root.file_name().unwrap().to_string_lossy()
+    );
+    secure_repository(root, "repo", &realm, TEST_SVN_PASSWORD);
+    let config = root.join("repo/conf/svnserve.conf");
+    let restricted = fs::read_to_string(&config).unwrap();
+    fs::write(
+        &config,
+        restricted.replace("anon-access = none", "anon-access = read"),
+    )
+    .unwrap();
+    fs::write(root.join("repo/conf/authz"), "[/]\n* = r\nfixture = rw\n").unwrap();
+    let server = AuthServer::start(root);
+    server.checkout("repo", &copy, TEST_SVN_PASSWORD);
+
+    let mut plugin = Plugin::start(&copy, &root.join("state"));
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":800,"height":400}),
+    );
+    let history = no_auth_prompt(&plugin, |frame| {
+        find_node(&frame["params"]["nodes"], "log-changes").is_some()
+    });
+    let file = group(page_node(&history, "log-changes"), "client.txt");
+    // Let the history load anonymously, then require credentials for both cat commands.
+    fs::write(&config, restricted).unwrap();
+    plugin.notify(
+        "winc/click",
+        json!({"page":"history","id":"log-changes","item":file["id"]}),
+    );
+    authenticate(&mut plugin, "copy", "", TEST_SVN_PASSWORD);
+    let diff = no_auth_prompt(&plugin, |frame| frame["method"] == "winc/showDiff");
+    assert_eq!(diff["params"]["left"]["text"], "before\n");
+    assert_eq!(diff["params"]["right"]["text"], "after\n");
+    plugin.answer(&diff, json!({}));
+
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = no_auth_prompt(&plugin, |frame| {
+        frame["method"] == "winc/render" && frame["params"]["page"] == "output"
+    });
+    let cats: Vec<_> = revision_cat_lines(&output)
+        .into_iter()
+        .map(|line| line.split_ascii_whitespace().nth(4).unwrap())
+        .collect();
+    // The abandoned parallel attempts stay out of the log. The serial left side
+    // runs once to challenge and once after login; the right side reuses the session.
+    assert_eq!(cats, ["2", "1", "1"], "{output}");
     plugin.finish();
 }
 
@@ -2765,10 +2958,7 @@ fn unversioned_items_require_confirmation_before_permanent_deletion() {
     let repo = first_repo(&initial);
     let scheduled = group(group(repo, "Changes"), "scheduled.txt");
     assert_eq!(scheduled["mark"], "deleted");
-    assert_text_menu(
-        scheduled,
-        &["diff", "open-file", "file-history", "changelist", "revert"],
-    );
+    assert_text_menu(scheduled, &["diff", "file-history", "changelist", "revert"]);
     let unversioned = group(repo, "Unversioned");
     let scratch = group(unversioned, "scratch.txt");
     assert_text_menu(
@@ -2858,8 +3048,8 @@ fn unversioned_items_require_confirmation_before_permanent_deletion() {
     plugin.finish();
 }
 
-#[cfg(unix)]
 #[test]
+#[cfg(any(unix, windows))]
 fn deleting_an_unversioned_symlink_preserves_the_external_directory() {
     if !available() {
         return;
@@ -2871,7 +3061,16 @@ fn deleting_an_unversioned_symlink_preserves_the_external_directory() {
     fs::create_dir(&outside).unwrap();
     fs::write(outside.join("keep.txt"), "outside the working copy\n").unwrap();
     let link = copy.join("link");
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&outside, &link).unwrap();
+    #[cfg(windows)]
+    if let Err(error) = std::os::windows::fs::symlink_dir(&outside, &link) {
+        if error.raw_os_error() == Some(1314) {
+            // Windows requires Developer Mode or permission to create symlinks.
+            return;
+        }
+        panic!("create directory symlink: {error}");
+    }
 
     let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
     let initial = plugin.open_changes();
@@ -2901,6 +3100,84 @@ fn deleting_an_unversioned_symlink_preserves_the_external_directory() {
         fs::read_to_string(outside.join("keep.txt")).unwrap(),
         "outside the working copy\n"
     );
+    plugin.finish();
+}
+
+#[test]
+fn unversioned_deletion_protects_nested_and_new_working_copies() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let url = repo_url(&temp.path().join("repo"));
+    fs::create_dir(copy.join("container")).unwrap();
+    svn(&copy, "svn", &["checkout", &url, "container/nested"]);
+    fs::create_dir(copy.join("scratch")).unwrap();
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let initial = plugin.open_changes();
+    let unversioned = group(first_repo(&initial), "Unversioned");
+    plugin.row_action(group(unversioned, "container"), "delete-unversioned");
+    plugin.until(|frame| {
+        assert_ne!(frame["method"], "winc/showPick", "{frame}");
+        frame["method"] == "winc/render" && frame["params"]["page"] == "changes"
+    });
+    assert!(copy.join("container/nested/.svn/wc.db").is_file());
+
+    plugin.row_action(group(unversioned, "scratch"), "delete-unversioned");
+    let ask = plugin.next("winc/showPick");
+    svn(&copy, "svn", &["checkout", &url, "scratch"]);
+    plugin.answer(&ask, json!({"index":1}));
+    let refreshed = plugin.settled("changes");
+    assert!(copy.join("scratch/.svn/wc.db").is_file());
+    assert_eq!(
+        group(group(first_repo(&refreshed), "Unversioned"), "scratch")["mark"],
+        "untracked"
+    );
+    plugin.finish();
+}
+
+#[test]
+#[cfg(unix)]
+fn unversioned_deletion_keeps_the_plugin_responsive_during_revalidation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let file = copy.join("scratch.txt");
+    fs::write(&file, "unversioned\n").unwrap();
+    let hold = copy.join(".hold-status");
+    fs::write(&hold, "").unwrap();
+    let wrapper = temp.path().join("held-svn");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nif [ \"$1\" = status ] && [ \"$4\" = immediates ]; then\n  while [ -f .hold-status ]; do sleep 0.05; done\nfi\nexec svn \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    plugin.notify(
+        "winc/settingsChanged",
+        json!({"settings":{"svnPath":wrapper}}),
+    );
+    let initial = plugin.open_changes();
+    let row = group(group(first_repo(&initial), "Unversioned"), "scratch.txt");
+    plugin.row_action(row, "delete-unversioned");
+    confirm(&mut plugin);
+    plugin.status("Deleting unversioned item (copy)…");
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    plugin.render("output");
+    assert!(file.is_file());
+    fs::remove_file(hold).unwrap();
+    plugin.settled("changes");
+    assert!(!file.exists());
     plugin.finish();
 }
 
@@ -3074,7 +3351,6 @@ fn commit_schedules_only_selected_missing_paths() {
     }
     svn(&copy, "svn", &["add", "missing.txt", "edit.txt", "tree"]);
     svn(&copy, "svn", &["commit", "-m", "seed"]);
-    svn(&copy, "svn", &["changelist", "review", "missing.txt"]);
     fs::remove_file(copy.join("missing.txt")).unwrap();
 
     let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
@@ -3093,21 +3369,36 @@ fn commit_schedules_only_selected_missing_paths() {
     let initial = plugin.open_changes();
     let repo = first_repo(&initial);
     assert_eq!(repo["items"].as_array().unwrap().len(), 1);
-    let missing_group = group(repo, "Missing");
-    let missing = group(missing_group, "missing.txt");
+    let missing = group(group(repo, "Changes"), "missing.txt");
     assert_eq!(missing["mark"], "deleted");
     assert_eq!(missing["checked"], false);
     assert_text_menu(
         missing,
-        &["diff", "open-file", "file-history", "revert", "delete"],
+        &["diff", "file-history", "changelist", "revert", "delete"],
     );
     assert_eq!(page_node(&initial, "commit")["text"], "Commit (0)");
-    plugin.checked(missing_group, true);
+    plugin.row_action(missing, "changelist");
+    let prompt = plugin.next("winc/showInput");
+    plugin.answer(&prompt, json!({"value":"review"}));
+    let moved = plugin.settled("changes");
+    let review = group(first_repo(&moved), "review");
+    assert_text_menu(
+        group(review, "missing.txt"),
+        &[
+            "diff",
+            "file-history",
+            "changelist",
+            "unchangelist",
+            "revert",
+            "delete",
+        ],
+    );
+    plugin.checked(review, true);
     let selected = plugin.settled("changes");
     assert_eq!(page_node(&selected, "commit")["text"], "Commit (1)");
     plugin.click("changes", "refresh");
     let refreshed = plugin.settled("changes");
-    let missing = group(group(first_repo(&refreshed), "Missing"), "missing.txt");
+    let missing = group(group(first_repo(&refreshed), "review"), "missing.txt");
     assert_eq!(missing["checked"], true);
 
     plugin.click("changes", "generate-message");
@@ -3133,23 +3424,34 @@ fn commit_schedules_only_selected_missing_paths() {
     plugin.click("changes", "refresh");
     let refreshed = plugin.settled("changes");
     let repo = first_repo(&refreshed);
+    assert_eq!(repo["items"].as_array().unwrap().len(), 1);
     let changes = group(repo, "Changes");
-    assert_eq!(changes["count"], 1);
-    assert_eq!(changes["items"][0]["text"], "edit.txt");
+    assert_eq!(changes["count"], 4);
+    let edit = group(changes, "edit.txt");
+    assert_text_menu(
+        edit,
+        &[
+            "diff",
+            "open-file",
+            "file-history",
+            "changelist",
+            "revert",
+            "delete",
+        ],
+    );
+    for name in ["tree", "keep.txt", "remove.txt"] {
+        assert_eq!(group(changes, name)["checked"], false);
+    }
     plugin.checked(changes, true);
     let selected = plugin.settled("changes");
-    assert_eq!(page_node(&selected, "commit")["text"], "Commit (1)");
-    let missing = group(first_repo(&selected), "Missing");
-    assert_eq!(group(missing, "tree")["checked"], false);
-    assert_eq!(group(missing, "keep.txt")["checked"], false);
-    assert_eq!(group(missing, "remove.txt")["checked"], false);
+    assert_eq!(page_node(&selected, "commit")["text"], "Commit (4)");
     plugin.checked(changes, false);
     plugin.settled("changes");
 
     plugin.click("changes", "path-layout");
     let tree = plugin.settled("changes");
-    let missing = group(first_repo(&tree), "Missing");
-    let folder = group(missing, "tree");
+    let changes = group(first_repo(&tree), "Changes");
+    let folder = group(changes, "tree");
     assert_eq!(folder["checked"], false);
     plugin.checked(folder, true);
     let selected = plugin.settled("changes");
@@ -3177,15 +3479,11 @@ fn commit_schedules_only_selected_missing_paths() {
     let all = plugin.settled("changes");
     assert_eq!(page_node(&all, "commit")["text"], "Commit (3)");
     let changes = group(first_repo(&all), "Changes");
-    plugin.checked(changes, false);
+    let edit = group(changes, "edit.txt");
+    plugin.checked(edit, false);
     let only_missing = plugin.settled("changes");
     assert_eq!(page_node(&only_missing, "commit")["text"], "Commit (2)");
-    plugin.checked(group(first_repo(&only_missing), "Missing"), false);
-    let none = plugin.settled("changes");
-    assert_eq!(page_node(&none, "commit")["text"], "Commit (0)");
-    plugin.checked(group(first_repo(&none), "Changes"), true);
-    plugin.settled("changes");
-    plugin.checked(group(first_repo(&none), "Missing"), true);
+    plugin.checked(edit, true);
     let selected = plugin.settled("changes");
     assert_eq!(page_node(&selected, "commit")["text"], "Commit (3)");
     submit(
@@ -3205,7 +3503,137 @@ fn commit_schedules_only_selected_missing_paths() {
 }
 
 #[test]
-fn missing_group_and_folder_revert_only_their_nonconflicting_paths() {
+fn removal_checkboxes_follow_descendants_across_changelists_and_preserve_unchecked_files() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let url = repo_url(&temp.path().join("repo"));
+    let retained = "missing/keep/inner/retained.txt";
+    let scheduled = "deleted/nested/scheduled.txt";
+    for path in [
+        retained,
+        scheduled,
+        "missing/submit.txt",
+        "missing/conflict.txt",
+    ] {
+        let file = copy.join(path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, "base\n").unwrap();
+    }
+    svn(&copy, "svn", &["add", "missing", "deleted"]);
+    svn(&copy, "svn", &["commit", "-m", "seed"]);
+    svn(temp.path(), "svn", &["checkout", &url, "peer"]);
+    let peer = temp.path().join("peer");
+    svn(&peer, "svn", &["delete", "missing/conflict.txt"]);
+    svn(&peer, "svn", &["commit", "-m", "remove conflict victim"]);
+    fs::write(copy.join("missing/conflict.txt"), "local edit\n").unwrap();
+    svn(&copy, "svn", &["update"]);
+    svn(&copy, "svn", &["changelist", "review", retained, scheduled]);
+
+    let untracked = copy.join("deleted/local.txt");
+    fs::write(&untracked, "keep unversioned\n").unwrap();
+    svn(&copy, "svn", &["delete", "--keep-local", "deleted"]);
+    fs::remove_dir_all(copy.join("missing")).unwrap();
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let initial = plugin.open_changes();
+    let repo = first_repo(&initial);
+    let changes = group(repo, "Changes");
+    let deleted = group(changes, "deleted");
+    let missing = group(changes, "missing");
+    let review = group(repo, "review");
+    let deleted_child = group(review, "scheduled.txt");
+    let missing_child = group(review, "retained.txt");
+
+    plugin.checked(deleted, true);
+    let selected = plugin.settled("changes");
+    let repo = first_repo(&selected);
+    assert_eq!(group(group(repo, "Changes"), "deleted")["checked"], true);
+    assert_eq!(
+        group(group(repo, "review"), "scheduled.txt")["checked"],
+        true
+    );
+    assert_eq!(
+        group(group(repo, "Unversioned"), "local.txt")["checked"],
+        false
+    );
+    assert_eq!(page_node(&selected, "commit")["text"], "Commit (2)");
+
+    plugin.checked(deleted_child, false);
+    let cleared = plugin.settled("changes");
+    assert_eq!(
+        group(group(first_repo(&cleared), "Changes"), "deleted")["checked"],
+        false
+    );
+    assert_eq!(page_node(&cleared, "commit")["text"], "Commit (0)");
+
+    plugin.checked(missing, true);
+    let selected = plugin.settled("changes");
+    let repo = first_repo(&selected);
+    for name in ["missing", "keep", "inner", "submit.txt"] {
+        assert_eq!(group(group(repo, "Changes"), name)["checked"], true);
+    }
+    assert_eq!(
+        group(group(repo, "review"), "retained.txt")["checked"],
+        true
+    );
+    let conflict = group(group(repo, "Conflicts"), "conflict.txt");
+    assert_eq!(conflict["mark"], "conflict");
+    assert!(conflict.get("checked").is_none());
+    assert_eq!(page_node(&selected, "commit")["text"], "Commit (5)");
+
+    let assert_only_sibling = |frame: &Value| {
+        let repo = first_repo(frame);
+        let changes = group(repo, "Changes");
+        for name in ["missing", "keep", "inner"] {
+            assert_eq!(group(changes, name)["checked"], false);
+        }
+        assert_eq!(group(changes, "submit.txt")["checked"], true);
+        assert_eq!(
+            group(group(repo, "review"), "retained.txt")["checked"],
+            false
+        );
+        assert_eq!(page_node(frame, "commit")["text"], "Commit (1)");
+    };
+    plugin.checked(missing_child, false);
+    assert_only_sibling(&plugin.settled("changes"));
+
+    plugin.checked(missing, true);
+    plugin.settled("changes");
+    plugin.click("changes", "path-layout");
+    let tree = plugin.settled("changes");
+    let folder = group(group(first_repo(&tree), "review"), "missing/keep/inner");
+    assert_eq!(folder["checked"], true);
+    plugin.checked(folder, false);
+    let cleared = plugin.settled("changes");
+    assert_eq!(page_node(&cleared, "commit")["text"], "Commit (1)");
+    plugin.click("changes", "path-layout");
+    assert_only_sibling(&plugin.settled("changes"));
+
+    plugin.notify(
+        "winc/submit",
+        json!({"page":"changes","id":"message","value":"Remove just the selected sibling"}),
+    );
+    confirm(&mut plugin);
+    assert_eq!(
+        plugin.next("winc/notify")["params"]["message"],
+        "Committed to SVN"
+    );
+    let contents = svn(temp.path(), "svn", &["list", "-R", &url]);
+    assert!(!contents.lines().any(|name| name == "missing/submit.txt"));
+    assert!(contents.lines().any(|name| name == retained));
+    assert!(contents.lines().any(|name| name == scheduled));
+    assert!(untracked.is_file());
+    let status = svn(&copy, "svn", &["status", "--xml", "missing/conflict.txt"]);
+    assert!(status.contains("tree-conflicted=\"true\""), "{status}");
+    plugin.finish();
+}
+
+#[test]
+fn changes_group_and_folder_revert_missing_and_other_nonconflicting_paths() {
     if !available() {
         return;
     }
@@ -3259,11 +3687,10 @@ fn missing_group_and_folder_revert_only_their_nonconflicting_paths() {
     let conflict = group(group(repo, "冲突"), "conflict.txt");
     assert_eq!(conflict["mark"], "conflict");
     assert!(conflict.get("checked").is_none());
-    assert_eq!(group(repo, "缺失")["count"], 3);
-    assert_eq!(
-        group(group(repo, "已修改"), "scheduled.txt")["mark"],
-        "deleted"
-    );
+    assert_eq!(repo["items"].as_array().unwrap().len(), 2);
+    let changes = group(repo, "已修改");
+    assert_eq!(changes["count"], 5);
+    assert_eq!(group(changes, "scheduled.txt")["mark"], "deleted");
     plugin.checked(conflict, true);
     let rejected = plugin.settled("changes");
     assert_eq!(page_node(&rejected, "commit")["text"], "提交 (0)");
@@ -3275,9 +3702,12 @@ fn missing_group_and_folder_revert_only_their_nonconflicting_paths() {
 
     plugin.click("changes", "path-layout");
     let tree = plugin.settled("changes");
-    let missing = group(first_repo(&tree), "缺失");
-    let folder = group(missing, "src");
-    assert_text_menu(folder, &["folder-history", "revert-group"]);
+    let changes = group(first_repo(&tree), "已修改");
+    let folder = group(changes, "src");
+    assert_text_menu(
+        folder,
+        &["folder-history", "changelist-group", "revert-group"],
+    );
     plugin.row_action(folder, "revert-group");
     let prompt = plugin.next("winc/showConfirm");
     assert_eq!(prompt["params"]["title"], "还原此目录改动？");
@@ -3285,7 +3715,7 @@ fn missing_group_and_folder_revert_only_their_nonconflicting_paths() {
         prompt["params"]["detail"]
             .as_str()
             .unwrap()
-            .contains("\n缺失 (1)\n")
+            .contains("\n已修改 (3)\n")
     );
     plugin.answer(&prompt, json!({"confirmed":true}));
     assert_eq!(
@@ -3300,10 +3730,10 @@ fn missing_group_and_folder_revert_only_their_nonconflicting_paths() {
 
     plugin.click("changes", "refresh");
     let tree = plugin.settled("changes");
-    let missing = group(first_repo(&tree), "缺失");
-    assert_eq!(missing["count"], 2);
-    assert_text_menu(missing, &["revert-group"]);
-    plugin.row_action(missing, "revert-group");
+    let changes = group(first_repo(&tree), "已修改");
+    assert_eq!(changes["count"], 2);
+    assert_text_menu(changes, &["changelist-group", "revert-group"]);
+    plugin.row_action(changes, "revert-group");
     let prompt = plugin.next("winc/showConfirm");
     assert_eq!(prompt["params"]["title"], "还原此分组的改动？");
     plugin.answer(&prompt, json!({"confirmed":true}));
@@ -3317,9 +3747,12 @@ fn missing_group_and_folder_revert_only_their_nonconflicting_paths() {
     );
     assert_eq!(
         fs::read_to_string(copy.join("src/modified.txt")).unwrap(),
-        "modified\n"
+        "base src/modified.txt\n"
     );
-    assert!(svn(&copy, "svn", &["status", "src/scheduled.txt"]).starts_with('D'));
+    assert_eq!(
+        fs::read_to_string(copy.join("src/scheduled.txt")).unwrap(),
+        "base src/scheduled.txt\n"
+    );
     assert!(!copy.join("src/conflict.txt").exists());
     assert!(
         svn(&copy, "svn", &["status", "--xml", "src/conflict.txt"])
@@ -4690,7 +5123,7 @@ fn history_exports_selected_svn_revisions_as_a_directory_zip() {
 }
 
 #[test]
-fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
+fn history_local_filter_shows_one_search_link_and_normal_log_can_load_more() {
     if !available() {
         return;
     }
@@ -4722,7 +5155,6 @@ fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
         let list = page_node(rendered, container)["children"]
             .as_array()
             .unwrap();
-        assert_eq!(list.len(), 2);
         assert_eq!(
             list[1],
             json!({"type":"box","center":true,"children":[
@@ -4731,6 +5163,21 @@ fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
                 ]}
             ]})
         );
+    };
+    let assert_search = |rendered: &Value, container, count, label| {
+        let list = page_node(rendered, container)["children"]
+            .as_array()
+            .unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[1]["center"], true);
+        assert_eq!(list[1]["children"][0]["id"], "log-remote-search");
+        assert_eq!(list[1]["children"][0]["muted"], true);
+        assert_eq!(
+            list[1]["children"][0]["spans"],
+            json!([count, {"text":label,"link":"log-search-remote"}])
+        );
+        assert!(find_node(&rendered["params"]["nodes"], "log-pagination").is_none());
+        assert!(!rendered.to_string().contains(r#""link":"log-more""#));
     };
     let loading = plugin.render("history");
     assert_eq!(
@@ -4755,7 +5202,12 @@ fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
         page_node(&by_author, "log-entries"),
         page_node(&first, "log-entries")
     );
-    assert_pagination(&by_author, "log-list", "Showing 40 · ");
+    assert_search(
+        &by_author,
+        "log-list",
+        "40 of 40 loaded · ",
+        "Search repository",
+    );
     plugin.click("history", "log-refresh");
     let refreshing = plugin.render("history");
     assert_eq!(
@@ -4770,7 +5222,18 @@ fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
     );
     let stacked = plugin.settled("history");
     assert!(find_node(&stacked["params"]["nodes"], "log-columns").is_none());
-    assert_pagination(&stacked, "log-list", "Showing 40 · ");
+    assert_search(
+        &stacked,
+        "log-list",
+        "40 of 40 loaded · ",
+        "Search repository",
+    );
+    plugin.notify(
+        "winc/input",
+        json!({"page":"history","id":"log-filter","value":"r41"}),
+    );
+    let partial = plugin.settled("history");
+    assert_search(&partial, "log-list", "1 of 40 loaded · ", "Go to r41");
     plugin.notify(
         "winc/input",
         json!({"page":"history","id":"log-filter","value":"r1"}),
@@ -4786,23 +5249,518 @@ fn history_pagination_link_counts_visible_revisions_and_loads_the_next_page() {
         }
     };
     assert_empty(&filtered);
-    assert_pagination(&filtered, "log-empty-state", "Showing 0 · ");
+    assert_search(
+        &filtered,
+        "log-empty-state",
+        "0 of 40 loaded · ",
+        "Go to r1",
+    );
+    plugin.notify(
+        "winc/input",
+        json!({"page":"history","id":"log-filter","value":""}),
+    );
+    assert_pagination(&plugin.settled("history"), "log-list", "Showing 40 · ");
     plugin.click("history", "log-more");
     let loading = plugin.render("history");
-    assert_empty(&loading);
     assert_eq!(
         page_node(&loading, "log-loading-more")["children"],
         json!([
             {"type":"progress","kind":"spinner"},
-            {"type":"text","muted":true,"text":"Showing 0 · Loading more…"}
+            {"type":"text","muted":true,"text":"Showing 40 · Loading more…"}
         ])
     );
     assert!(find_node(&loading["params"]["nodes"], "log-pagination").is_none());
     let last = plugin.settled("history");
     let rows = page_node(&last, "log-entries")["items"].as_array().unwrap();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["text"], "r1 · Create directory");
+    assert_eq!(rows.len(), 41);
+    assert_eq!(rows[40]["text"], "r1 · Create directory");
     assert!(find_node(&last["params"]["nodes"], "log-pagination").is_none());
+    plugin.finish();
+}
+
+#[test]
+fn history_searches_earlier_revisions_and_jumps_across_repositories() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("work");
+    let alpha = workspace.join("alpha");
+    let beta = workspace.join("beta");
+    create_copy(temp.path(), "repo-alpha", &alpha);
+    create_copy(temp.path(), "repo-beta", &beta);
+    create_copy(temp.path(), "repo-empty", &workspace.join("empty"));
+    let url = repo_url(&temp.path().join("repo-alpha"));
+    fs::write(alpha.join("--legacy.txt"), "first\n").unwrap();
+    svn(&alpha, "svn", &["add", "--", "--legacy.txt"]);
+    svn(&alpha, "svn", &["commit", "-m", "Ancient-entry seed"]);
+    fs::write(alpha.join("--legacy.txt"), "second\n").unwrap();
+    svn(&alpha, "svn", &["commit", "-m", "Update text"]);
+    for revision in 3..=15 {
+        let path = format!("{url}/dir-{revision}");
+        let message = format!("Alpha {revision}");
+        svn(temp.path(), "svn", &["mkdir", &path, "-m", &message]);
+    }
+    let beta_url = repo_url(&temp.path().join("repo-beta"));
+    for revision in 1..=2 {
+        let path = format!("{beta_url}/dir-{revision}");
+        let message = if revision == 2 {
+            "Alpha in beta"
+        } else {
+            "Beta entry"
+        };
+        svn(temp.path(), "svn", &["mkdir", &path, "-m", message]);
+    }
+
+    let mut plugin = Plugin::start_initialized(
+        &workspace,
+        &temp.path().join("state"),
+        json!({"locale":"en-US","settings":{"logPageSize":10}}),
+    );
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","tab":7,"width":1200,"height":500}),
+    );
+    let first = plugin.settled("history");
+    let assert_normal_page = |frame: &Value| {
+        assert!(find_node(&frame["params"]["nodes"], "log-search-banner").is_none());
+        assert!(find_node(&frame["params"]["nodes"], "log-search-footer").is_none());
+        assert_eq!(
+            page_node(frame, "log-entries")["items"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10
+        );
+        assert!(find_node(&frame["params"]["nodes"], "log-pagination").is_some());
+    };
+    assert_normal_page(&first);
+    let change_filter = |plugin: &mut Plugin, value: &str| {
+        plugin.notify(
+            "winc/input",
+            json!({"page":"history","tab":7,"id":"log-filter","value":value}),
+        );
+        plugin.settled("history")
+    };
+    let submit_search = |plugin: &mut Plugin, value: &str| {
+        plugin.notify(
+            "winc/submit",
+            json!({"page":"history","tab":7,"id":"log-filter","value":value}),
+        );
+    };
+    let settled_search = |plugin: &Plugin, query: &str, shown: usize, has_more: bool| {
+        let result = plugin.until(|frame| {
+            assert_ne!(frame["method"], "winc/notify", "{frame}");
+            frame["method"] == "winc/render"
+                && frame["params"]["page"] == "history"
+                && find_node(&frame["params"]["nodes"], "cancel-job").is_none()
+        });
+        assert_eq!(page_node(&result, "log-filter")["value"], query);
+        let container = if shown == 0 {
+            "log-empty-state"
+        } else {
+            "log-list"
+        };
+        let children = page_node(&result, container)["children"]
+            .as_array()
+            .unwrap();
+        let footer = children.last().unwrap();
+        assert_eq!(footer["center"], true);
+        assert_eq!(footer["children"][0]["id"], "log-search-footer");
+        let link = json!({"text":"Back to log","link":"log-clear-search"});
+        let spans = if shown == 0 {
+            json!([link])
+        } else if has_more {
+            json!([format!("{shown} found · "), {"text":"Load more","link":"log-more"}, " · ", link])
+        } else {
+            json!([format!("{shown} found · "), link])
+        };
+        assert_eq!(footer["children"][0]["spans"], spans);
+        for id in ["log-pagination", "log-remote-search", "log-search-banner"] {
+            assert!(
+                find_node(&result["params"]["nodes"], id).is_none(),
+                "{result}"
+            );
+        }
+        result
+    };
+    let log_commands = |plugin: &mut Plugin| {
+        plugin.notify("winc/pageOpened", json!({"page":"output"}));
+        let commands = plugin.render("output")["params"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["text"].as_str())
+            .filter(|text| text.starts_with("$ svn log "))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        plugin.notify("winc/pageClosed", json!({"page":"output"}));
+        commands
+    };
+
+    let empty = change_filter(&mut plugin, "Ancient-entry");
+    assert_eq!(
+        page_node(&empty, "log-empty-state")["children"][0]["text"],
+        "No matching revisions"
+    );
+    assert_eq!(
+        page_node(&empty, "log-remote-search")["spans"],
+        json!(["0 of 10 loaded · ", {"text":"Search repository","link":"log-search-remote"}])
+    );
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = plugin.render("output").to_string();
+    assert!(!output.contains("--search="), "{output}");
+    plugin.notify("winc/pageClosed", json!({"page":"output"}));
+    change_filter(&mut plugin, "");
+    let original_pick = &page_node(&first, "log-entries")["items"][1]["id"];
+    plugin.notify("winc/change", json!({"page":"history","tab":7,"id":"log-entries","property":"selected","value":original_pick}));
+    let original = plugin.settled("history");
+    assert_eq!(
+        page_node(&original, "log-entries")["selected"],
+        *original_pick
+    );
+
+    submit_search(&mut plugin, "  Ancient-entry  ");
+    let match_by_message = settled_search(&plugin, "Ancient-entry", 1, false);
+    let entry = page_node(&match_by_message, "log-entries");
+    assert_eq!(entry["items"].as_array().unwrap().len(), 1);
+    assert_eq!(entry["items"][0]["text"], "r1 · Ancient-entry seed");
+    assert_eq!(entry["selected"], entry["items"][0]["id"]);
+    group(page_node(&match_by_message, "log-changes"), "--legacy.txt");
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = plugin.render("output").to_string();
+    assert_eq!(
+        output
+            .matches("$ svn log --xml --quiet --limit 1 -r HEAD:1")
+            .count(),
+        3,
+        "{output}"
+    );
+    let search = "$ svn log --xml --verbose --search=Ancient-entry -r ";
+    assert_eq!(output.matches(search).count(), 2, "{output}");
+    for range in ["15:1", "2:1"] {
+        assert!(output.contains(&format!("{search}{range}")), "{output}");
+    }
+    plugin.notify("winc/pageClosed", json!({"page":"output"}));
+
+    change_filter(&mut plugin, "--legacy.txt");
+    plugin.click("history", "log-search-remote");
+    let match_by_path = settled_search(&plugin, "--legacy.txt", 2, false);
+    let rows = page_node(&match_by_path, "log-entries");
+    assert_eq!(rows["items"].as_array().unwrap().len(), 2);
+    assert_eq!(rows["items"][0]["text"], "r2 · Update text");
+    let older = &rows["items"][1];
+    plugin.notify("winc/change", json!({"page":"history","tab":7,"id":"log-entries","property":"selected","value":older["id"]}));
+    let picked = plugin.settled("history");
+    assert_eq!(page_node(&picked, "log-entries")["selected"], older["id"]);
+    group(page_node(&picked, "log-changes"), "--legacy.txt");
+    plugin.click("history", "log-refresh");
+    assert_eq!(
+        page_node(
+            &settled_search(&plugin, "--legacy.txt", 2, false),
+            "log-entries"
+        )["items"],
+        rows["items"]
+    );
+
+    let revision = change_filter(&mut plugin, "r11");
+    assert_eq!(
+        page_node(&revision, "log-remote-search")["spans"],
+        json!([{"text":"Go to r11","link":"log-search-remote"}])
+    );
+    plugin.click("history", "log-search-remote");
+    let jump = settled_search(&plugin, "r11", 1, false);
+    let items = page_node(&jump, "log-entries")["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["text"], "r11 · Alpha 11");
+    assert!(items[0]["detail"].as_str().unwrap().ends_with(" · alpha"));
+    assert_eq!(page_node(&jump, "log-detail")["children"][0]["text"], "r11");
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = plugin.render("output").to_string();
+    assert!(output.contains("E160006"), "{output}");
+    assert!(output.contains("--search=--legacy.txt"), "{output}");
+    plugin.notify("winc/pageClosed", json!({"page":"output"}));
+
+    let before = log_commands(&mut plugin);
+    let cleared = change_filter(&mut plugin, "  ");
+    assert_normal_page(&cleared);
+    assert_eq!(page_node(&cleared, "log-filter")["value"], "");
+    assert_eq!(
+        page_node(&cleared, "log-entries"),
+        page_node(&original, "log-entries")
+    );
+    assert_eq!(
+        page_node(&cleared, "log-pagination"),
+        page_node(&original, "log-pagination")
+    );
+    assert_eq!(log_commands(&mut plugin), before);
+
+    submit_search(&mut plugin, "Alpha");
+    let first_search_page = settled_search(&plugin, "Alpha", 10, true);
+    let first_search_items = page_node(&first_search_page, "log-entries")["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(first_search_items.len(), 10);
+    assert_eq!(first_search_items[0]["text"], "r2 · Alpha in beta");
+    assert_eq!(first_search_items[9]["text"], "r7 · Alpha 7");
+    let before = log_commands(&mut plugin);
+    plugin.click("history", "log-more");
+    let loading = plugin.until(|frame| {
+        frame["method"] == "winc/render"
+            && find_node(&frame["params"]["nodes"], "log-loading-more").is_some()
+    });
+    let progress = page_node(&loading, "log-loading-more");
+    assert_eq!(progress["children"][0]["kind"], "spinner");
+    assert_eq!(progress["children"][1]["text"], "10 found · Loading more…");
+    let second_search_page = settled_search(&plugin, "Alpha", 14, false);
+    let search_items = page_node(&second_search_page, "log-entries")["items"]
+        .as_array()
+        .unwrap();
+    assert_eq!(&search_items[..10], first_search_items);
+    for (item, revision) in search_items[10..].iter().zip((3..=6).rev()) {
+        assert_eq!(item["text"], format!("r{revision} · Alpha {revision}"));
+    }
+    assert_eq!(log_commands(&mut plugin), before);
+
+    plugin.click("history", "log-clear-search");
+    let set = plugin.next("winc/setInput");
+    assert_eq!(set["params"]["value"], "");
+    let restored = plugin.settled("history");
+    assert_eq!(
+        page_node(&restored, "log-entries"),
+        page_node(&original, "log-entries")
+    );
+    assert_normal_page(&restored);
+    assert_eq!(log_commands(&mut plugin), before);
+
+    plugin.click("history", "log-more");
+    let full = plugin.settled("history");
+    let full_entries = page_node(&full, "log-entries");
+    assert_eq!(full_entries["items"].as_array().unwrap().len(), 17);
+    assert!(find_node(&full["params"]["nodes"], "log-pagination").is_none());
+    submit_search(&mut plugin, "absent-search-fixture");
+    let empty = settled_search(&plugin, "absent-search-fixture", 0, false);
+    assert_eq!(
+        page_node(&empty, "log-empty-state")["children"][0]["text"],
+        "No matching revisions"
+    );
+    let before = log_commands(&mut plugin);
+    plugin.click("history", "log-clear-search");
+    let set = plugin.next("winc/setInput");
+    assert_eq!(
+        set["params"],
+        json!({"page":"history","tab":7,"id":"log-filter","value":""})
+    );
+    let restored = plugin.settled("history");
+    assert_eq!(page_node(&restored, "log-filter")["value"], "");
+    assert_eq!(page_node(&restored, "log-entries"), full_entries);
+    assert!(find_node(&restored["params"]["nodes"], "log-search-footer").is_none());
+    assert_eq!(log_commands(&mut plugin), before);
+
+    submit_search(&mut plugin, "R11");
+    settled_search(&plugin, "R11", 1, false);
+    submit_search(&mut plugin, "  ");
+    let restored = plugin.settled("history");
+    assert_eq!(page_node(&restored, "log-entries"), full_entries);
+    submit_search(&mut plugin, "r11");
+    settled_search(&plugin, "r11", 1, false);
+    change_filter(&mut plugin, "Alpha");
+    plugin.click("history", "log-refresh");
+    let refreshed = plugin.settled("history");
+    assert!(find_node(&refreshed["params"]["nodes"], "log-search-footer").is_none());
+    assert!(find_node(&refreshed["params"]["nodes"], "log-pagination").is_none());
+    assert_eq!(
+        page_node(&refreshed, "log-remote-search")["spans"],
+        json!(["9 of 10 loaded · ", {"text":"Search repository","link":"log-search-remote"}])
+    );
+    assert_eq!(page_node(&refreshed, "log-filter")["value"], "Alpha");
+    let refreshed = change_filter(&mut plugin, "");
+    submit_search(&mut plugin, "r11");
+    settled_search(&plugin, "r11", 1, false);
+    let restored = change_filter(&mut plugin, "");
+    assert_normal_page(&restored);
+    assert_eq!(
+        page_node(&restored, "log-entries"),
+        page_node(&refreshed, "log-entries")
+    );
+    plugin.finish();
+}
+
+#[test]
+fn history_pagination_uses_the_configured_page_size_on_open_and_refresh() {
+    if !available() {
+        return;
+    }
+    const REVISIONS: usize = 17;
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let url = repo_url(&temp.path().join("repo"));
+    for revision in 1..=REVISIONS {
+        let path = format!("{url}/dir-{revision}");
+        svn(
+            temp.path(),
+            "svn",
+            &["mkdir", &path, "-m", "Create directory"],
+        );
+    }
+
+    let mut plugin = Plugin::start_initialized(
+        &copy,
+        &temp.path().join("state"),
+        json!({"locale":"en-US","settings":{"logPageSize":10}}),
+    );
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":1200,"height":480}),
+    );
+    let assert_page = |frame: &Value, count| {
+        let rows = page_node(frame, "log-entries")["items"].as_array().unwrap();
+        assert_eq!(rows.len(), count);
+        for (row, revision) in rows.iter().zip((1..=REVISIONS).rev()) {
+            assert_eq!(row["text"], format!("r{revision} · Create directory"));
+        }
+        let pagination = find_node(&frame["params"]["nodes"], "log-pagination");
+        if count < REVISIONS {
+            assert_eq!(
+                pagination.unwrap()["spans"],
+                json!([
+                    format!("Showing {count} · "), {"text":"Load more","link":"log-more"}
+                ])
+            );
+        } else {
+            assert!(pagination.is_none());
+        }
+    };
+    assert_page(&plugin.settled("history"), 10);
+    plugin.click("history", "log-more");
+    assert_page(&plugin.settled("history"), REVISIONS);
+
+    plugin.notify(
+        "winc/settingsChanged",
+        json!({"settings":{"logPageSize":12}}),
+    );
+    assert_page(&plugin.settled("history"), REVISIONS);
+    plugin.click("history", "log-refresh");
+    assert_page(&plugin.settled("history"), 12);
+    plugin.click("history", "log-more");
+    assert_page(&plugin.settled("history"), REVISIONS);
+
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = plugin.render("output").to_string();
+    for size in [10, 12] {
+        assert_eq!(
+            output
+                .matches(&format!("$ svn log --xml --verbose --limit {size} -r"))
+                .count(),
+            2,
+            "{output}"
+        );
+    }
+    plugin.finish();
+}
+
+#[test]
+#[cfg(unix)]
+fn history_loads_multiple_repositories_in_parallel_and_pages_the_merged_log() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let workspace = temp.path().join("work");
+    for (repository, revisions) in [("beta", 4), ("alpha", 13), ("offline", 0)] {
+        let name = format!("repo-{repository}");
+        create_copy(temp.path(), &name, &workspace.join(repository));
+        let url = repo_url(&temp.path().join(name));
+        for revision in 1..=revisions {
+            let path = format!("{url}/dir-{revision}");
+            let message = format!("{repository} {revision}");
+            svn(temp.path(), "svn", &["mkdir", &path, "-m", &message]);
+        }
+    }
+    let alpha = repo_url(&temp.path().join("repo-alpha"));
+    svn(&workspace, "svn", &["checkout", &alpha, "alpha-mirror"]);
+
+    let wrapper = temp.path().join("gated-svn");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nif { [ \"$1\" = info ] || [ \"$1\" = log ]; } && [ -f \"../hold-$1\" ]; then\n  : > \"../started-$1-${PWD##*/}\"\n  while [ -f \"../hold-$1\" ]; do sleep 0.02; done\nfi\nexec svn \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut plugin = Plugin::start_initialized(
+        &workspace,
+        &temp.path().join("state"),
+        json!({"locale":"en-US","settings":{"svnPath":wrapper,"logPageSize":10}}),
+    );
+    plugin.open_changes();
+    fs::rename(
+        temp.path().join("repo-offline"),
+        temp.path().join("unavailable"),
+    )
+    .unwrap();
+    for command in ["info", "log"] {
+        fs::write(workspace.join(format!("hold-{command}")), "").unwrap();
+    }
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":800,"height":500}),
+    );
+    for command in ["info", "log"] {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for repository in ["alpha", "alpha-mirror", "beta", "offline"] {
+            let marker = workspace.join(format!("started-{command}-{repository}"));
+            while !marker.is_file() {
+                assert!(
+                    Instant::now() < deadline,
+                    "svn {command} for {repository} did not start while its peers were blocked"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        fs::remove_file(workspace.join(format!("hold-{command}"))).unwrap();
+    }
+
+    let error = plugin.next("winc/notify");
+    assert_eq!(error["params"]["level"], "error");
+    let first = plugin.settled("history");
+    let expected: Vec<_> = [("alpha", 13), ("beta", 4)]
+        .into_iter()
+        .flat_map(|(repository, end)| {
+            (1..=end)
+                .rev()
+                .map(move |revision| format!("r{revision} · {repository} {revision}"))
+        })
+        .collect();
+    let assert_entries = |frame: &Value, expected: &[String]| {
+        let rows = page_node(frame, "log-entries")["items"].as_array().unwrap();
+        let titles: Vec<_> = rows
+            .iter()
+            .map(|row| row["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(titles, expected);
+    };
+    assert_entries(&first, &expected[..10]);
+    assert!(find_node(&first["params"]["nodes"], "log-pagination").is_some());
+    plugin.click("history", "log-more");
+    let last = plugin.settled("history");
+    assert_entries(&last, &expected);
+    assert!(find_node(&last["params"]["nodes"], "log-pagination").is_none());
+
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = plugin.render("output").to_string();
+    assert_eq!(
+        output
+            .matches("$ svn log --xml --verbose --limit 10 -r 3:1")
+            .count(),
+        2,
+        "{output}"
+    );
     plugin.finish();
 }
 
@@ -5978,6 +6936,300 @@ fn slow_branch_listing_waits_in_the_sidebar_and_can_be_resumed_from_more() {
     plugin.finish();
 }
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "compare existing fixture paths without a host crate dependency"
+)]
+fn canonical_fixture_path(path: impl AsRef<std::path::Path>) -> std::path::PathBuf {
+    fs::canonicalize(path).unwrap()
+}
+
+#[test]
+#[cfg(unix)]
+fn history_working_file_actions_fetch_once_and_guard_unsaved_buffers() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let file = copy.join("file.txt");
+    let other = copy.join("other.txt");
+    fs::write(&file, "before\n").unwrap();
+    fs::write(&other, "original\n").unwrap();
+    svn(&copy, "svn", &["add", "file.txt", "other.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "seed"]);
+    fs::write(&file, "historical\n").unwrap();
+    svn(&copy, "svn", &["delete", "other.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "revision"]);
+    fs::write(&file, "working\n").unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    let file = canonical_fixture_path(file);
+    let hold = temp.path().join("hold-cat");
+    let started = temp.path().join("cat-started");
+    let wrapper = temp.path().join("hold-svn");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nif [ \"$1\" = cat ] && [ \"$3\" != BASE ] && [ -f ../hold-cat ]; then\n  touch ../cat-started\n  while [ -f ../hold-cat ]; do sleep 0.02; done\nfi\nexec svn \"$@\"\n",
+    ).unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut plugin = Plugin::start_initialized(
+        &copy,
+        &temp.path().join("state"),
+        json!({"locale":"en-US","settings":{"svnPath":wrapper},"capabilities":{"requests":["winc/showConfirm"]}}),
+    );
+    plugin.open_changes();
+    let open_page = || json!({"page":"history","width":800,"height":500});
+    plugin.notify("winc/pageOpened", open_page());
+    let history = plugin.settled("history");
+    let changes = page_node(&history, "log-changes");
+    let row = group(changes, "file.txt");
+    let deleted = group(changes, "other.txt");
+    let open_menu = |row: &Value| -> Value {
+        row["menu"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "log-open-local")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        open_menu(row),
+        json!({"id":"log-open-local","title":"Open working file","disabled":false})
+    );
+    assert_eq!(open_menu(deleted)["disabled"], true);
+    let action = |plugin: &mut Plugin, row: &Value, action: &str| {
+        plugin.notify(
+            "winc/treeAction",
+            json!({"page":"history","id":"log-changes","item":row["id"],"action":action}),
+        );
+    };
+    action(&mut plugin, row, "log-open-local");
+    assert_eq!(plugin.next("winc/openFile")["params"]["path"], json!(file));
+    action(&mut plugin, deleted, "log-open-local");
+    notice_text(&plugin, "No working file at this repository path");
+
+    let wait_for_cat = || {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.is_file() {
+            assert!(Instant::now() < deadline, "svn cat did not start");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    fs::write(&hold, "").unwrap();
+    action(&mut plugin, row, "log-local");
+    plugin.status("Reading revisions (copy)…");
+    wait_for_cat();
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    plugin.render("output");
+    plugin.notify("winc/pageClosed", json!({"page":"output"}));
+    fs::remove_file(&hold).unwrap();
+    let diff = plugin.next("winc/showDiff");
+    assert_no_revision_diff_id(&diff);
+    assert_eq!(diff["params"]["left"]["text"], "historical\n");
+    assert_eq!(diff["params"]["right"]["path"], json!(file));
+    protocol::write(&mut plugin.input, &json!({"jsonrpc":"2.0","id":diff["id"],"error":{"code":-32004,"message":"expired showDiff"}})).unwrap();
+    notice_text(&plugin, "Contents ready.");
+    action(&mut plugin, row, "log-local");
+    let retry = plugin.next("winc/showDiff");
+    assert_eq!(retry["params"], diff["params"]);
+    plugin.answer(&retry, json!({}));
+
+    let check_cats = |plugin: &mut Plugin, expected| {
+        plugin.notify("winc/pageOpened", json!({"page":"output"}));
+        let output = plugin.render("output");
+        assert_eq!(
+            revision_cat_lines(&output)
+                .into_iter()
+                .filter(|line| line.contains("/file.txt@2"))
+                .count(),
+            expected,
+            "{output}"
+        );
+        plugin.notify("winc/pageClosed", json!({"page":"output"}));
+    };
+    let restore = |plugin: &mut Plugin| {
+        action(plugin, row, "log-restore");
+        let dialog = plugin.next("winc/showConfirm");
+        assert_eq!(dialog["params"]["destructive"], true);
+        plugin.answer(&dialog, json!({"confirmed":true}));
+    };
+    restore(&mut plugin);
+    plugin.next("winc/setFileMarks");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "historical\n");
+    check_cats(&mut plugin, 1);
+
+    plugin.notify("winc/pageClosed", json!({"page":"history"}));
+    plugin.notify("winc/pageOpened", open_page());
+    plugin.settled("history");
+    fs::write(&file, "new working file\n").unwrap();
+    fs::remove_file(&started).unwrap();
+    fs::write(&hold, "").unwrap();
+    restore(&mut plugin);
+    plugin.status("Reading revisions (copy)…");
+    wait_for_cat();
+    plugin.notify(
+        "winc/documentOpened",
+        json!({"document":88,"path":file,"text":"unsaved edit","modified":true}),
+    );
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    plugin.render("output");
+    plugin.notify("winc/pageClosed", json!({"page":"output"}));
+    fs::remove_file(&hold).unwrap();
+    notice_text(&plugin, "Save the editor buffer before restoring");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "new working file\n");
+
+    plugin.notify("winc/documentClosed", json!({"document":88}));
+    restore(&mut plugin);
+    plugin.next("winc/setFileMarks");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "historical\n");
+    assert_eq!(
+        fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    action(&mut plugin, row, "log-local");
+    let cached = plugin.until(|frame| {
+        assert!(
+            !frame["params"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Reading revisions")),
+            "{frame}"
+        );
+        frame["method"] == "winc/showDiff"
+    });
+    assert_eq!(cached["params"], diff["params"]);
+    plugin.answer(&cached, json!({}));
+    check_cats(&mut plugin, 2);
+    plugin.finish();
+}
+
+#[test]
+fn reverse_merge_applies_a_revision_to_the_working_copy_without_committing() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let url = repo_url(&temp.path().join("repo"));
+    let file = copy.join("one.txt");
+    let other = copy.join("two.txt");
+    for path in [&file, &other] {
+        fs::write(path, "before\n").unwrap();
+    }
+    svn(&copy, "svn", &["add", "one.txt", "two.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "seed"]);
+    for path in [&file, &other] {
+        fs::write(path, "after\n").unwrap();
+    }
+    svn(
+        &copy,
+        "svn",
+        &["commit", "-m", "Update both files\n\nDetails"],
+    );
+
+    let mut plugin = Plugin::start_with_capabilities(
+        &copy,
+        &temp.path().join("state"),
+        "en-US",
+        json!({"requests":["winc/showConfirm"]}),
+    );
+    plugin.open_changes();
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":800,"height":500}),
+    );
+    let log = plugin.settled("history");
+    let ask = |plugin: &mut Plugin, log: &Value, path: &std::path::Path| {
+        let row = group(page_node(log, "log-entries"), "r2 · Update both files");
+        assert!(
+            row["menu"].as_array().unwrap().iter().any(|item| item
+                == &json!({"id":"log-reverse-merge","title":"Reverse-merge this revision"}))
+        );
+        plugin.notify("winc/treeAction", json!({"page":"history","id":"log-entries","item":row["id"],"action":"log-reverse-merge"}));
+        let dialog = plugin.next("winc/showConfirm");
+        assert_eq!(dialog["params"]["title"], "Reverse-merge this revision?");
+        assert_eq!(dialog["params"]["destructive"], true);
+        let detail = dialog["params"]["detail"].as_str().unwrap();
+        let mut lines = detail.lines();
+        assert_eq!(
+            canonical_fixture_path(lines.next().unwrap()),
+            canonical_fixture_path(path)
+        );
+        assert_eq!(lines.next(), Some("r2 · Update both files"));
+        assert!(!detail.contains("Details"));
+        assert!(detail.contains("Resolve any conflicts in the SVN sidebar."));
+        dialog
+    };
+    let dialog = ask(&mut plugin, &log, &copy);
+    plugin.answer(&dialog, json!({"confirmed":false}));
+    let dialog = ask(&mut plugin, &log, &copy);
+    plugin.answer(&dialog, json!({"confirmed":true}));
+    let error = plugin.next("winc/notify");
+    assert_eq!(
+        error["params"],
+        json!({"level":"error","message":"Working copy has mixed revisions; update first"})
+    );
+    assert_eq!(fs::read_to_string(&file).unwrap(), "after\n");
+
+    svn(&copy, "svn", &["update"]);
+    let dialog = ask(&mut plugin, &log, &copy);
+    plugin.answer(&dialog, json!({"confirmed":true}));
+    notice_text(&plugin, "Revision reverse-merged.");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "before\n");
+    svn(&copy, "svn", &["revert", "-R", "."]);
+
+    plugin.notify(
+        "winc/action",
+        json!({"action":"file-history","context":{"target":"file","path":file}}),
+    );
+    let open = plugin.next("winc/runCommand");
+    plugin.answer(&open, json!({"ran":true}));
+    let file_log = plugin.until(|frame| {
+        frame["method"] == "winc/render"
+            && frame["params"]["page"] == "history"
+            && find_node(&frame["params"]["nodes"], "log-clear-path").is_some()
+            && find_node(&frame["params"]["nodes"], "cancel-job").is_none()
+    });
+    let dialog = ask(&mut plugin, &file_log, &file);
+    plugin.answer(&dialog, json!({"confirmed":true}));
+    notice_text(&plugin, "Revision reverse-merged.");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "before\n");
+    assert_eq!(fs::read_to_string(&other).unwrap(), "after\n");
+    assert_eq!(
+        svn(
+            &copy,
+            "svn",
+            &["cat", "-r", "HEAD", &format!("{url}/one.txt")]
+        ),
+        "after\n"
+    );
+    assert_eq!(
+        svn(&copy, "svn", &["info", "--show-item", "revision", &url]).trim(),
+        "2"
+    );
+
+    svn(&copy, "svn", &["revert", "one.txt"]);
+    fs::write(&file, "local edit\n").unwrap();
+    let dialog = ask(&mut plugin, &file_log, &file);
+    plugin.answer(&dialog, json!({"confirmed":true}));
+    notice_text(
+        &plugin,
+        "Revision reverse-merged with conflicts. Resolve them in the SVN sidebar.",
+    );
+    let status = svn(&copy, "svn", &["status", "--xml", "one.txt"]);
+    assert!(status.contains("item=\"conflicted\""), "{status}");
+    plugin.finish();
+}
+
 #[test]
 fn merge_preview_preserves_the_working_copy_and_conflict_opens_native_merge() {
     if !available() {
@@ -6185,7 +7437,7 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
         .find(|row| row["text"] == "r3 · review changes")
         .unwrap()
         .clone();
-    assert_text_menu(&head, &["log-base", "log-patch"]);
+    assert_text_menu(&head, &["log-base", "log-patch", "log-reverse-merge"]);
     let action = |plugin: &mut Plugin, id: &str, row: &Value, action: &str| {
         plugin.notify(
             "winc/treeAction",
@@ -6250,7 +7502,10 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
         .iter()
         .find(|row| row["id"] == head["id"])
         .unwrap();
-    assert_text_menu(target, &["log-base", "log-compare", "log-patch"]);
+    assert_text_menu(
+        target,
+        &["log-base", "log-compare", "log-patch", "log-reverse-merge"],
+    );
     assert_eq!(target["menu"][1]["title"], "Compare with base r2");
     action(&mut plugin, "log-entries", &head, "log-compare");
     let compare = plugin.settled("history");
@@ -6274,10 +7529,10 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
         "item":flat_comparison["id"],"action":"log-compared-diff"}),
     );
     let editor_diff = plugin.next("winc/showDiff");
+    assert_no_revision_diff_id(&editor_diff);
     assert_eq!(editor_diff["params"]["title"], "source @.txt · r2 ↔ r3");
     assert_eq!(editor_diff["params"]["right"]["text"], "after\n");
     plugin.answer(&editor_diff, json!({}));
-    plugin.settled("history-tab");
     let dock_compare = plugin.move_log("history-tab", "history", 24, 800);
     assert_eq!(page_node(&dock_compare, "log-comparison"), comparison);
     plugin.click("history", "log-path-layout");
@@ -6302,6 +7557,7 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
         assert_eq!(file["mark"], mark);
         action(&mut plugin, "log-comparison", file, "log-compared-diff");
         let diff = plugin.next("winc/showDiff");
+        assert_no_revision_diff_id(&diff);
         assert_eq!(diff["params"]["title"], format!("{name} · r2 ↔ r3"));
         assert_eq!(
             diff["params"]["left"],
@@ -6312,7 +7568,6 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
             json!({"title":format!("r3 · {name}"),"text":right})
         );
         plugin.answer(&diff, json!({}));
-        plugin.settled("history");
     }
     plugin.click("history", "log-path-layout");
     let flat_compare = plugin.settled("history");
@@ -6389,6 +7644,168 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
             .to_string()
             .contains("review changes")
     );
+    plugin.finish();
+}
+
+#[test]
+fn history_opens_in_the_configured_placement_after_close_and_workspace_reopen() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let file = copy.join("file.txt");
+    fs::write(&file, "fixture\n").unwrap();
+    svn(&copy, "svn", &["add", "file.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "fixture"]);
+    let plain = temp.path().join("plain");
+    fs::create_dir(&plain).unwrap();
+
+    for (page, settings) in [
+        ("history", json!({})),
+        ("history-tab", json!({"logPlacement":"editor"})),
+    ] {
+        let mut plugin = Plugin::start_initialized(
+            &copy,
+            &temp.path().join(page),
+            json!({"locale":"en-US","settings":settings}),
+        );
+        plugin.open_changes();
+        let accept_open = |plugin: &mut Plugin, tab: u64| {
+            let command = plugin.next("winc/runCommand");
+            assert_eq!(
+                command["params"]["command"],
+                format!("page:winc.svn.{page}")
+            );
+            plugin.notify(
+                "winc/pageOpened",
+                json!({"page":page,"tab":tab,"width":800,"height":500}),
+            );
+            plugin.answer(&command, json!({"ran":true}));
+            plugin.settled(page)
+        };
+
+        plugin.click("changes", "history");
+        let repo = accept_open(&mut plugin, 1);
+        assert!(find_node(&repo["params"]["nodes"], "log-clear-path").is_none());
+        plugin.notify("winc/pageClosed", json!({"page":page,"tab":1}));
+
+        plugin.notify(
+            "winc/action",
+            json!({"action":"file-history","context":{"target":"file","path":file}}),
+        );
+        let history = accept_open(&mut plugin, 2);
+        assert!(find_node(&history["params"]["nodes"], "log-clear-path").is_some());
+
+        if page == "history-tab" {
+            plugin.move_log("history-tab", "history", 3, 800);
+            plugin.notify("winc/pageClosed", json!({"page":"history","tab":3}));
+            plugin.click("changes", "history");
+            accept_open(&mut plugin, 4);
+
+            plugin.move_log("history-tab", "history", 5, 800);
+            plugin.notify("winc/workspaceChanged", json!({"path":plain}));
+            plugin.hidden_workspace_pages();
+            plugin.notify("winc/workspaceChanged", json!({"path":copy}));
+            plugin.settled("changes");
+            plugin.click("changes", "history");
+            accept_open(&mut plugin, 6);
+        }
+        plugin.finish();
+    }
+}
+
+#[test]
+fn history_placement_setting_moves_open_log_only_after_host_opens_the_target() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    fs::write(copy.join("file.txt"), "fixture\n").unwrap();
+    svn(&copy, "svn", &["add", "file.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "fixture"]);
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    plugin.open_changes();
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","tab":1,"width":800,"height":500}),
+    );
+    let panel = plugin.settled("history");
+    let assert_stays_open = |page: &str, frame: &Value| {
+        assert_ne!(frame["method"], "winc/notify", "{frame}");
+        assert!(
+            !(frame["method"] == "winc/setPageVisible"
+                && frame["params"]["page"] == page
+                && frame["params"]["visible"] == false),
+            "{frame}"
+        );
+    };
+    let move_request = |plugin: &Plugin, from: &str, to: &str| {
+        let request = plugin.until(|frame| {
+            assert_stays_open(from, frame);
+            frame["method"] == "winc/runCommand"
+        });
+        assert_eq!(request["params"]["command"], format!("page:winc.svn.{to}"));
+        request
+    };
+    let still_rendering = |plugin: &Plugin, page: &str| {
+        plugin.until(|frame| {
+            assert_stays_open(page, frame);
+            assert_ne!(frame["method"], "winc/runCommand", "{frame}");
+            frame["method"] == "winc/render" && frame["params"]["page"] == page
+        })
+    };
+
+    plugin.notify(
+        "winc/settingsChanged",
+        json!({"settings":{"logPlacement":"editor"}}),
+    );
+    let request = move_request(&plugin, "history", "history-tab");
+    plugin.answer(&request, json!({"ran":true}));
+    still_rendering(&plugin, "history");
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history-tab","tab":2,"width":800,"height":500}),
+    );
+    let hidden = plugin.until(|frame| {
+        frame["method"] == "winc/setPageVisible" && frame["params"]["page"] == "history"
+    });
+    assert_eq!(hidden["params"]["visible"], false);
+    let editor = plugin.settled("history-tab");
+    assert_eq!(
+        page_node(&panel, "log-entries"),
+        page_node(&editor, "log-entries")
+    );
+    plugin.notify("winc/pageClosed", json!({"page":"history","tab":1}));
+
+    let settings = json!({"settings":{"logPlacement":"panel"}});
+    plugin.notify("winc/settingsChanged", settings.clone());
+    let request = move_request(&plugin, "history-tab", "history");
+    protocol::write(&mut plugin.input, &json!({
+        "jsonrpc":"2.0","id":request["id"],"error":{"code":-32004,"message":"expired runCommand"}
+    })).unwrap();
+    let kept = still_rendering(&plugin, "history-tab");
+    assert_eq!(
+        page_node(&kept, "log-entries"),
+        page_node(&editor, "log-entries")
+    );
+    plugin.notify("winc/settingsChanged", settings);
+    still_rendering(&plugin, "history-tab");
+
+    plugin.notify("winc/pageClosed", json!({"page":"history-tab","tab":2}));
+    plugin.click("changes", "history");
+    let request = plugin.next("winc/runCommand");
+    assert_eq!(request["params"]["command"], "page:winc.svn.history");
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","tab":3,"width":800,"height":500}),
+    );
+    plugin.answer(&request, json!({"ran":true}));
+    plugin.settled("history");
     plugin.finish();
 }
 
@@ -6518,10 +7935,23 @@ fn history_moves_between_dock_and_editor_without_reloading_its_selection() {
     plugin.finish();
 }
 
-#[test]
-fn history_revision_diffs_deduplicate_clicks_and_retry_expired_grants() {
-    use std::time::Duration;
+fn assert_no_revision_diff_id(frame: &Value) {
+    assert!(frame["params"].get("id").is_none(), "{frame}");
+}
 
+fn revision_cat_lines(output: &Value) -> Vec<&str> {
+    output["params"]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|node| node["text"].as_str())
+        .flat_map(str::lines)
+        .filter(|line| line.starts_with("$ svn cat -r "))
+        .collect()
+}
+
+#[test]
+fn history_revision_diffs_reuse_snapshots_and_retry_expired_grants() {
     if !available() {
         return;
     }
@@ -6543,45 +7973,43 @@ fn history_revision_diffs_deduplicate_clicks_and_retry_expired_grants() {
     );
     let log = plugin.settled("history");
     let next_diff = |plugin: &Plugin| {
-        plugin.until(|frame| {
+        let diff = plugin.until(|frame| {
             assert_ne!(frame["method"], "winc/notify", "{frame}");
             frame["method"] == "winc/showDiff"
-        })
+        });
+        assert_no_revision_diff_id(&diff);
+        diff
     };
-    let check_cat_count = |plugin: &mut Plugin, expected: usize| {
+    let check_cat_revisions = |plugin: &mut Plugin, expected: &[&str]| {
         plugin.notify("winc/pageOpened", json!({"page":"output"}));
         let output = plugin.until(|frame| {
             assert_ne!(frame["method"], "winc/showDiff", "duplicate diff: {frame}");
             assert_ne!(frame["method"], "winc/notify", "{frame}");
             frame["method"] == "winc/render" && frame["params"]["page"] == "output"
         });
-        let cats = output["params"]["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|node| node["text"].as_str())
-            .flat_map(str::lines)
-            .filter(|line| line.starts_with("$ svn cat -r "))
-            .count();
+        let cats: Vec<_> = revision_cat_lines(&output)
+            .into_iter()
+            .map(|line| line.split_ascii_whitespace().nth(4).unwrap())
+            .collect();
         assert_eq!(cats, expected, "{output}");
         plugin.notify("winc/pageClosed", json!({"page":"output"}));
     };
-    let double_click = |plugin: &mut Plugin, log: &Value, tree: &str| {
+    let file_click = |log: &Value, tree: &str| {
         let row = group(page_node(log, tree), "file.txt");
-        let click = json!({"page":"history","id":tree,"item":row["id"]});
-        plugin.notify("winc/click", click.clone());
-        plugin.notify("winc/click", click.clone());
-        let diff = next_diff(plugin);
-        // Queue a click while the first request is awaiting the host's answer, too.
-        plugin.notify("winc/click", click.clone());
-        (diff, click)
+        json!({"page":"history","id":tree,"item":row["id"]})
     };
 
-    let (diff, _) = double_click(&mut plugin, &log, "log-changes");
+    let click = file_click(&log, "log-changes");
+    plugin.notify("winc/click", click.clone());
+    plugin.notify("winc/click", click.clone());
+    let diff = next_diff(&plugin);
+    // Queue a click while the first request is awaiting the host's answer, too.
+    plugin.notify("winc/click", click);
     assert_eq!(diff["params"]["left"]["text"], "second\n");
     assert_eq!(diff["params"]["right"]["text"], "third\n");
+    assert_eq!(diff["params"]["title"], "file.txt · r2 ↔ r3");
     plugin.answer(&diff, json!({}));
-    check_cat_count(&mut plugin, 2);
+    check_cat_revisions(&mut plugin, &["3", "2"]);
 
     let entries = page_node(&log, "log-entries");
     let selected = json!([
@@ -6594,9 +8022,12 @@ fn history_revision_diffs_deduplicate_clicks_and_retry_expired_grants() {
     );
     let review =
         plugin.until(|frame| find_node(&frame["params"]["nodes"], "log-review-files").is_some());
-    let (mut diff, click) = double_click(&mut plugin, &review, "log-review-files");
+    let click = file_click(&review, "log-review-files");
+    plugin.notify("winc/click", click.clone());
+    let mut diff = next_diff(&plugin);
     assert_eq!(diff["params"]["left"]["text"], "first\n");
     assert_eq!(diff["params"]["right"]["text"], "third\n");
+    assert_eq!(diff["params"]["title"], "file.txt · r1 ↔ r3");
     let params = diff["params"].clone();
     for _ in 0..2 {
         protocol::write(
@@ -6612,21 +8043,90 @@ fn history_revision_diffs_deduplicate_clicks_and_retry_expired_grants() {
             ready["params"],
             json!({"message":"Contents ready. Click the file again to open the diff.","level":"info"})
         );
-        check_cat_count(&mut plugin, 4);
-        std::thread::sleep(Duration::from_millis(850));
         plugin.notify("winc/click", click.clone());
         diff = next_diff(&plugin);
         assert_eq!(diff["params"], params);
     }
     plugin.answer(&diff, json!({}));
-    check_cat_count(&mut plugin, 4);
+    check_cat_revisions(&mut plugin, &["1", "3", "2"]);
+
+    let select = |plugin: &mut Plugin, row: &Value| {
+        plugin.notify(
+            "winc/change",
+            json!({"page":"history","id":"log-entries","property":"selected","value":row["id"]}),
+        );
+        plugin.settled("history")
+    };
+    let instant_diff = |plugin: &Plugin| {
+        let diff = plugin.until(|frame| {
+            assert_ne!(frame["method"], "winc/notify", "{frame}");
+            assert!(
+                !frame["params"]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("Reading revisions")),
+                "{frame}"
+            );
+            frame["method"] == "winc/showDiff"
+        });
+        assert_no_revision_diff_id(&diff);
+        diff
+    };
+    let second = group(entries, "r2 · second");
+    let third = group(entries, "r3 · third");
+    for (entry, left, right) in [
+        (second, "first\n", "second\n"),
+        (third, "second\n", "third\n"),
+        (second, "first\n", "second\n"),
+    ] {
+        let single = select(&mut plugin, entry);
+        plugin.notify("winc/click", file_click(&single, "log-changes"));
+        let diff = instant_diff(&plugin);
+        assert_eq!(diff["params"]["left"]["text"], left);
+        assert_eq!(diff["params"]["right"]["text"], right);
+        plugin.answer(&diff, json!({}));
+    }
+    check_cat_revisions(&mut plugin, &["1", "3", "2"]);
+
+    plugin.notify(
+        "winc/treeAction",
+        json!({"page":"history","id":"log-entries","item":second["id"],"action":"log-base"}),
+    );
+    plugin.settled("history");
+    plugin.notify(
+        "winc/treeAction",
+        json!({"page":"history","id":"log-entries","item":third["id"],"action":"log-compare"}),
+    );
+    let compared = plugin.settled("history");
+    let click = file_click(&compared, "log-comparison");
+    plugin.notify("winc/click", click.clone());
+    let diff = instant_diff(&plugin);
+    assert_eq!(diff["params"]["left"]["text"], "second\n");
+    assert_eq!(diff["params"]["right"]["text"], "third\n");
+    let params = diff["params"].clone();
+    plugin.answer(&diff, json!({}));
+    check_cat_revisions(&mut plugin, &["1", "3", "2"]);
+
+    plugin.notify("winc/pageClosed", json!({"page":"history"}));
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":800,"height":500}),
+    );
+    plugin.settled("history");
+    plugin.notify("winc/click", click);
+    let diff = next_diff(&plugin);
+    assert_eq!(diff["params"], params);
+    plugin.answer(&diff, json!({}));
+    check_cat_revisions(&mut plugin, &["3", "2", "1", "3", "2"]);
     plugin.finish();
 }
 
 #[test]
 #[cfg(unix)]
 fn history_slow_diff_waits_for_another_click_and_discards_old_selection() {
-    use std::{os::unix::fs::PermissionsExt, time::Duration};
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
 
     if !available() {
         return;
@@ -6645,7 +8145,7 @@ fn history_slow_diff_waits_for_another_click_and_discards_old_selection() {
     let wrapper = temp.path().join("slow-svn");
     fs::write(
         &wrapper,
-        "#!/bin/sh\nif [ \"$1\" = cat ]; then\n  while [ -f .hold-cat ]; do sleep 0.05; done\nfi\nexec svn \"$@\"\n",
+        "#!/bin/sh\nif [ \"$1\" = cat ]; then\n  : > \".started-cat-$3\"\n  while [ -f .hold-cat ]; do sleep 0.05; done\nfi\nexec svn \"$@\"\n",
     )
     .unwrap();
     fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
@@ -6663,10 +8163,24 @@ fn history_slow_diff_waits_for_another_click_and_discards_old_selection() {
     let file = group(page_node(&log, "log-changes"), "file.txt");
     let click = json!({"page":"history","id":"log-changes","item":file["id"]});
     let entries = page_node(&log, "log-entries");
+    let started = [copy.join(".started-cat-1"), copy.join(".started-cat-2")];
     let start_reading = |plugin: &mut Plugin| {
+        for file in &started {
+            if file.exists() {
+                fs::remove_file(file).unwrap();
+            }
+        }
         fs::write(&hold, "").unwrap();
         plugin.notify("winc/click", click.clone());
         plugin.status("Reading revisions (copy)…");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !started.iter().all(|file| file.is_file()) {
+            assert!(
+                Instant::now() < deadline,
+                "both svn cat commands must start before either completes"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     };
     start_reading(&mut plugin);
     for title in ["r1 · base", "r2 · head"] {
@@ -6959,6 +8473,23 @@ fn history_multi_selection_reviews_real_revision_ranges_per_repository() {
         plugin.answer(&diff, json!({}));
     }
 
+    select(&mut plugin, json!([r4]));
+    let review = select(&mut plugin, json!([r2, r4]));
+    let added = group(page_node(&review, "log-review-files"), "added.txt");
+    let diff = click(&mut plugin, added);
+    assert_eq!(diff["params"]["left"]["text"], "");
+    assert_eq!(diff["params"]["right"]["text"], "new file\n");
+    plugin.answer(&diff, json!({}));
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = plugin.render("output");
+    let attempts: Vec<_> = revision_cat_lines(&output)
+        .into_iter()
+        .filter(|line| line.contains("/added.txt@"))
+        .map(|line| line.split_ascii_whitespace().nth(4).unwrap())
+        .collect();
+    assert_eq!(attempts, ["1", "4", "1"], "{output}");
+    plugin.notify("winc/pageClosed", json!({"page":"output"}));
+
     fs::write(alpha.join(edited), "local draft\n").unwrap();
     let menu = |plugin: &mut Plugin, row: &Value, action: &str| {
         plugin.notify(
@@ -6968,9 +8499,16 @@ fn history_multi_selection_reviews_real_revision_ranges_per_repository() {
     };
     menu(&mut plugin, edit, "log-local");
     let diff = plugin.next("winc/showDiff");
+    assert_no_revision_diff_id(&diff);
     assert_eq!(diff["params"]["title"], "edit.txt · r4 ↔ Working copy");
     assert_eq!(diff["params"]["left"]["text"], "fourth revision\n");
     plugin.answer(&diff, json!({}));
+    menu(&mut plugin, edit, "log-open-local");
+    let open = plugin.next("winc/openFile");
+    assert_eq!(
+        canonical_fixture_path(open["params"]["path"].as_str().unwrap()),
+        canonical_fixture_path(alpha.join(edited))
+    );
     menu(&mut plugin, edit, "log-restore");
     confirm(&mut plugin);
     plugin.next("winc/setFileMarks");
@@ -6978,6 +8516,14 @@ fn history_multi_selection_reviews_real_revision_ranges_per_repository() {
         fs::read_to_string(alpha.join(edited)).unwrap(),
         "fourth revision\n"
     );
+    plugin.notify("winc/pageOpened", json!({"page":"output"}));
+    let output = plugin.render("output");
+    let edit_reads = revision_cat_lines(&output)
+        .into_iter()
+        .filter(|line| line.contains("/edit.txt@"))
+        .count();
+    assert_eq!(edit_reads, 2, "{output}");
+    plugin.notify("winc/pageClosed", json!({"page":"output"}));
 
     let across = select(&mut plugin, json!([r2, r4, beta_first]));
     assert_review(&across, "3 revisions selected");
