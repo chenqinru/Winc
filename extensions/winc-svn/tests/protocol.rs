@@ -2733,6 +2733,178 @@ fn revert_confirmation_uses_the_dialog_or_the_legacy_picker() {
 }
 
 #[test]
+fn unversioned_items_require_confirmation_before_permanent_deletion() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    fs::write(copy.join("scheduled.txt"), "versioned\n").unwrap();
+    svn(&copy, "svn", &["add", "scheduled.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "seed"]);
+    svn(&copy, "svn", &["delete", "scheduled.txt"]);
+
+    let file = copy.join("scratch.txt");
+    let folder = copy.join("scratch-dir");
+    let staged_while_open = copy.join("staged.txt");
+    let vanished = copy.join("vanished.txt");
+    fs::write(&file, "discard me\n").unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("nested.txt"), "nested\n").unwrap();
+    fs::write(&staged_while_open, "keep me\n").unwrap();
+    fs::write(&vanished, "removed separately\n").unwrap();
+
+    let mut plugin = Plugin::start_with_capabilities(
+        &copy,
+        &temp.path().join("state"),
+        "en-US",
+        json!({"requests":["winc/showConfirm"]}),
+    );
+    let initial = plugin.open_changes();
+    let repo = first_repo(&initial);
+    let scheduled = group(group(repo, "Changes"), "scheduled.txt");
+    assert_eq!(scheduled["mark"], "deleted");
+    assert_text_menu(
+        scheduled,
+        &["diff", "open-file", "file-history", "changelist", "revert"],
+    );
+    let unversioned = group(repo, "Unversioned");
+    let scratch = group(unversioned, "scratch.txt");
+    assert_text_menu(
+        scratch,
+        &["open-file", "add", "ignore", "delete-unversioned"],
+    );
+    assert_eq!(scratch["menu"][3]["title"], "Delete");
+    let scratch_dir = group(unversioned, "scratch-dir");
+    assert_text_menu(
+        scratch_dir,
+        &["open-file", "add", "ignore", "delete-unversioned"],
+    );
+
+    // A menu action queued for a file that was already scheduled is a no-op.
+    plugin.row_action(scheduled, "delete");
+    plugin.notify("winc/pageOpened", json!({"page":"changes"}));
+    let render_without_confirmation = |plugin: &Plugin| {
+        plugin.until(|frame| {
+            assert_ne!(frame["method"], "winc/showConfirm", "{frame}");
+            assert_ne!(frame["method"], "winc/notify", "{frame}");
+            frame["method"] == "winc/render" && frame["params"]["page"] == "changes"
+        })
+    };
+    render_without_confirmation(&plugin);
+
+    fs::remove_file(&vanished).unwrap();
+    plugin.row_action(group(unversioned, "vanished.txt"), "delete-unversioned");
+    let refreshed = render_without_confirmation(&plugin);
+    assert!(
+        !page_node(&refreshed, "changes-tree")
+            .to_string()
+            .contains("vanished.txt")
+    );
+
+    plugin.checked(scratch, true);
+    plugin.settled("changes");
+    let delete = |plugin: &mut Plugin, row: &Value| {
+        plugin.row_action(row, "delete-unversioned");
+        let request = plugin.next("winc/showConfirm");
+        assert_eq!(
+            request["params"]["title"],
+            "Permanently delete this unversioned item?"
+        );
+        assert_eq!(request["params"]["confirm"], "Delete");
+        assert_eq!(request["params"]["destructive"], true);
+        request
+    };
+    let ask = delete(&mut plugin, scratch);
+    assert!(ask["params"]["detail"].as_str().unwrap().contains("scratch.txt\n\nThis item will be permanently deleted from disk without moving it to the Trash."));
+    plugin.answer(&ask, json!({"confirmed":false}));
+    let cancelled = plugin.open_changes();
+    assert_eq!(fs::read_to_string(&file).unwrap(), "discard me\n");
+    assert_eq!(page_node(&cancelled, "commit")["text"], "Commit (1)");
+
+    let ask = delete(&mut plugin, scratch);
+    plugin.answer(&ask, json!({"confirmed":true}));
+    let refreshed = plugin.settled("changes");
+    assert!(!file.exists());
+    assert!(
+        !page_node(&refreshed, "changes-tree")
+            .to_string()
+            .contains("scratch.txt")
+    );
+    assert_eq!(page_node(&refreshed, "commit")["text"], "Commit (0)");
+
+    let ask = delete(&mut plugin, scratch_dir);
+    assert!(ask["params"]["detail"].as_str().unwrap().contains("scratch-dir\n\nThis folder and all its contents will be permanently deleted from disk without moving them to the Trash."));
+    assert!(folder.join("nested.txt").is_file());
+    plugin.answer(&ask, json!({"confirmed":true}));
+    let refreshed = plugin.settled("changes");
+    assert!(!folder.exists());
+    assert!(
+        !page_node(&refreshed, "changes-tree")
+            .to_string()
+            .contains("scratch-dir")
+    );
+
+    let ask = delete(&mut plugin, group(unversioned, "staged.txt"));
+    svn(&copy, "svn", &["add", "staged.txt"]);
+    plugin.answer(&ask, json!({"confirmed":true}));
+    let refreshed = plugin.settled("changes");
+    assert_eq!(fs::read_to_string(staged_while_open).unwrap(), "keep me\n");
+    assert_eq!(
+        group(group(first_repo(&refreshed), "Changes"), "staged.txt")["mark"],
+        "added"
+    );
+    plugin.finish();
+}
+
+#[cfg(unix)]
+#[test]
+fn deleting_an_unversioned_symlink_preserves_the_external_directory() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let outside = temp.path().join("outside");
+    fs::create_dir(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "outside the working copy\n").unwrap();
+    let link = copy.join("link");
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let initial = plugin.open_changes();
+    let row = group(group(first_repo(&initial), "Unversioned"), "link");
+    plugin.row_action(row, "delete-unversioned");
+    let ask = plugin.next("winc/showPick");
+    assert_eq!(ask["params"]["items"][0]["label"], "Cancel");
+    assert_eq!(ask["params"]["items"][1]["label"], "Delete");
+    assert!(
+        ask["params"]["items"][1]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("This item will be permanently deleted from disk")
+    );
+    plugin.answer(&ask, json!({"index":1}));
+    let refreshed = plugin.settled("changes");
+    assert_eq!(
+        link.symlink_metadata().unwrap_err().kind(),
+        std::io::ErrorKind::NotFound
+    );
+    assert!(
+        !page_node(&refreshed, "changes-tree")
+            .to_string()
+            .contains("Unversioned")
+    );
+    assert_eq!(
+        fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "outside the working copy\n"
+    );
+    plugin.finish();
+}
+
+#[test]
 fn recent_commit_messages_preview_the_body_and_restore_the_original_text() {
     if !available() {
         return;
@@ -2902,6 +3074,7 @@ fn commit_schedules_only_selected_missing_paths() {
     }
     svn(&copy, "svn", &["add", "missing.txt", "edit.txt", "tree"]);
     svn(&copy, "svn", &["commit", "-m", "seed"]);
+    svn(&copy, "svn", &["changelist", "review", "missing.txt"]);
     fs::remove_file(copy.join("missing.txt")).unwrap();
 
     let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
@@ -2918,16 +3091,23 @@ fn commit_schedules_only_selected_missing_paths() {
         );
     };
     let initial = plugin.open_changes();
-    let missing = group(group(first_repo(&initial), "Changes"), "missing.txt");
+    let repo = first_repo(&initial);
+    assert_eq!(repo["items"].as_array().unwrap().len(), 1);
+    let missing_group = group(repo, "Missing");
+    let missing = group(missing_group, "missing.txt");
     assert_eq!(missing["mark"], "deleted");
     assert_eq!(missing["checked"], false);
+    assert_text_menu(
+        missing,
+        &["diff", "open-file", "file-history", "revert", "delete"],
+    );
     assert_eq!(page_node(&initial, "commit")["text"], "Commit (0)");
-    plugin.checked(missing, true);
+    plugin.checked(missing_group, true);
     let selected = plugin.settled("changes");
     assert_eq!(page_node(&selected, "commit")["text"], "Commit (1)");
     plugin.click("changes", "refresh");
     let refreshed = plugin.settled("changes");
-    let missing = group(group(first_repo(&refreshed), "Changes"), "missing.txt");
+    let missing = group(group(first_repo(&refreshed), "Missing"), "missing.txt");
     assert_eq!(missing["checked"], true);
 
     plugin.click("changes", "generate-message");
@@ -2938,7 +3118,9 @@ fn commit_schedules_only_selected_missing_paths() {
         context.contains("--- missing.txt\n+++ /dev/null\n-base missing.txt"),
         "{context}"
     );
-    assert!(svn(&copy, "svn", &["status", "missing.txt"]).starts_with('!'));
+    let status = svn(&copy, "svn", &["status", "--xml", "missing.txt"]);
+    assert!(status.contains("item=\"missing\""), "{status}");
+    assert!(status.contains("name=\"review\""), "{status}");
     plugin.answer(&request, json!({"message":"Remove missing file"}));
     plugin.settled("changes");
     submit(&mut plugin, "Remove missing file");
@@ -2950,10 +3132,29 @@ fn commit_schedules_only_selected_missing_paths() {
     fs::write(copy.join("edit.txt"), "modified\n").unwrap();
     plugin.click("changes", "refresh");
     let refreshed = plugin.settled("changes");
-    let changes = group(first_repo(&refreshed), "Changes");
-    assert_eq!(group(changes, "tree")["checked"], false);
-    assert_eq!(group(changes, "keep.txt")["checked"], false);
-    plugin.checked(group(changes, "remove.txt"), true);
+    let repo = first_repo(&refreshed);
+    let changes = group(repo, "Changes");
+    assert_eq!(changes["count"], 1);
+    assert_eq!(changes["items"][0]["text"], "edit.txt");
+    plugin.checked(changes, true);
+    let selected = plugin.settled("changes");
+    assert_eq!(page_node(&selected, "commit")["text"], "Commit (1)");
+    let missing = group(first_repo(&selected), "Missing");
+    assert_eq!(group(missing, "tree")["checked"], false);
+    assert_eq!(group(missing, "keep.txt")["checked"], false);
+    assert_eq!(group(missing, "remove.txt")["checked"], false);
+    plugin.checked(changes, false);
+    plugin.settled("changes");
+
+    plugin.click("changes", "path-layout");
+    let tree = plugin.settled("changes");
+    let missing = group(first_repo(&tree), "Missing");
+    let folder = group(missing, "tree");
+    assert_eq!(folder["checked"], false);
+    plugin.checked(folder, true);
+    let selected = plugin.settled("changes");
+    assert_eq!(page_node(&selected, "commit")["text"], "Commit (2)");
+    plugin.checked(group(folder, "keep.txt"), false);
     let selected = plugin.settled("changes");
     assert_eq!(page_node(&selected, "commit")["text"], "Commit (1)");
     submit(&mut plugin, "Remove only the selected child");
@@ -2977,9 +3178,14 @@ fn commit_schedules_only_selected_missing_paths() {
     assert_eq!(page_node(&all, "commit")["text"], "Commit (3)");
     let changes = group(first_repo(&all), "Changes");
     plugin.checked(changes, false);
+    let only_missing = plugin.settled("changes");
+    assert_eq!(page_node(&only_missing, "commit")["text"], "Commit (2)");
+    plugin.checked(group(first_repo(&only_missing), "Missing"), false);
     let none = plugin.settled("changes");
     assert_eq!(page_node(&none, "commit")["text"], "Commit (0)");
     plugin.checked(group(first_repo(&none), "Changes"), true);
+    plugin.settled("changes");
+    plugin.checked(group(first_repo(&none), "Missing"), true);
     let selected = plugin.settled("changes");
     assert_eq!(page_node(&selected, "commit")["text"], "Commit (3)");
     submit(
@@ -2995,6 +3201,130 @@ fn commit_schedules_only_selected_missing_paths() {
         "modified\n"
     );
     assert!(svn(&copy, "svn", &["status"]).trim().is_empty());
+    plugin.finish();
+}
+
+#[test]
+fn missing_group_and_folder_revert_only_their_nonconflicting_paths() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    let url = repo_url(&temp.path().join("repo"));
+    create_copy(temp.path(), "repo", &copy);
+    for folder in ["src", "gone"] {
+        fs::create_dir(copy.join(folder)).unwrap();
+    }
+    for file in [
+        "src/missing.txt",
+        "src/conflict.txt",
+        "src/modified.txt",
+        "src/scheduled.txt",
+        "gone/nested.txt",
+    ] {
+        fs::write(copy.join(file), format!("base {file}\n")).unwrap();
+    }
+    svn(&copy, "svn", &["add", "src", "gone"]);
+    svn(&copy, "svn", &["commit", "-m", "seed"]);
+    svn(temp.path(), "svn", &["checkout", &url, "peer"]);
+    let peer = temp.path().join("peer");
+    svn(&peer, "svn", &["delete", "src/conflict.txt"]);
+    svn(
+        &peer,
+        "svn",
+        &["commit", "-m", "delete conflict victim remotely"],
+    );
+    fs::write(copy.join("src/conflict.txt"), "local edit\n").unwrap();
+    svn(&copy, "svn", &["update", "--non-interactive"]);
+    fs::remove_file(copy.join("src/conflict.txt")).unwrap();
+    let status = svn(&copy, "svn", &["status", "--xml", "src/conflict.txt"]);
+    assert!(
+        status.contains("item=\"missing\"") && status.contains("tree-conflicted=\"true\""),
+        "{status}"
+    );
+    fs::remove_file(copy.join("src/missing.txt")).unwrap();
+    fs::remove_dir_all(copy.join("gone")).unwrap();
+    fs::write(copy.join("src/modified.txt"), "modified\n").unwrap();
+    svn(&copy, "svn", &["delete", "src/scheduled.txt"]);
+
+    let mut plugin = Plugin::start_with_capabilities(
+        &copy,
+        &temp.path().join("state"),
+        "zh-CN",
+        json!({"requests":["winc/showConfirm"]}),
+    );
+    let flat = plugin.open_changes();
+    let repo = first_repo(&flat);
+    let conflict = group(group(repo, "冲突"), "conflict.txt");
+    assert_eq!(conflict["mark"], "conflict");
+    assert!(conflict.get("checked").is_none());
+    assert_eq!(group(repo, "缺失")["count"], 3);
+    assert_eq!(
+        group(group(repo, "已修改"), "scheduled.txt")["mark"],
+        "deleted"
+    );
+    plugin.checked(conflict, true);
+    let rejected = plugin.settled("changes");
+    assert_eq!(page_node(&rejected, "commit")["text"], "提交 (0)");
+    assert!(
+        group(group(first_repo(&rejected), "冲突"), "conflict.txt")
+            .get("checked")
+            .is_none()
+    );
+
+    plugin.click("changes", "path-layout");
+    let tree = plugin.settled("changes");
+    let missing = group(first_repo(&tree), "缺失");
+    let folder = group(missing, "src");
+    assert_text_menu(folder, &["folder-history", "revert-group"]);
+    plugin.row_action(folder, "revert-group");
+    let prompt = plugin.next("winc/showConfirm");
+    assert_eq!(prompt["params"]["title"], "还原此目录改动？");
+    assert!(
+        prompt["params"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("\n缺失 (1)\n")
+    );
+    plugin.answer(&prompt, json!({"confirmed":true}));
+    assert_eq!(
+        plugin.next("winc/notify")["params"]["message"],
+        "已还原改动"
+    );
+    assert_eq!(
+        fs::read_to_string(copy.join("src/missing.txt")).unwrap(),
+        "base src/missing.txt\n"
+    );
+    assert!(!copy.join("gone").exists());
+
+    plugin.click("changes", "refresh");
+    let tree = plugin.settled("changes");
+    let missing = group(first_repo(&tree), "缺失");
+    assert_eq!(missing["count"], 2);
+    assert_text_menu(missing, &["revert-group"]);
+    plugin.row_action(missing, "revert-group");
+    let prompt = plugin.next("winc/showConfirm");
+    assert_eq!(prompt["params"]["title"], "还原此分组的改动？");
+    plugin.answer(&prompt, json!({"confirmed":true}));
+    assert_eq!(
+        plugin.next("winc/notify")["params"]["message"],
+        "已还原改动"
+    );
+    assert_eq!(
+        fs::read_to_string(copy.join("gone/nested.txt")).unwrap(),
+        "base gone/nested.txt\n"
+    );
+    assert_eq!(
+        fs::read_to_string(copy.join("src/modified.txt")).unwrap(),
+        "modified\n"
+    );
+    assert!(svn(&copy, "svn", &["status", "src/scheduled.txt"]).starts_with('D'));
+    assert!(!copy.join("src/conflict.txt").exists());
+    assert!(
+        svn(&copy, "svn", &["status", "--xml", "src/conflict.txt"])
+            .contains("tree-conflicted=\"true\"")
+    );
     plugin.finish();
 }
 
@@ -4774,7 +5104,7 @@ fn sidebar_directory_layout_folds_paths_and_restores_preference() {
     );
     assert_text_menu(
         group(group(repo, "Unversioned"), "new.txt"),
-        &["open-file", "add", "ignore"],
+        &["open-file", "add", "ignore", "delete-unversioned"],
     );
 
     plugin.notify(

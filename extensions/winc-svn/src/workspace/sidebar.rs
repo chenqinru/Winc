@@ -7,7 +7,11 @@ use super::{
     ui::{diff_side_title, icon_button, name, short_repo_names},
     *,
 };
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::{
+    fs,
+    hash::{DefaultHasher, Hash, Hasher},
+    io::ErrorKind,
+};
 
 pub(super) const DEFAULT_WIDTH: u32 = 280;
 const QUIET_REPOSITORIES: &str = "quiet-repositories";
@@ -41,6 +45,10 @@ fn changelist_actions_precede_revert_on_eligible_groups() {
             item("revert-group", "Revert all changes in this group"),
         ]
     );
+    assert_eq!(
+        Group::Missing.menu(&app),
+        [item("revert-group", "Revert all changes in this group")]
+    );
     app.chinese = true;
     assert_eq!(
         Group::Changelist("review".into()).menu(&app),
@@ -63,6 +71,7 @@ pub(super) enum Group {
     Conflict,
     Modified,
     Changelist(String),
+    Missing,
     Unversioned,
     Incoming,
 }
@@ -73,6 +82,8 @@ impl Group {
             Self::Conflict
         } else if change.item == "unversioned" {
             Self::Unversioned
+        } else if change.item == "missing" {
+            Self::Missing
         } else if let Some(list) = &change.changelist {
             Self::Changelist(list.clone())
         } else {
@@ -85,6 +96,7 @@ impl Group {
             Self::Conflict => workspace.tr("Conflicts", "冲突"),
             Self::Modified => workspace.tr("Changes", "已修改"),
             Self::Changelist(name) => name,
+            Self::Missing => ui::localized_text(workspace.chinese, "missingGroup"),
             Self::Unversioned => workspace.tr("Unversioned", "未受控"),
             Self::Incoming => workspace.tr("Incoming", "远端待更新"),
         }
@@ -93,7 +105,7 @@ impl Group {
     fn directory_checkable(&self) -> bool {
         matches!(
             self,
-            Self::Modified | Self::Changelist(_) | Self::Unversioned
+            Self::Modified | Self::Changelist(_) | Self::Missing | Self::Unversioned
         )
     }
 
@@ -114,6 +126,7 @@ impl Group {
                 move_all(),
                 revert(),
             ],
+            Self::Missing => vec![revert()],
             Self::Unversioned => vec![item(
                 "add-group",
                 workspace.tr("Add all to SVN", "全部加入版本控制"),
@@ -574,6 +587,10 @@ impl<W: Write + 'static> Workspace<W> {
                         open,
                         item("add", self.tr("Add to SVN", "加入版本控制")),
                         item("ignore", self.tr("Add to svn:ignore", "添加到 svn:ignore")),
+                        item(
+                            "delete-unversioned",
+                            ui::localized_text(self.chinese, "deleteUnversionedMenu"),
+                        ),
                     ]
                 } else if change.conflict() {
                     vec![
@@ -590,21 +607,23 @@ impl<W: Write + 'static> Workspace<W> {
                         item("diff", self.tr("Compare with BASE", "与 BASE 对比")),
                         open,
                         history(),
-                        item(
+                    ];
+                    if matches!(group, Group::Modified | Group::Changelist(_)) {
+                        menu.push(item(
                             "changelist",
                             ui::localized_text(self.chinese, "moveToChangelist"),
-                        ),
-                    ];
-                    if change.changelist.is_some() {
-                        menu.push(item(
-                            "unchangelist",
-                            self.tr("Remove from changelist", "移出变更列表"),
                         ));
+                        if change.changelist.is_some() {
+                            menu.push(item(
+                                "unchangelist",
+                                self.tr("Remove from changelist", "移出变更列表"),
+                            ));
+                        }
                     }
-                    menu.extend([
-                        revert(),
-                        item("delete", self.tr("Schedule deletion", "标记删除")),
-                    ]);
+                    menu.push(revert());
+                    if change.item != "deleted" {
+                        menu.push(item("delete", self.tr("Schedule deletion", "标记删除")));
+                    }
                     menu
                 };
                 let mut row = json!({
@@ -1450,7 +1469,10 @@ impl<W: Write + 'static> Workspace<W> {
                 args(&["add", "--parents"], paths.into_iter().map(svn::target)),
             )
         } else if action == "revert-group"
-            && matches!(group, Group::Modified | Group::Changelist(_))
+            && matches!(
+                group,
+                Group::Modified | Group::Changelist(_) | Group::Missing
+            )
         {
             let text = |key| ui::localized_text(self.chinese, key);
             let detail = format!(
@@ -1688,6 +1710,14 @@ impl<W: Write + 'static> Workspace<W> {
         let operands = [target];
         let command = match action {
             "add" => args(&["add", "--parents"], operands),
+            "delete-unversioned" => return self.delete_unversioned(&root, path),
+            "delete"
+                if self
+                    .change_at(path)
+                    .is_some_and(|change| change.item == "deleted") =>
+            {
+                return Ok(());
+            }
             "delete" | "revert" => {
                 if path == root {
                     return Err(self
@@ -1724,6 +1754,112 @@ impl<W: Write + 'static> Workspace<W> {
         } else {
             result
         }
+    }
+
+    fn delete_unversioned(&mut self, root: &Path, path: &Path) -> Result<(), String> {
+        if !self.repositories[root]
+            .changes
+            .get(path)
+            .is_some_and(|change| change.item == "unversioned" && !change.conflict())
+        {
+            return Ok(());
+        }
+        let Some((target, kind)) = self.unversioned_deletion_target(root, path)? else {
+            return Ok(());
+        };
+        let text = |key| ui::localized_text(self.chinese, key);
+        let impact = if kind.is_dir() {
+            text("confirmDeleteUnversionedFolderImpact")
+        } else {
+            text("confirmDeleteUnversionedItemImpact")
+        };
+        let detail = format!("{}\n\n{impact}", path.display());
+        if !self.confirmed(
+            text("confirmDeleteUnversionedItem"),
+            &detail,
+            text("confirmDelete"),
+            true,
+        )? {
+            return Ok(());
+        }
+
+        // Query the containing directory. Targeting a directory symlink directly
+        // makes SVN inspect its destination instead of reporting the link.
+        let output = self.runner.run(
+            Some(root),
+            &args(
+                &[
+                    "status",
+                    "--xml",
+                    "--depth",
+                    "immediates",
+                    "--ignore-externals",
+                ],
+                [svn::target(target.parent().unwrap_or(root))],
+            ),
+            &Auth::default(),
+        );
+        let Some((current_target, current_kind)) = self.unversioned_deletion_target(root, path)?
+        else {
+            return Ok(());
+        };
+        if current_target != target
+            || current_kind != kind
+            || !xml::status(output.text()?)?.into_iter().any(|change| {
+                change.item == "unversioned"
+                    && !change.conflict()
+                    && root.join(change.path) == target
+            })
+        {
+            self.refresh(false);
+            return Ok(());
+        }
+
+        let result = if kind.is_dir() {
+            fs::remove_dir_all(&target)
+        } else {
+            fs::remove_file(&target)
+        };
+        let result = match result {
+            Err(error) if error.kind() != ErrorKind::NotFound => Err(error.to_string()),
+            _ => {
+                self.selected.remove(path);
+                Ok(())
+            }
+        };
+        self.refresh(false);
+        result
+    }
+
+    fn unversioned_deletion_target(
+        &mut self,
+        root: &Path,
+        path: &Path,
+    ) -> Result<Option<(PathBuf, fs::FileType)>, String> {
+        if path == root || self.owner(path) != Some(root) {
+            return Ok(None);
+        }
+        let kind = match path.symlink_metadata() {
+            Ok(metadata) => metadata.file_type(),
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                self.refresh(false);
+                return Ok(None);
+            }
+            Err(error) => return Err(error.to_string()),
+        };
+        let target = if kind.is_symlink() {
+            svn::normalize_parent(path.to_path_buf())
+        } else {
+            svn::normalize(path)
+        };
+        if target == root
+            || !target.starts_with(root)
+            || self.owner(&target) != Some(root)
+            || kind.is_dir() && discovery::is_candidate(&target)
+        {
+            return Ok(None);
+        }
+        Ok(Some((target, kind)))
     }
 
     fn diff(&mut self, path: &Path) -> Result<(), String> {

@@ -110,6 +110,7 @@ pub(super) fn items(
             item("changelist-group", text("moveFolderToChangelist")),
             item("revert-group", text("revertFolderChanges")),
         ],
+        Group::Missing => vec![history(), item("revert-group", text("revertFolderChanges"))],
         Group::Unversioned => vec![item("add-group", text("addFolderItems"))],
         Group::Conflict | Group::Incoming => vec![history()],
     };
@@ -184,6 +185,14 @@ mod tests {
                 json!([
                     {"id":"folder-history","title":"查看此目录日志"},
                     {"id":"changelist-group","title":"将此目录移至变更列表…"},
+                    {"id":"revert-group","title":"还原此目录改动"}
+                ]),
+                true,
+            ),
+            (
+                Group::Missing,
+                json!([
+                    {"id":"folder-history","title":"查看此目录日志"},
                     {"id":"revert-group","title":"还原此目录改动"}
                 ]),
                 true,
