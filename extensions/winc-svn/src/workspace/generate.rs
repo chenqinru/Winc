@@ -288,6 +288,19 @@ enum Patch {
 }
 
 fn file_patch(runner: &mut Runner, root: &Path, change: &Change, label: &str) -> Patch {
+    // SVN diff skips missing paths until they are scheduled for deletion.
+    if change.item == "missing" {
+        let output = runner.run_prefix(
+            root,
+            &args(&["cat", "-r", "BASE"], [svn::target(&change.path)]),
+            (FILE_LIMIT + 1) as u64,
+        );
+        return if output.success {
+            file_content_patch(&output.stdout, label, "/dev/null", '-')
+        } else {
+            Patch::Omitted
+        };
+    }
     if change.item != "unversioned" {
         let output = runner.run_prefix(
             root,
@@ -334,12 +347,16 @@ fn new_file(path: &Path, label: &str) -> Patch {
     {
         return Patch::Omitted;
     }
-    let Some(text) = utf8_prefix(&content) else {
+    file_content_patch(&content, "/dev/null", label, '+')
+}
+
+fn file_content_patch(content: &[u8], old: &str, new: &str, marker: char) -> Patch {
+    let Some(text) = utf8_prefix(content) else {
         return Patch::Binary;
     };
-    let mut patch = format!("--- /dev/null\n+++ {label}\n");
+    let mut patch = format!("--- {old}\n+++ {new}\n");
     for line in text.lines() {
-        let _ = writeln!(patch, "+{line}");
+        let _ = writeln!(patch, "{marker}{line}");
     }
     Patch::Text(limit_patch(&patch))
 }

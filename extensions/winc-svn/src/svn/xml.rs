@@ -26,7 +26,8 @@ impl Change {
     }
 
     pub fn selectable(&self) -> bool {
-        self.committable() || self.item == "unversioned" && !self.conflict()
+        self.committable()
+            || matches!(self.item.as_str(), "unversioned" | "missing") && !self.conflict()
     }
 
     pub fn mark(&self) -> &'static str {
@@ -411,6 +412,7 @@ mod tests {
             r#"<status><target path=".">
             <entry path="vendor"><wc-status item="external" props="none"/></entry>
             <entry path="冲突"><wc-status item="missing" tree-conflicted="true"/></entry>
+            <entry path="丢失"><wc-status item="missing"/></entry>
             </target><changelist name="待提交">
             <entry path="目录/文件"><wc-status item="normal" props="modified"/></entry>
             </changelist></status>"#,
@@ -418,7 +420,10 @@ mod tests {
         .unwrap();
         assert_eq!(changes[0].item, "external");
         assert!(changes[1].conflict());
-        assert_eq!(changes[2].changelist.as_deref(), Some("待提交"));
-        assert!(changes[2].committable());
+        assert!(!changes[1].selectable());
+        assert!(changes[2].selectable());
+        assert!(!changes[2].committable());
+        assert_eq!(changes[3].changelist.as_deref(), Some("待提交"));
+        assert!(changes[3].committable());
     }
 }

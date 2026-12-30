@@ -46,7 +46,7 @@ impl<W: Write + 'static> Workspace<W> {
             self.tr("Committing", "正在提交"),
             move |worker| {
                 let mut result = CommitResult::default();
-                // Validate every selected repo before any add or commit can have side effects.
+                // Validate every selected repo before staging or committing changes.
                 let preflight = plan
                     .into_iter()
                     .map(|(root, selected)| {
@@ -238,6 +238,11 @@ fn commit_repository<W>(
         .filter(|change| change.item == "unversioned" && selected.contains(&change.path))
         .map(|change| change.path.clone())
         .collect();
+    let missing: BTreeSet<_> = changes
+        .iter()
+        .filter(|change| change.item == "missing" && selected.contains(&change.path))
+        .map(|change| change.path.clone())
+        .collect();
     let mut targets: BTreeSet<_> = changes
         .iter()
         .filter(|change| change.committable() && selected.contains(&change.path))
@@ -264,11 +269,32 @@ fn commit_repository<W>(
                 untracked.iter().map(|path| svn::target(path)),
             ),
         )?;
+    }
+    if !missing.is_empty() {
+        // SVN deletes an explicitly selected directory recursively. Only skip
+        // descendants when their missing ancestor was also selected.
+        let outermost = missing.iter().filter(|path| {
+            !path
+                .ancestors()
+                .skip(1)
+                .any(|parent| missing.contains(parent))
+        });
+        worker.run(
+            Some(root),
+            // Keep files that reappear between the preflight and this command.
+            &args(
+                &["delete", "--keep-local"],
+                outermost.map(|path| svn::target(path)),
+            ),
+        )?;
+    }
+    if !untracked.is_empty() || !missing.is_empty() {
         for change in current_status(worker, root)? {
-            if change.item == "added"
+            if (change.item == "added"
                 && untracked
                     .iter()
-                    .any(|path| change.path.starts_with(path) || path.starts_with(&change.path))
+                    .any(|path| change.path.starts_with(path) || path.starts_with(&change.path)))
+                || (change.item == "deleted" && missing.contains(&change.path))
             {
                 targets.insert(change.path);
             }

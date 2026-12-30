@@ -2883,6 +2883,122 @@ fn commit_auto_adds_only_checked_items_and_rejects_a_new_conflict() {
 }
 
 #[test]
+fn commit_schedules_only_selected_missing_paths() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let url = repo_url(&temp.path().join("repo"));
+    fs::create_dir(copy.join("tree")).unwrap();
+    for file in [
+        "missing.txt",
+        "edit.txt",
+        "tree/remove.txt",
+        "tree/keep.txt",
+    ] {
+        fs::write(copy.join(file), format!("base {file}\n")).unwrap();
+    }
+    svn(&copy, "svn", &["add", "missing.txt", "edit.txt", "tree"]);
+    svn(&copy, "svn", &["commit", "-m", "seed"]);
+    fs::remove_file(copy.join("missing.txt")).unwrap();
+
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    let submit = |plugin: &mut Plugin, message: &str| {
+        plugin.notify(
+            "winc/submit",
+            json!({"page":"changes","id":"message","value":message}),
+        );
+        confirm(plugin);
+        assert_eq!(
+            plugin.next("winc/notify")["params"],
+            json!({"message":"Committed to SVN","level":"info"}),
+            "{message}"
+        );
+    };
+    let initial = plugin.open_changes();
+    let missing = group(group(first_repo(&initial), "Changes"), "missing.txt");
+    assert_eq!(missing["mark"], "deleted");
+    assert_eq!(missing["checked"], false);
+    assert_eq!(page_node(&initial, "commit")["text"], "Commit (0)");
+    plugin.checked(missing, true);
+    let selected = plugin.settled("changes");
+    assert_eq!(page_node(&selected, "commit")["text"], "Commit (1)");
+    plugin.click("changes", "refresh");
+    let refreshed = plugin.settled("changes");
+    let missing = group(group(first_repo(&refreshed), "Changes"), "missing.txt");
+    assert_eq!(missing["checked"], true);
+
+    plugin.click("changes", "generate-message");
+    let request = plugin.next("winc/generateCommitMessage");
+    let context = request["params"]["changes"].as_str().unwrap();
+    assert!(context.contains("deleted missing.txt"), "{context}");
+    assert!(
+        context.contains("--- missing.txt\n+++ /dev/null\n-base missing.txt"),
+        "{context}"
+    );
+    assert!(svn(&copy, "svn", &["status", "missing.txt"]).starts_with('!'));
+    plugin.answer(&request, json!({"message":"Remove missing file"}));
+    plugin.settled("changes");
+    submit(&mut plugin, "Remove missing file");
+    let contents = svn(temp.path(), "svn", &["list", "-R", &url]);
+    assert!(!contents.lines().any(|name| name == "missing.txt"));
+    assert!(svn(&copy, "svn", &["status"]).trim().is_empty());
+
+    fs::remove_dir_all(copy.join("tree")).unwrap();
+    fs::write(copy.join("edit.txt"), "modified\n").unwrap();
+    plugin.click("changes", "refresh");
+    let refreshed = plugin.settled("changes");
+    let changes = group(first_repo(&refreshed), "Changes");
+    assert_eq!(group(changes, "tree")["checked"], false);
+    assert_eq!(group(changes, "keep.txt")["checked"], false);
+    plugin.checked(group(changes, "remove.txt"), true);
+    let selected = plugin.settled("changes");
+    assert_eq!(page_node(&selected, "commit")["text"], "Commit (1)");
+    submit(&mut plugin, "Remove only the selected child");
+    let contents = svn(temp.path(), "svn", &["list", "-R", &url]);
+    assert!(!contents.lines().any(|name| name == "tree/remove.txt"));
+    assert!(contents.lines().any(|name| name == "tree/keep.txt"));
+    assert!(svn(&copy, "svn", &["status", "tree/keep.txt"]).starts_with('!'));
+    assert_eq!(
+        svn(&copy, "svn", &["cat", "-r", "BASE", "edit.txt"]),
+        "base edit.txt\n"
+    );
+
+    // Committing a child doesn't advance the parent directory's base revision.
+    svn(&copy, "svn", &["update", "tree"]);
+    fs::remove_dir_all(copy.join("tree")).unwrap();
+    plugin.click("changes", "refresh");
+    let refreshed = plugin.settled("changes");
+    let repo = first_repo(&refreshed);
+    plugin.checked(repo, true);
+    let all = plugin.settled("changes");
+    assert_eq!(page_node(&all, "commit")["text"], "Commit (3)");
+    let changes = group(first_repo(&all), "Changes");
+    plugin.checked(changes, false);
+    let none = plugin.settled("changes");
+    assert_eq!(page_node(&none, "commit")["text"], "Commit (0)");
+    plugin.checked(group(first_repo(&none), "Changes"), true);
+    let selected = plugin.settled("changes");
+    assert_eq!(page_node(&selected, "commit")["text"], "Commit (3)");
+    submit(
+        &mut plugin,
+        "Remove missing directory and edit another file",
+    );
+    assert_eq!(
+        svn(temp.path(), "svn", &["list", "-R", &url]).trim(),
+        "edit.txt"
+    );
+    assert_eq!(
+        svn(&copy, "svn", &["cat", "-r", "BASE", "edit.txt"]),
+        "modified\n"
+    );
+    assert!(svn(&copy, "svn", &["status"]).trim().is_empty());
+    plugin.finish();
+}
+
+#[test]
 fn incoming_status_and_native_diff_are_read_only_until_update() {
     if !available() {
         return;

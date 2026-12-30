@@ -717,7 +717,7 @@ impl<W: Write + 'static> Workspace<W> {
                 repo.changes
                     .values()
                     .filter(|change| {
-                        (change.selectable() || change.conflict())
+                        (change.selectable() || change.conflict() && change.item != "missing")
                             && self.owner(&change.path) == Some(root.as_path())
                     })
                     .map(|change| change.path.clone())
