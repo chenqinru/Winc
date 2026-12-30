@@ -2202,6 +2202,7 @@ fn nested_svn_annotations_and_sidebar_actions_use_the_real_working_copy() {
     );
     let diff = plugin.next("winc/showDiff");
     assert_eq!(diff["params"]["left"]["title"], "BASE");
+    assert_eq!(diff["params"]["right"]["title"], "Working copy");
     assert_eq!(diff["params"]["left"]["text"], "base\n");
     plugin.answer(&diff, json!({}));
     plugin.notify(
@@ -2992,11 +2993,19 @@ fn incoming_status_and_native_diff_are_read_only_until_update() {
             json!({"page":"changes","id":"changes-tree","item":file["id"]}),
         );
         let diff = plugin.next("winc/showDiff");
-        assert_eq!(diff["params"]["right"]["title"], "Remote HEAD");
         assert_eq!(diff["params"]["right"]["text"], remote);
-        if name == "new @文件.txt" {
-            assert_eq!(diff["params"]["left"]["text"], "");
+        if mark == "added" {
+            assert_eq!(
+                diff["params"]["left"],
+                json!({"title":format!("Working copy · {name}"),"text":""})
+            );
+            assert_eq!(
+                diff["params"]["right"]["title"],
+                format!("Remote HEAD · {name}")
+            );
         } else {
+            assert_eq!(diff["params"]["left"]["title"], "Working copy");
+            assert_eq!(diff["params"]["right"]["title"], "Remote HEAD");
             assert!(
                 diff["params"]["left"]["path"]
                     .as_str()
@@ -3450,7 +3459,24 @@ fn bulk_changelist_moves_rename_and_delete_keep_local_changes() {
     let tree = plugin.settled("changes");
     let folder =
         |frame: &Value| group(group(group(first_repo(frame), "Changes"), "src"), "folder").clone();
-    plugin.row_action(&folder(&tree), "changelist-group");
+    let file_folder = folder(&tree);
+    let deleted_file = group(&file_folder, "deleted.txt");
+    plugin.notify(
+        "winc/click",
+        json!({"page":"changes","id":"changes-tree","item":deleted_file["id"]}),
+    );
+    let diff = plugin.next("winc/showDiff");
+    assert_eq!(
+        diff["params"]["left"],
+        json!({"title":"BASE · deleted.txt","text":"base\n"})
+    );
+    assert_eq!(
+        diff["params"]["right"],
+        json!({"title":"Working copy · deleted.txt","text":""})
+    );
+    plugin.answer(&diff, json!({}));
+
+    plugin.row_action(&file_folder, "changelist-group");
     let pick = plugin.next("winc/showPick");
     assert_eq!(
         pick["params"]["items"],
@@ -5753,6 +5779,8 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
     );
     let diff = plugin.next("winc/showDiff");
     assert_eq!(diff["params"]["title"], "source @.txt · r2 ↔ r3");
+    assert_eq!(diff["params"]["left"]["title"], "r2 · source @.txt");
+    assert_eq!(diff["params"]["right"]["title"], "r3 · source @.txt");
     assert_eq!(diff["params"]["right"]["text"], "after\n");
     plugin.answer(&diff, json!({}));
     action(&mut plugin, "log-changes", entry, "log-local");
@@ -5829,8 +5857,14 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
         action(&mut plugin, "log-comparison", file, "log-compared-diff");
         let diff = plugin.next("winc/showDiff");
         assert_eq!(diff["params"]["title"], format!("{name} · r2 ↔ r3"));
-        assert_eq!(diff["params"]["left"], json!({"title":"r2","text":left}));
-        assert_eq!(diff["params"]["right"], json!({"title":"r3","text":right}));
+        assert_eq!(
+            diff["params"]["left"],
+            json!({"title":format!("r2 · {name}"),"text":left})
+        );
+        assert_eq!(
+            diff["params"]["right"],
+            json!({"title":format!("r3 · {name}"),"text":right})
+        );
         plugin.answer(&diff, json!({}));
         plugin.settled("history");
     }
@@ -6148,12 +6182,16 @@ fn history_multi_selection_reviews_real_revision_ranges_per_repository() {
         (group(files, "delete.txt"), "will be deleted\n", ""),
     ] {
         let diff = click(&mut plugin, row);
+        let name = row["text"].as_str().unwrap();
+        assert_eq!(diff["params"]["title"], format!("{name} · r1 ↔ r4"));
         assert_eq!(
-            diff["params"]["title"],
-            format!("{} · r1 ↔ r4", row["text"].as_str().unwrap())
+            diff["params"]["left"],
+            json!({"title":format!("r1 · {name}"),"text":left})
         );
-        assert_eq!(diff["params"]["left"]["text"], left);
-        assert_eq!(diff["params"]["right"]["text"], right);
+        assert_eq!(
+            diff["params"]["right"],
+            json!({"title":format!("r4 · {name}"),"text":right})
+        );
         plugin.answer(&diff, json!({}));
     }
 

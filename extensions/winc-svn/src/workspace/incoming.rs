@@ -1,4 +1,7 @@
-use super::{ui::name, *};
+use super::{
+    ui::{diff_side_title, name},
+    *,
+};
 
 impl<W: Write + 'static> Workspace<W> {
     pub(super) fn check_incoming(&mut self, roots: Vec<PathBuf>) -> Result<(), String> {
@@ -147,16 +150,23 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     fn open_incoming_diff(&mut self, path: &Path, remote: &str) -> Result<(), String> {
-        let title = self.tr("Working copy", "工作副本");
-        let local = if path.is_file() {
-            json!({"title":title,"path":path})
+        let file_name = name(path);
+        let local_title = self.tr("Working copy", "工作副本");
+        let remote_title = self.tr("Remote HEAD", "远端 HEAD");
+        let (left, right) = if path.is_file() {
+            (
+                json!({"title":local_title,"path":path}),
+                json!({"title":remote_title,"text":remote}),
+            )
         } else {
-            json!({"title":title,"text":""})
+            (
+                json!({"title":diff_side_title(local_title, &file_name),"text":""}),
+                json!({"title":diff_side_title(remote_title, &file_name),"text":remote}),
+            )
         };
         self.client.call(
             "winc/showDiff",
-            json!({"title":name(path),"left":local,
-            "right":{"title":self.tr("Remote HEAD","远端 HEAD"),"text":remote}}),
+            json!({"title":file_name,"left":left,"right":right}),
         )?;
         Ok(())
     }

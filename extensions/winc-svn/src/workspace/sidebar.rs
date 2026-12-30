@@ -4,7 +4,7 @@ mod header;
 
 use super::{
     branches::Operation,
-    ui::{icon_button, name, short_repo_names},
+    ui::{diff_side_title, icon_button, name, short_repo_names},
     *,
 };
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -1739,14 +1739,22 @@ impl<W: Write + 'static> Workspace<W> {
             .text()?
             .to_owned()
         };
-        let right = if path.is_file() {
-            json!({"path":path,"title":self.tr("Working copy","工作副本")})
+        let file_name = name(path);
+        let working_copy = self.tr("Working copy", "工作副本");
+        let (left, right) = if path.is_file() {
+            (
+                json!({"text":text,"title":"BASE"}),
+                json!({"path":path,"title":working_copy}),
+            )
         } else {
-            json!({"text":"","title":self.tr("Working copy","工作副本")})
+            (
+                json!({"text":text,"title":diff_side_title("BASE", &file_name)}),
+                json!({"text":"","title":diff_side_title(working_copy, &file_name)}),
+            )
         };
         self.client.call(
             "winc/showDiff",
-            json!({"title":name(path),"left":{"text":text,"title":"BASE"},"right":right}),
+            json!({"title":file_name,"left":left,"right":right}),
         )?;
         Ok(())
     }

@@ -24,6 +24,11 @@ pub(super) fn name(path: &Path) -> String {
         .into_owned()
 }
 
+pub(super) fn diff_side_title(label: &str, file_name: &str) -> String {
+    // The host detects the language of text-only diffs from the side titles.
+    format!("{label} · {file_name}")
+}
+
 /// Use the fewest trailing components needed to distinguish each working copy.
 pub(super) fn short_repo_names<'a>(
     roots: impl IntoIterator<Item = &'a Path>,

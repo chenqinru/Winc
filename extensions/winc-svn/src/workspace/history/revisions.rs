@@ -285,10 +285,10 @@ impl<W: Write + 'static> Workspace<W> {
                     };
                     let old = format!("r{}", base.number);
                     let new = format!("r{}", target.number);
-                    Ok::<_, String>(
-                        json!({"title":diff_title(&file, &old, &new),"left":{"title":old,"text":left},
-                    "right":{"title":new,"text":right}}),
-                    )
+                    let file_name = diff_file_name(&file);
+                    Ok::<_, String>(json!({"title":diff_title(&file, &old, &new),
+                    "left":{"title":diff_side_title(&old, file_name),"text":left},
+                    "right":{"title":diff_side_title(&new, file_name),"text":right}}))
                 })();
                 (result, worker.cancelled())
             },

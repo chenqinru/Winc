@@ -3,7 +3,7 @@ mod review;
 mod revisions;
 
 use super::{
-    ui::{icon_button, short_repo_names},
+    ui::{diff_side_title, icon_button, short_repo_names},
     *,
 };
 use chrono::{DateTime, Local};
@@ -876,10 +876,12 @@ impl<W: Write + 'static> Workspace<W> {
     ) -> Result<(), String> {
         let old = format!("r{old_revision}");
         let new = format!("r{revision}");
+        let file_name = diff_file_name(path);
         self.client.call(
             "winc/showDiff",
             json!({"title":diff_title(path, &old, &new),
-            "left":{"text":left,"title":old},"right":{"text":right,"title":new}}),
+            "left":{"text":left,"title":diff_side_title(&old, file_name)},
+            "right":{"text":right,"title":diff_side_title(&new, file_name)}}),
         )?;
         Ok(())
     }
@@ -1159,8 +1161,12 @@ fn revision_id(index: usize) -> String {
     format!("rev:{index}")
 }
 
+fn diff_file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
 fn diff_title(path: &str, left: &str, right: &str) -> String {
-    let file = path.rsplit('/').next().unwrap_or(path);
+    let file = diff_file_name(path);
     format!("{file} · {left} ↔ {right}")
 }
 
