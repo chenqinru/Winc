@@ -1238,7 +1238,10 @@ impl<W: Write + 'static> Workspace<W> {
                 self.open_file(&path);
                 return Ok(());
             }
-            if history && params["id"] == "log-entries" && action == "log-entries" {
+            if history
+                && ((params["id"] == "log-entries" && action == "log-entries")
+                    || history::is_revision_diff_action(params, action))
+            {
                 return self.history_action(params, action);
             }
             return self.require_idle();

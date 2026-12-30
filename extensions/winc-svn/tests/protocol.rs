@@ -1752,7 +1752,7 @@ fn svnserve_restored_history_waits_for_a_refresh_and_handles_expired_interaction
 }
 
 #[test]
-fn svnserve_session_credentials_cross_repositories_log_jobs_and_foreground_diffs() {
+fn svnserve_session_credentials_cross_repositories_log_and_diff_jobs() {
     if !auth_available() {
         return;
     }
@@ -5841,9 +5841,9 @@ fn history_directories_comparison_and_patch_use_real_revision_content() {
     assert_eq!(folder["tooltip"], folder_path);
     assert_eq!(group(folder, "source @.txt")["id"], flat_comparison["id"]);
     for (name, mark, left, right) in [
-        ("source @.txt", "modified", "before\n", "after\n"),
         ("remove.txt", "deleted", "removed\n", ""),
         ("new.txt", "added", "", "added\n"),
+        ("source @.txt", "modified", "before\n", "after\n"),
     ] {
         let file = group(
             if name == "remove.txt" {
@@ -6069,6 +6069,324 @@ fn history_moves_between_dock_and_editor_without_reloading_its_selection() {
     fs::create_dir(&plain).unwrap();
     plugin.notify("winc/workspaceChanged", json!({"path":plain}));
     plugin.hidden_workspace_pages();
+    plugin.finish();
+}
+
+#[test]
+fn history_revision_diffs_deduplicate_clicks_and_retry_expired_grants() {
+    use std::time::Duration;
+
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let path = copy.join("file.txt");
+    fs::write(&path, "first\n").unwrap();
+    svn(&copy, "svn", &["add", "file.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "first"]);
+    for (subject, content) in [("second", "second\n"), ("third", "third\n")] {
+        fs::write(&path, content).unwrap();
+        svn(&copy, "svn", &["commit", "-m", subject]);
+    }
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":800,"height":500}),
+    );
+    let log = plugin.settled("history");
+    let next_diff = |plugin: &Plugin| {
+        plugin.until(|frame| {
+            assert_ne!(frame["method"], "winc/notify", "{frame}");
+            frame["method"] == "winc/showDiff"
+        })
+    };
+    let check_cat_count = |plugin: &mut Plugin, expected: usize| {
+        plugin.notify("winc/pageOpened", json!({"page":"output"}));
+        let output = plugin.until(|frame| {
+            assert_ne!(frame["method"], "winc/showDiff", "duplicate diff: {frame}");
+            assert_ne!(frame["method"], "winc/notify", "{frame}");
+            frame["method"] == "winc/render" && frame["params"]["page"] == "output"
+        });
+        let cats = output["params"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|node| node["text"].as_str())
+            .flat_map(str::lines)
+            .filter(|line| line.starts_with("$ svn cat -r "))
+            .count();
+        assert_eq!(cats, expected, "{output}");
+        plugin.notify("winc/pageClosed", json!({"page":"output"}));
+    };
+    let double_click = |plugin: &mut Plugin, log: &Value, tree: &str| {
+        let row = group(page_node(log, tree), "file.txt");
+        let click = json!({"page":"history","id":tree,"item":row["id"]});
+        plugin.notify("winc/click", click.clone());
+        plugin.notify("winc/click", click.clone());
+        let diff = next_diff(plugin);
+        // Queue a click while the first request is awaiting the host's answer, too.
+        plugin.notify("winc/click", click.clone());
+        (diff, click)
+    };
+
+    let (diff, _) = double_click(&mut plugin, &log, "log-changes");
+    assert_eq!(diff["params"]["left"]["text"], "second\n");
+    assert_eq!(diff["params"]["right"]["text"], "third\n");
+    plugin.answer(&diff, json!({}));
+    check_cat_count(&mut plugin, 2);
+
+    let entries = page_node(&log, "log-entries");
+    let selected = json!([
+        group(entries, "r2 · second")["id"],
+        group(entries, "r3 · third")["id"]
+    ]);
+    plugin.notify(
+        "winc/change",
+        json!({"page":"history","id":"log-entries","property":"selectedItems","value":selected}),
+    );
+    let review =
+        plugin.until(|frame| find_node(&frame["params"]["nodes"], "log-review-files").is_some());
+    let (mut diff, click) = double_click(&mut plugin, &review, "log-review-files");
+    assert_eq!(diff["params"]["left"]["text"], "first\n");
+    assert_eq!(diff["params"]["right"]["text"], "third\n");
+    let params = diff["params"].clone();
+    for _ in 0..2 {
+        protocol::write(
+            &mut plugin.input,
+            &json!({"jsonrpc":"2.0","id":diff["id"],"error":{"code":-32004,"message":"expired showDiff"}}),
+        )
+        .unwrap();
+        let ready = plugin.until(|frame| {
+            assert_ne!(frame["method"], "winc/showDiff", "duplicate diff: {frame}");
+            frame["method"] == "winc/notify"
+        });
+        assert_eq!(
+            ready["params"],
+            json!({"message":"Contents ready. Click the file again to open the diff.","level":"info"})
+        );
+        check_cat_count(&mut plugin, 4);
+        std::thread::sleep(Duration::from_millis(850));
+        plugin.notify("winc/click", click.clone());
+        diff = next_diff(&plugin);
+        assert_eq!(diff["params"], params);
+    }
+    plugin.answer(&diff, json!({}));
+    check_cat_count(&mut plugin, 4);
+    plugin.finish();
+}
+
+#[test]
+#[cfg(unix)]
+fn history_slow_diff_waits_for_another_click_and_discards_old_selection() {
+    use std::{os::unix::fs::PermissionsExt, time::Duration};
+
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let copy = temp.path().join("copy");
+    create_copy(temp.path(), "repo", &copy);
+    let file = copy.join("file.txt");
+    fs::write(&file, "before\n").unwrap();
+    svn(&copy, "svn", &["add", "file.txt"]);
+    svn(&copy, "svn", &["commit", "-m", "base"]);
+    fs::write(&file, "after\n").unwrap();
+    svn(&copy, "svn", &["commit", "-m", "head"]);
+
+    // Hold svn cat until the test has changed the selection or waited out the grant.
+    let wrapper = temp.path().join("slow-svn");
+    fs::write(
+        &wrapper,
+        "#!/bin/sh\nif [ \"$1\" = cat ]; then\n  while [ -f .hold-cat ]; do sleep 0.05; done\nfi\nexec svn \"$@\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
+    let hold = copy.join(".hold-cat");
+    let mut plugin = Plugin::start(&copy, &temp.path().join("state"));
+    plugin.notify(
+        "winc/settingsChanged",
+        json!({"settings":{"svnPath":wrapper}}),
+    );
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":800,"height":500}),
+    );
+    let log = plugin.settled("history");
+    let file = group(page_node(&log, "log-changes"), "file.txt");
+    let click = json!({"page":"history","id":"log-changes","item":file["id"]});
+    let entries = page_node(&log, "log-entries");
+    let start_reading = |plugin: &mut Plugin| {
+        fs::write(&hold, "").unwrap();
+        plugin.notify("winc/click", click.clone());
+        plugin.status("Reading revisions (copy)…");
+    };
+    start_reading(&mut plugin);
+    for title in ["r1 · base", "r2 · head"] {
+        let selected = &group(entries, title)["id"];
+        plugin.notify(
+            "winc/change",
+            json!({"page":"history","id":"log-entries","property":"selected","value":selected}),
+        );
+        plugin.until(|frame| {
+            find_node(&frame["params"]["nodes"], "log-entries")
+                .is_some_and(|node| node["selected"] == *selected)
+        });
+    }
+    fs::remove_file(&hold).unwrap();
+    plugin.until(|frame| {
+        assert_ne!(frame["method"], "winc/showDiff", "stale diff: {frame}");
+        assert_ne!(frame["method"], "winc/notify", "{frame}");
+        frame["method"] == "winc/render"
+            && frame["params"]["page"] == "history"
+            && find_node(&frame["params"]["nodes"], "cancel-job").is_none()
+    });
+
+    start_reading(&mut plugin);
+    std::thread::sleep(Duration::from_millis(4_100));
+    fs::remove_file(&hold).unwrap();
+    let ready = plugin.until(|frame| {
+        assert_ne!(
+            frame["method"], "winc/showDiff",
+            "sent after the open window: {frame}"
+        );
+        frame["method"] == "winc/notify"
+    });
+    assert_eq!(
+        ready["params"],
+        json!({"message":"Contents ready. Click the file again to open the diff.","level":"info"})
+    );
+    plugin.notify("winc/click", click);
+    let diff = plugin.until(|frame| {
+        assert_ne!(frame["method"], "winc/notify", "{frame}");
+        assert!(
+            !frame["params"]["text"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("Reading revisions")),
+            "restarted svn cat: {frame}"
+        );
+        frame["method"] == "winc/showDiff"
+    });
+    assert_eq!(diff["params"]["left"]["text"], "before\n");
+    assert_eq!(diff["params"]["right"]["text"], "after\n");
+    plugin.answer(&diff, json!({}));
+    plugin.finish();
+}
+
+#[test]
+fn history_review_paths_keep_repository_prefixes_when_needed() {
+    if !available() {
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let seed = temp.path().join("seed");
+    let workspace = temp.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    create_copy(temp.path(), "repo", &seed);
+    let url = repo_url(&temp.path().join("repo"));
+    let worktrees = [
+        ("admin_code", "src/admin.txt"),
+        ("api", "routes.txt"),
+        ("check_code", "src/check.txt"),
+        ("service_code", "src/service.txt"),
+    ];
+    for (dir, file) in worktrees
+        .into_iter()
+        .chain([("admin_code_extra", "outside.txt")])
+    {
+        let path = seed.join(dir).join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "initial\n").unwrap();
+        svn(&seed, "svn", &["add", dir]);
+    }
+    svn(&seed, "svn", &["commit", "-m", "initial files"]);
+    for (dir, file) in worktrees {
+        svn(
+            &workspace,
+            "svn",
+            &["checkout", &format!("{url}/{dir}"), dir],
+        );
+        let copy = workspace.join(dir);
+        fs::write(copy.join(file), "first edit\n").unwrap();
+        svn(&copy, "svn", &["commit", "-m", dir]);
+    }
+    let admin = workspace.join("admin_code");
+    fs::write(admin.join("src/admin.txt"), "second edit\n").unwrap();
+    svn(&admin, "svn", &["commit", "-m", "admin second"]);
+    svn(&seed, "svn", &["update"]);
+    fs::write(seed.join("admin_code/src/admin.txt"), "third edit\n").unwrap();
+    fs::write(seed.join("admin_code_extra/outside.txt"), "outside edit\n").unwrap();
+    svn(&seed, "svn", &["commit", "-m", "admin and outside"]);
+
+    let mut plugin = Plugin::start(&workspace, &temp.path().join("state"));
+    plugin.notify(
+        "winc/pageOpened",
+        json!({"page":"history","width":800,"height":500}),
+    );
+    let log = plugin.settled("history");
+    let entries = page_node(&log, "log-entries");
+    let mut assert_paths = |revisions: &[&str], paths: &[(&str, &str)]| {
+        let ids: Vec<_> = revisions
+            .iter()
+            .map(|title| &group(entries, title)["id"])
+            .collect();
+        plugin.notify(
+            "winc/change",
+            json!({"page":"history","id":"log-entries","property":"selectedItems","value":ids}),
+        );
+        let flat = plugin.settled("history");
+        let flat = page_node(&flat, "log-review-files");
+        plugin.click("history", "log-path-layout");
+        let tree = plugin.settled("history");
+        let tree = page_node(&tree, "log-review-files");
+        assert_eq!(flat["items"].as_array().unwrap().len(), paths.len());
+        assert_eq!(tree["items"].as_array().unwrap().len(), paths.len());
+        for &(path, tooltip) in paths {
+            let (dir, name) = path.rsplit_once('/').unwrap();
+            let flat_file = group(flat, name);
+            assert_eq!(flat_file["detail"], dir);
+            assert_eq!(flat_file["tooltip"], tooltip);
+            let tree_dir = group(tree, dir);
+            assert_eq!(tree_dir["tooltip"], tooltip.rsplit_once('/').unwrap().0);
+            let tree_file = group(tree_dir, name);
+            assert_eq!(tree_file["tooltip"], tooltip);
+            assert_eq!(tree_file["id"], flat_file["id"]);
+        }
+        plugin.click("history", "log-path-layout");
+        plugin.settled("history");
+    };
+    assert_paths(
+        &[
+            "r2 · admin_code",
+            "r3 · api",
+            "r4 · check_code",
+            "r5 · service_code",
+        ],
+        &[
+            ("admin_code/src/admin.txt", "/admin_code/src/admin.txt"),
+            ("api/routes.txt", "/api/routes.txt"),
+            ("check_code/src/check.txt", "/check_code/src/check.txt"),
+            (
+                "service_code/src/service.txt",
+                "/service_code/src/service.txt",
+            ),
+        ],
+    );
+    assert_paths(
+        &["r2 · admin_code", "r6 · admin second"],
+        &[("src/admin.txt", "/admin_code/src/admin.txt")],
+    );
+    assert_paths(
+        &["r6 · admin second", "r7 · admin and outside"],
+        &[
+            ("admin_code/src/admin.txt", "/admin_code/src/admin.txt"),
+            (
+                "admin_code_extra/outside.txt",
+                "/admin_code_extra/outside.txt",
+            ),
+        ],
+    );
     plugin.finish();
 }
 

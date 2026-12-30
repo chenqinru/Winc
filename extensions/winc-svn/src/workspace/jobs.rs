@@ -218,6 +218,7 @@ impl<W: Write + 'static> Workspace<W> {
             }
             return;
         };
+        self.history.clear_revision_diff();
         if let Some((id, reply)) = job.prompt.take() {
             self.client.notify("$/cancelRequest", json!({"id":id}));
             let _ = reply.send(Err("SVN operation cancelled".into()));
@@ -315,6 +316,7 @@ impl<W: Write + 'static> Workspace<W> {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     let job = self.job.take().unwrap();
                     let _ = job.worker.join();
+                    self.history.clear_revision_diff();
                     self.notice(
                         self.tr("SVN worker stopped unexpectedly", "SVN 后台任务意外停止"),
                         true,

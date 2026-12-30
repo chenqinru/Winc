@@ -38,7 +38,6 @@ pub(super) struct Comparison {
     base: Snapshot,
     target: Snapshot,
     changes: Vec<xml::LogChange>,
-    ready: Option<(usize, Value)>,
 }
 
 pub(super) enum Extra {
@@ -247,76 +246,41 @@ impl<W: Write + 'static> Workspace<W> {
         else {
             return Ok(());
         };
-        let Some(Extra::Compare(compared)) = &mut self.history.extra else {
+        let Some(Extra::Compare(compared)) = &self.history.extra else {
             return Ok(());
         };
         let Some(change) = compared.changes.get(at).filter(|file| file.file()).cloned() else {
             return Ok(());
         };
-        if let Some((_, params)) = compared.ready.take_if(|(ready, _)| *ready == at) {
-            self.client.call("winc/showDiff", params)?;
-            return Ok(());
-        }
-        let (base, target, root, index) = (
+        let (base, target, root) = (
             compared.base.clone(),
             compared.target.clone(),
             compared.root.clone(),
-            compared.index,
         );
-        let clicked = Instant::now();
-        self.start_job(
-            self.tr("Reading revisions", "正在读取修订"),
-            move |worker| {
-                let result = (|| {
-                    let left = if change.action == 'A' {
-                        String::new()
-                    } else {
-                        cat(worker, &root, &base, &change.path)?
-                    };
-                    let right = if change.action == 'D' {
-                        String::new()
-                    } else {
-                        cat(worker, &root, &target, &change.path)?
-                    };
-                    let file = if change.path.is_empty() {
-                        svn::decode_url(base.url.rsplit('/').next().unwrap_or(&base.url))
-                    } else {
-                        change.path
-                    };
-                    let old = format!("r{}", base.number);
-                    let new = format!("r{}", target.number);
-                    let file_name = diff_file_name(&file);
-                    Ok::<_, String>(json!({"title":diff_title(&file, &old, &new),
-                    "left":{"title":diff_side_title(&old, file_name),"text":left},
-                    "right":{"title":diff_side_title(&new, file_name),"text":right}}))
-                })();
-                (result, worker.cancelled())
-            },
-            move |app, (result, cancelled)| {
-                if cancelled
-                    || !matches!(&app.history.extra,Some(Extra::Compare(c)) if c.index==index)
-                {
-                    return Ok(());
-                }
-                let params = result?;
-                if clicked.elapsed() < Duration::from_secs(4)
-                    && app.client.call("winc/showDiff", params.clone()).is_ok()
-                {
-                    return Ok(());
-                }
-                if let Some(Extra::Compare(compared)) = &mut app.history.extra {
-                    compared.ready = Some((at, params));
-                }
-                app.notice(
-                    app.tr(
-                        "Contents ready. Click the file again to open the diff.",
-                        "修订内容已就绪，再点一次文件即可查看对比。",
-                    ),
-                    false,
-                );
-                Ok(())
-            },
-        )
+        self.schedule_revision_diff(item, move |worker| {
+            let left = if change.action == 'A' {
+                String::new()
+            } else {
+                cat(worker, &root, &base, &change.path)?
+            };
+            let right = if change.action == 'D' {
+                String::new()
+            } else {
+                cat(worker, &root, &target, &change.path)?
+            };
+            let file = if change.path.is_empty() {
+                svn::decode_url(base.url.rsplit('/').next().unwrap_or(&base.url))
+            } else {
+                change.path
+            };
+            Ok(revision_diff_params(
+                &file,
+                base.number,
+                target.number,
+                left,
+                right,
+            ))
+        })
     }
 }
 
@@ -378,7 +342,6 @@ fn compare<W>(
         base: old,
         target: new,
         changes,
-        ready: None,
     })
 }
 

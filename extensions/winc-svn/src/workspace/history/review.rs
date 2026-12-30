@@ -86,14 +86,12 @@ impl<W: Write + 'static> Workspace<W> {
         let mut file_count = 0;
         for (index, group) in groups.iter().enumerate() {
             let (old, new) = group.endpoints();
-            let prefix = self
-                .history_worktree_info(group.entries.last().unwrap())
-                .and_then(revisions::working_copy_prefix);
+            let prefix = self.review_path_prefix(group);
             let mut rows = Vec::new();
             for change in group.files.values() {
                 let latest = change.latest;
                 let action = change.mark();
-                let path = revisions::display_path(&latest.path, prefix.as_deref());
+                let path = revisions::display_path(&latest.path, Some(&prefix));
                 let mut row =
                     revisions::change_row(group.file_id(change), latest, path).with_mark(action);
                 if latest.file() {
@@ -103,8 +101,7 @@ impl<W: Write + 'static> Workspace<W> {
                 }
                 rows.push(row);
             }
-            let children =
-                revisions::file_rows(rows, self.preferences.log_tree(), prefix.as_deref());
+            let children = revisions::file_rows(rows, self.preferences.log_tree(), Some(&prefix));
             if multiple {
                 files.push(json!({"id":format!("review-repo:{index}"),"text":group_name(group),
                     "detail":format!("r{old} ↔ r{new}"),"icon":"winc:folder","expanded":true,"items":children}));
@@ -127,6 +124,28 @@ impl<W: Write + 'static> Workspace<W> {
             self.history_files_header(file_count, false),
             json!({"type":"tree","id":"log-review-files","searchable":true,"items":files}),
         ]
+    }
+
+    fn review_path_prefix(&self, group: &ReviewRepository<'_>) -> String {
+        let mut prefixes = group.entries.iter().map(|entry| {
+            self.history_worktree_info(entry)
+                .and_then(revisions::working_copy_prefix)
+        });
+        let Some(prefix) = prefixes.next().flatten() else {
+            return String::new();
+        };
+        let descendants = format!("{prefix}/");
+        if prefixes.all(|other| other.as_ref() == Some(&prefix))
+            && (prefix.is_empty()
+                || group.files.keys().all(|path| {
+                    let path = path.strip_prefix('/').unwrap_or(path);
+                    path == prefix || path.starts_with(&descendants)
+                }))
+        {
+            prefix
+        } else {
+            String::new()
+        }
     }
 
     fn review_repositories(&self) -> Vec<ReviewRepository<'_>> {
@@ -156,17 +175,22 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     pub(super) fn review_file_action(&mut self, item: &str, action: &str) -> Result<(), String> {
+        let local_action = matches!(action, "log-local" | "log-restore");
         let Some((entry, file, (old, new), local)) =
             self.review_repositories().iter().find_map(|group| {
                 let change = group
                     .files
                     .values()
                     .find(|change| change.latest.file() && group.file_id(change) == item)?;
-                let local = group
-                    .entries
-                    .iter()
-                    .rev()
-                    .find_map(|entry| self.local_history_file(entry, change.latest));
+                let local = if local_action {
+                    group
+                        .entries
+                        .iter()
+                        .rev()
+                        .find_map(|entry| self.local_history_file(entry, change.latest))
+                } else {
+                    None
+                };
                 Some((
                     change.entry.clone(),
                     change.latest.clone(),
@@ -177,28 +201,30 @@ impl<W: Write + 'static> Workspace<W> {
         else {
             return Ok(());
         };
-        if matches!(action, "log-local" | "log-restore") {
+        if local_action {
             return self.review_local_action(action, &entry, &file, new, local);
         }
-        let left = self.review_revision_text(&entry, &file.path, old)?;
-        let right = self.review_revision_text(&entry, &file.path, new)?;
-        self.show_revision_diff(&file.path, old, new, left, right)
+        self.schedule_revision_diff(item, move |worker| {
+            let left = review_revision_text(worker, &entry, &file.path, old)?;
+            let right = review_revision_text(worker, &entry, &file.path, new)?;
+            Ok(revision_diff_params(&file.path, old, new, left, right))
+        })
     }
+}
 
-    fn review_revision_text(
-        &mut self,
-        entry: &Entry,
-        path: &str,
-        revision: u64,
-    ) -> Result<String, String> {
-        if revision == 0 {
-            return Ok(String::new());
-        }
-        match self.cat_revision(entry, path, revision) {
-            // For a non-contiguous selection, a path may be added or deleted in an intervening revision.
-            Err(error) if missing_revision_path(&error) => Ok(String::new()),
-            result => result,
-        }
+fn review_revision_text<W>(
+    worker: &mut jobs::Worker<W>,
+    entry: &Entry,
+    path: &str,
+    revision: u64,
+) -> Result<String, String> {
+    if revision == 0 {
+        return Ok(String::new());
+    }
+    match read_revision_text(worker, entry, path, revision) {
+        // For a non-contiguous selection, a path may be added or deleted in an intervening revision.
+        Err(error) if missing_revision_path(&error) => Ok(String::new()),
+        result => result,
     }
 }
 

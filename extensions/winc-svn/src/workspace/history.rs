@@ -10,6 +10,8 @@ use chrono::{DateTime, Local};
 use std::collections::VecDeque;
 
 const PAGE_SIZE: usize = 40;
+const DIFF_OPEN_WINDOW: Duration = Duration::from_secs(4);
+const DIFF_DEBOUNCE: Duration = Duration::from_millis(800);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum LoadKind {
@@ -27,7 +29,15 @@ pub(super) struct History {
     filter: String,
     base: Option<revisions::Revision>,
     extra: Option<revisions::Extra>,
+    diff: RevisionDiff,
     auth_required: bool,
+}
+
+#[derive(Default)]
+struct RevisionDiff {
+    pending: Option<String>,
+    ready: Option<(String, Value)>,
+    recent: Option<(String, Instant)>,
 }
 
 impl History {
@@ -55,10 +65,14 @@ impl History {
         let count = self.selected.len();
         self.selected
             .retain(|&index| self.entries.get(index).is_some_and(visible));
+        let removed = self.selected.len() != count;
         if self.selected.is_empty() {
             self.selected.extend(self.entries.iter().position(visible));
         }
-        if self.selected.len() != count || self.selected.len() != 1 {
+        if removed || self.selected.len() != count {
+            self.clear_revision_diff();
+            self.extra = None;
+        } else if self.selected.len() != 1 {
             self.extra = None;
         }
     }
@@ -69,7 +83,24 @@ impl History {
 
     fn select_only(&mut self, index: usize) {
         self.selected = BTreeSet::from([index]);
+        self.clear_revision_diff();
     }
+
+    pub(super) fn clear_revision_diff(&mut self) {
+        self.diff = RevisionDiff::default();
+    }
+}
+
+pub(super) fn is_revision_diff_action(params: &Value, action: &str) -> bool {
+    matches!(
+        (params["id"].as_str(), action),
+        (Some("log-changes"), "log-changes" | "log-diff")
+            | (Some("log-review-files"), "log-review-files" | "log-diff")
+            | (
+                Some("log-comparison"),
+                "log-comparison" | "log-compared-diff"
+            )
+    )
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -298,6 +329,7 @@ impl<W: Write + 'static> Workspace<W> {
         target: Target,
         prompts: auth::PromptMode,
     ) -> Result<(), String> {
+        self.history.clear_revision_diff();
         self.require_idle()?;
         self.pending_history = false;
         if !self.history.initialized {
@@ -393,6 +425,7 @@ impl<W: Write + 'static> Workspace<W> {
                     filter: std::mem::take(&mut app.history.filter),
                     base: app.history.base.take(),
                     extra: None,
+                    diff: RevisionDiff::default(),
                     auth_required: false,
                 };
                 app.history.ensure_selection();
@@ -772,6 +805,7 @@ impl<W: Write + 'static> Workspace<W> {
         if self.history.selected != selection {
             self.history.selected = selection;
             self.history.extra = None;
+            self.history.clear_revision_diff();
             self.render_history();
         }
     }
@@ -800,6 +834,7 @@ impl<W: Write + 'static> Workspace<W> {
             }
             "log-back-detail" => {
                 self.history.extra = None;
+                self.history.clear_revision_diff();
                 self.render_history();
                 return Ok(());
             }
@@ -844,46 +879,104 @@ impl<W: Write + 'static> Workspace<W> {
                 let local = self.local_history_file(&entry, &file);
                 return self.review_local_action(action, &entry, &file, revision, local);
             }
-            let previous = revision.saturating_sub(1);
-            let (old_path, old_revision) = file
-                .copy
-                .as_ref()
-                .map_or((file.path.as_str(), previous), |(source, n)| {
-                    (source.as_str(), *n)
-                });
-            let left = if file.action == 'A' && file.copy.is_none() {
-                String::new()
-            } else {
-                self.cat_revision(&entry, old_path, old_revision)?
-            };
-            let right = if file.action == 'D' {
-                String::new()
-            } else {
-                self.cat_revision(&entry, &file.path, revision)?
-            };
-            self.show_revision_diff(&file.path, old_revision, revision, left, right)?;
+            return self.schedule_revision_diff(item, move |worker| {
+                let (old_path, old_revision) = file.copy.as_ref().map_or(
+                    (file.path.as_str(), revision.saturating_sub(1)),
+                    |(source, n)| (source.as_str(), *n),
+                );
+                let left = if file.action == 'A' && file.copy.is_none() {
+                    String::new()
+                } else {
+                    read_revision_text(worker, &entry, old_path, old_revision)?
+                };
+                let right = if file.action == 'D' {
+                    String::new()
+                } else {
+                    read_revision_text(worker, &entry, &file.path, revision)?
+                };
+                Ok(revision_diff_params(
+                    &file.path,
+                    old_revision,
+                    revision,
+                    left,
+                    right,
+                ))
+            });
         }
         Ok(())
     }
 
-    fn show_revision_diff(
+    fn schedule_revision_diff(
         &mut self,
-        path: &str,
-        old_revision: u64,
-        revision: u64,
-        left: String,
-        right: String,
+        key: &str,
+        read: impl FnOnce(&mut jobs::Worker<W>) -> Result<Value, String> + Send + 'static,
     ) -> Result<(), String> {
-        let old = format!("r{old_revision}");
-        let new = format!("r{revision}");
-        let file_name = diff_file_name(path);
-        self.client.call(
-            "winc/showDiff",
-            json!({"title":diff_title(path, &old, &new),
-            "left":{"text":left,"title":diff_side_title(&old, file_name)},
-            "right":{"text":right,"title":diff_side_title(&new, file_name)}}),
+        let diff = &self.history.diff;
+        if diff.pending.as_deref() == Some(key)
+            || diff
+                .recent
+                .as_ref()
+                .is_some_and(|(recent, sent)| recent == key && sent.elapsed() < DIFF_DEBOUNCE)
+        {
+            return Ok(());
+        }
+        self.require_idle()?;
+        if let Some((key, params)) = self.history.diff.ready.take_if(|(ready, _)| ready == key) {
+            return self.open_revision_diff(key, params);
+        }
+        let clicked = Instant::now();
+        let key = key.to_owned();
+        let pending = key.clone();
+        self.start_job(
+            self.tr("Reading revisions", "正在读取修订"),
+            move |worker| {
+                let result = read(worker);
+                (result, worker.cancelled())
+            },
+            move |app, (result, cancelled)| {
+                if app.history.diff.pending.as_ref() != Some(&key) {
+                    return Ok(());
+                }
+                app.history.diff.pending = None;
+                if cancelled {
+                    return Ok(());
+                }
+                let params = result?;
+                if clicked.elapsed() < DIFF_OPEN_WINDOW {
+                    app.open_revision_diff(key, params)
+                } else {
+                    app.cache_revision_diff(key, params);
+                    Ok(())
+                }
+            },
         )?;
+        self.history.diff.pending = Some(pending);
         Ok(())
+    }
+
+    fn open_revision_diff(&mut self, key: String, params: Value) -> Result<(), String> {
+        let result = self.client.call_with_error("winc/showDiff", params.clone());
+        // Clicks queued while the host was answering still count as duplicates.
+        self.history.diff.recent = Some((key.clone(), Instant::now()));
+        match result {
+            Ok(_) => Ok(()),
+            Err(error) if error.is_no_interaction() => {
+                self.cache_revision_diff(key, params);
+                Ok(())
+            }
+            Err(error) => Err(error.into_error_string()),
+        }
+    }
+
+    fn cache_revision_diff(&mut self, key: String, params: Value) {
+        self.history.diff.ready = Some((key, params));
+        self.notice(
+            self.tr(
+                "Contents ready. Click the file again to open the diff.",
+                "修订内容已就绪，再点一次文件即可查看对比。",
+            ),
+            false,
+        );
     }
 
     fn review_local_action(
@@ -985,9 +1078,7 @@ impl<W: Write + 'static> Workspace<W> {
     }
 
     fn cat_revision(&mut self, entry: &Entry, path: &str, revision: u64) -> Result<String, String> {
-        let target = format!("{}@{revision}", svn::url_path(&entry.info.repository, path));
-        let rev = revision.to_string();
-        let out = self.run(Some(&entry.root), &args(&["cat", "-r", &rev], [target]))?;
+        let out = self.run(Some(&entry.root), &revision_cat_args(entry, path, revision))?;
         out.text().map(str::to_owned)
     }
 
@@ -1163,6 +1254,30 @@ fn revision_id(index: usize) -> String {
 
 fn diff_file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
+}
+
+fn revision_diff_params(path: &str, old: u64, new: u64, left: String, right: String) -> Value {
+    let old = format!("r{old}");
+    let new = format!("r{new}");
+    let file_name = diff_file_name(path);
+    json!({"title":diff_title(path, &old, &new),
+        "left":{"text":left,"title":diff_side_title(&old, file_name)},
+        "right":{"text":right,"title":diff_side_title(&new, file_name)}})
+}
+
+fn revision_cat_args(entry: &Entry, path: &str, revision: u64) -> Vec<String> {
+    let target = format!("{}@{revision}", svn::url_path(&entry.info.repository, path));
+    args(&["cat", "-r", &revision.to_string()], [target])
+}
+
+fn read_revision_text<W>(
+    worker: &mut jobs::Worker<W>,
+    entry: &Entry,
+    path: &str,
+    revision: u64,
+) -> Result<String, String> {
+    let out = worker.run(Some(&entry.root), &revision_cat_args(entry, path, revision))?;
+    out.text().map(str::to_owned)
 }
 
 fn diff_title(path: &str, left: &str, right: &str) -> String {

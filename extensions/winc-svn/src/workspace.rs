@@ -411,6 +411,7 @@ impl<W: Write + 'static> Workspace<W> {
                 if self.active_history_event(p) {
                     self.history_view = None;
                     self.pending_history = false;
+                    self.history.clear_revision_diff();
                 }
                 if let Some(page) = p["page"].as_str() {
                     self.open.remove(page);
